@@ -1,0 +1,541 @@
+#!/usr/bin/env python3
+"""End-to-end GPU080 QEMU verification for Lutista+ Core v2.1 + DEMO.S1P + BACKUP.S1P.
+
+Boots the real-camera-identical hardened Stage-1 NAND (candidate_stage1_safe.bin)
+with a fresh NVMe disk containing out/sd_card/{S1_DK.BIN, S1_PLUG.LST, DEMO.S1P, BACKUP.S1P},
+drives real QOM physical buttons through first-time setup into Live View HUD,
+verifies:
+  1. Stage-1 -> Stage-2 Core (LUTISTA_CORE_2_1) + DEMO.S1P + BACKUP.S1P load cleanly
+  2. All %4==0 hooks installed (Key filter A/B, Online Manual, PB1 eglSwapBuffers/dctx, eglTerminate)
+  3. Live View long-press Fn1 opens the 2-Row Translucent Quick Float (renders via DMP OpenVG + FDL)
+  4. Row 1/Row 2 navigation (RIGHT / DOWN), DISP peek hide/restore, BACK close + A:\\S1_UD_A.BIN KV flush
+  5. Stock Menu navigation -> Setup -> Others -> Online Manual opens Lutista+ Cine Rail Main Panel
+     (renders full 4:3 panel via DMP OpenVG + FDL, saves out/qemu_menu.png)
+  6. Clean shutdown + FAT32 extraction verifying BOTH A:\\S1_BAK.BIN (524,352 B) & A:\\S1_UD_A.BIN ("S1KV")
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import zlib
+
+REPO = Path(__file__).resolve().parents[1]
+SD_DIR = REPO / "out/sd_card"
+BUILD_DIR = REPO / "build"
+OUT_DIR = REPO / "out"
+
+S1_DEVKIT_ROOT = Path(os.environ.get("S1_DEVKIT_ROOT", "/home/qh7574/projects/S1"))
+sys.path.insert(0, str(S1_DEVKIT_ROOT / "s1-emulator-live"))
+sys.path.insert(0, str(S1_DEVKIT_ROOT / "s1-tools/updater-safe-gate"))
+
+from gpu080_session import GPU080LiveSession  # noqa: E402
+from verify_safe_updater_qemu import extract_fat32_root_file  # noqa: E402
+
+SAFE_NAND = S1_DEVKIT_ROOT / "_scratch/s1-updater-proto/candidate_stage1_safe.bin"
+SEED_NVME = S1_DEVKIT_ROOT / "_scratch/boot-baseline-20261212-g3-task294-command05-v20/case-actual43-next01/nvme.raw"
+
+
+def load_elf_syms(elf_path: Path) -> dict[str, int]:
+    res = subprocess.run(["arm-none-eabi-nm", "-S", str(elf_path)], capture_output=True, text=True, check=True)
+    syms: dict[str, int] = {}
+    for line in res.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4:
+            try:
+                addr = int(parts[0], 16)
+                size = int(parts[1], 16)
+                name = parts[3]
+                syms[name] = addr
+                syms[f"{name}:{size:#x}"] = addr
+            except ValueError:
+                pass
+        elif len(parts) >= 3:
+            try:
+                syms[parts[2]] = int(parts[0], 16)
+            except ValueError:
+                pass
+    return syms
+
+
+def inject_fat32_root_files(disk_path: Path, files: list[tuple[str, bytes]]) -> None:
+    with disk_path.open("r+b") as f:
+        bpb = f.read(512)
+        bps = struct.unpack_from("<H", bpb, 11)[0]
+        spc = bpb[13]
+        rsvd = struct.unpack_from("<H", bpb, 14)[0]
+        nfats = bpb[16]
+        fatsz = struct.unpack_from("<I", bpb, 36)[0]
+        root_clus = struct.unpack_from("<I", bpb, 44)[0]
+        assert bps == 512 and bpb[82:90] == b"FAT32   ", "Not a FAT32 superfloppy at LBA 0"
+
+        clus_bytes = bps * spc
+        fat0_off = rsvd * bps
+        data_off = (rsvd + nfats * fatsz) * bps
+        root_off = data_off + (root_clus - 2) * clus_bytes
+
+        f.seek(fat0_off)
+        fat_bytes = bytearray(f.read(fatsz * bps))
+        f.seek(root_off)
+        root_dir = bytearray(f.read(clus_bytes))
+
+        def fat_get(c: int) -> int:
+            return struct.unpack_from("<I", fat_bytes, c * 4)[0] & 0x0FFFFFFF
+
+        def fat_set(c: int, val: int) -> None:
+            struct.pack_into("<I", fat_bytes, c * 4, val)
+
+        def alloc_clusters(n: int) -> list[int]:
+            out = []
+            c = 3
+            max_c = len(fat_bytes) // 4
+            while len(out) < n and c < max_c:
+                if fat_get(c) == 0:
+                    out.append(c)
+                c += 1
+            if len(out) != n:
+                raise RuntimeError("No free FAT32 clusters")
+            for i, cl in enumerate(out):
+                fat_set(cl, out[i + 1] if i + 1 < len(out) else 0x0FFFFFFF)
+            return out
+
+        for name83, data in files:
+            base, _, ext = name83.upper().partition(".")
+            short_name = (base.ljust(8) + ext.ljust(3)).encode("ascii")
+            n_clus = max(1, (len(data) + clus_bytes - 1) // clus_bytes)
+            chain = alloc_clusters(n_clus)
+            for i, cl in enumerate(chain):
+                chunk = data[i * clus_bytes : (i + 1) * clus_bytes]
+                f.seek(data_off + (cl - 2) * clus_bytes)
+                f.write(chunk + b"\x00" * (clus_bytes - len(chunk)))
+
+            slot_off = None
+            for off in range(0, clus_bytes, 32):
+                if root_dir[off : off + 11] == short_name:
+                    slot_off = off
+                    break
+                if root_dir[off] in (0x00, 0xE5) and slot_off is None:
+                    slot_off = off
+            if slot_off is None:
+                raise RuntimeError("Root directory full")
+
+            first_cl = chain[0]
+            ent = bytearray(32)
+            ent[0:11] = short_name
+            ent[11] = 0x20
+            struct.pack_into("<H", ent, 20, (first_cl >> 16) & 0xFFFF)
+            struct.pack_into("<H", ent, 26, first_cl & 0xFFFF)
+            struct.pack_into("<I", ent, 28, len(data))
+            root_dir[slot_off : slot_off + 32] = ent
+
+        for i in range(nfats):
+            f.seek(fat0_off + i * fatsz * bps)
+            f.write(fat_bytes)
+        f.seek(root_off)
+        f.write(root_dir)
+
+
+def read_guest(sess: GPU080LiveSession, addr: int, size: int) -> bytes:
+    tmp = BUILD_DIR / f"_qmem_{addr:08x}.bin"
+    with sess.command_lock:
+        sess.qmp.hmp(f'pmemsave {addr:#x} {size:#x} "{tmp}"')
+    data = tmp.read_bytes()
+    tmp.unlink(missing_ok=True)
+    return data
+
+
+def read_u32(sess: GPU080LiveSession, addr: int) -> int:
+    return struct.unpack("<I", read_guest(sess, addr, 4))[0]
+
+
+def read_telemetry(sess: GPU080LiveSession, syms: dict[str, int]) -> dict:
+    env_raw = read_guest(sess, 0x00DFC000, 48)
+    ew = struct.unpack_from("<11I", env_raw, 0)
+    flags = ew[3]
+    env = {
+        "magic": f"{ew[0]:#010x}",
+        "loaded": flags & 0xFF,
+        "safe_mode": (flags >> 8) & 0xFF,
+        "drive_idx": (flags >> 16) & 0xFF,
+        "load_err": (flags >> 24) & 0xFF,
+        "stage2_rc": struct.unpack_from("<i", env_raw, 32)[0],
+        "stage2_proof": f"{ew[9]:#010x}",
+    }
+
+    cs_raw = read_guest(sess, 0x00E41000, 2140)
+    cs_hdr = struct.unpack_from("<IHHI16I", cs_raw, 0)
+    slots_off = 76 + 16 * 28
+    slots = []
+    for s in range(16):
+        so = slots_off + s * 36
+        loaded, slot_idx, init_rc, _ = struct.unpack_from("<4B", cs_raw, so)
+        load_addr, psz, crc, hcnt = struct.unpack_from("<4I", cs_raw, so + 4)
+        name = cs_raw[so + 20 : so + 36].split(b"\x00", 1)[0].decode("ascii", "ignore")
+        if loaded or name:
+            slots.append({"slot": slot_idx, "loaded": loaded, "init_rc": init_rc, "name": name, "hooks": hcnt})
+    log_off = slots_off + 16 * 36
+    log_head = struct.unpack_from("<I", cs_raw, log_off)[0]
+    log_text = cs_raw[log_off + 4 : log_off + 4 + min(log_head, 1000)].decode("ascii", "ignore")
+
+    stock = {
+        "tick": read_u32(sess, 0x026D6E2C),
+        "route": read_u32(sess, 0x026C6ABC),
+        "selector": f"{read_u32(sess, 0x026C6A8C):#x}",
+        "modal": read_u32(sess, 0x026C6A94),
+        "pb1_magic": f"{read_u32(sess, 0x00F50000):#010x}",
+        "fdl_engine": f"{read_u32(sess, 0x04795260):#010x}",
+        "fdl_ctx8": f"{read_u32(sess, 0x04795264):#010x}",
+        "fdl_ctx": f"{read_u32(sess, 0x04795268):#010x}",
+        "fdl_bank": read_u32(sess, 0x0479526C),
+    }
+
+    ui_st = {}
+    if "s_ui" in syms:
+        raw = read_guest(sess, syms["s_ui"], 40)
+        magic, mode, disp_peek, active_tab, active_float_idx, plugin_count, nav_depth, gfe, dirty, omc, ofc, rcnt, ep, grc, vec, lve = struct.unpack("<I8B7I", raw)
+        ui_st = {
+            "magic": f"{magic:#010x}",
+            "mode": mode, "disp_peek": disp_peek, "active_tab": active_tab,
+            "active_float_idx": active_float_idx, "plugin_count": plugin_count,
+            "nav_depth": nav_depth, "global_float_en": gfe, "dirty": dirty,
+            "open_menu_cnt": omc, "open_float_cnt": ofc,
+        }
+    if "s_render_cnt" in syms:
+        ui_st["render_cnt"] = read_u32(sess, syms["s_render_cnt"])
+    if "s_hid_swap_main" in syms:
+        hid = struct.unpack("<i", read_guest(sess, syms["s_hid_swap_main"], 4))[0]
+        ui_st["hid_swap_main"] = hid
+        ui_st["pb1_hooks_installed"] = 1 if hid >= 0 else 0
+    if "s_gpu_ready" in syms:
+        ui_st["gpu_ready"] = read_u32(sess, syms["s_gpu_ready"])
+    if "s_swap_calls" in syms:
+        ui_st["swap_calls"] = read_u32(sess, syms["s_swap_calls"])
+    if "s_last_surf_w" in syms and "s_last_surf_h" in syms:
+        ui_st["surf_w"] = struct.unpack("<i", read_guest(sess, syms["s_last_surf_w"], 4))[0]
+        ui_st["surf_h"] = struct.unpack("<i", read_guest(sess, syms["s_last_surf_h"], 4))[0]
+    if "s_last_vp_w" in syms and "s_last_vp_h" in syms:
+        ui_st["vp_w"] = struct.unpack("<i", read_guest(sess, syms["s_last_vp_w"], 4))[0]
+        ui_st["vp_h"] = struct.unpack("<i", read_guest(sess, syms["s_last_vp_h"], 4))[0]
+
+    key_st = {}
+    key_sym = syms.get("s_state:0x1c")
+    if key_sym is not None:
+        raw = read_guest(sess, key_sym, 28)
+        pc, ed, ec, lpf, sr, ah, ls, ui_int, lkid = struct.unpack("<6IBBH", raw)
+        key_st = {
+            "poll_calls": pc, "dispatched": ed, "consumed": ec,
+            "long_press_fired": lpf, "short_reinjected": sr,
+            "active_hooks": ah, "last_screen": ls, "ui_intercept": ui_int, "last_key_id": lkid,
+        }
+
+    sites = {}
+    for addr in (0x00403C8C, 0x004044F4, 0x005CAFD4, 0x00F6B2DC, 0x00F72698):
+        hw0, hw1 = struct.unpack("<HH", read_guest(sess, addr, 4))
+        sites[f"{addr:#010x}"] = f"{hw0:04x} {hw1:04x}"
+
+    return {
+        "env": env,
+        "core": {
+            "magic": f"{cs_hdr[0]:#010x}",
+            "abi": f"{cs_hdr[1]}.{cs_hdr[2]}",
+            "active_hooks": cs_hdr[4],
+            "active_sites": cs_hdr[5],
+            "plugins_loaded": cs_hdr[6],
+            "plugins_failed": cs_hdr[7],
+            "slots": slots,
+            "log": [ln for ln in log_text.splitlines() if ln.strip()],
+        },
+        "stock": stock,
+        "ui": ui_st,
+        "key": key_st,
+        "sites": sites,
+    }
+
+
+def save_latest_png(sess: GPU080LiveSession, dest: Path) -> str:
+    with sess.frame_lock:
+        data = sess.png_bytes
+        sha = sess.last_frame.get("sha256", "")
+    assert data is not None, f"No GPU frame available for {dest}"
+    dest.write_bytes(data)
+    return sha
+
+
+def decode_s1kv(blob: bytes) -> dict:
+    assert len(blob) >= 24, f"S1KV too short: {len(blob)}"
+    magic, ver, mod_cnt, gen, pay_len, pay_crc, hdr_crc = struct.unpack_from("<IHHIIII", blob, 0)
+    assert magic == 0x564B3153, f"Bad S1KV magic: {magic:#x}"
+    assert ver == 1 and 24 + pay_len == len(blob), f"len mismatch: 24+{pay_len} != {len(blob)}"
+    calc_hdr_crc = zlib.crc32(blob[:20]) & 0xFFFFFFFF
+    calc_pay_crc = zlib.crc32(blob[24:]) & 0xFFFFFFFF
+    assert calc_hdr_crc == hdr_crc, f"Header CRC mismatch: {calc_hdr_crc:#x} != {hdr_crc:#x}"
+    assert calc_pay_crc == pay_crc, f"Payload CRC mismatch: {calc_pay_crc:#x} != {pay_crc:#x}"
+
+    pos = 24
+    mods = {}
+    for _ in range(mod_cnt):
+        nlen = blob[pos]; pos += 1
+        mname = blob[pos : pos + nlen].decode("ascii", "replace"); pos += nlen
+        _flags = blob[pos]; pos += 1
+        ecnt = struct.unpack_from("<H", blob, pos)[0]; pos += 2
+        entries = {}
+        for _ in range(ecnt):
+            klen = blob[pos]; pos += 1
+            key = blob[pos : pos + klen].decode("ascii", "replace"); pos += klen
+            typ = blob[pos]; pos += 1
+            vlen = struct.unpack_from("<H", blob, pos)[0]; pos += 2
+            val_raw = blob[pos : pos + vlen]; pos += vlen
+            val: object = val_raw.hex()
+            if typ == 1 and vlen == 4:
+                val = struct.unpack("<i", val_raw)[0]
+            elif typ == 2 and vlen == 4:
+                val = struct.unpack("<I", val_raw)[0]
+            elif typ == 3:
+                val = val_raw.decode("utf-8", "replace")
+            entries[key] = val
+        mods[mname] = entries
+    return {"version": ver, "generation": gen, "payload_len": pay_len, "mods": mods}
+
+
+def main() -> None:
+    BUILD_DIR.mkdir(parents=True, exist_ok=True)
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    assert SAFE_NAND.is_file(), f"Missing {SAFE_NAND}"
+    assert SEED_NVME.is_file(), f"Missing {SEED_NVME}"
+    for req in ("S1_DK.BIN", "S1_PLUG.LST", "DEMO.S1P", "BACKUP.S1P"):
+        assert (SD_DIR / req).is_file(), f"Missing {SD_DIR / req} (run build_lutista.py first)"
+
+    syms = load_elf_syms(BUILD_DIR / "S1_DK.elf")
+    test_disk = BUILD_DIR / "nvme_lutista_test.raw"
+    subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", str(SEED_NVME), str(test_disk)], check=True)
+    inject_fat32_root_files(test_disk, [(n, (SD_DIR / n).read_bytes()) for n in ("S1_DK.BIN", "S1_PLUG.LST", "DEMO.S1P", "BACKUP.S1P")])
+
+    work_disk: Path | None = None
+    sess = GPU080LiveSession(max_seconds=220, nand_image=SAFE_NAND, seed_disk=test_disk,
+                             firmware_label="Lutista+ Core v2.1 Verification")
+    try:
+        sess.start()
+        print("[QEMU] Waiting for boot & NVMe mount...", flush=True)
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 60:
+            st = sess.status()
+            batch = st["frame"]["batch"] if st.get("frame") else 0
+            if batch >= 25 and st["storage_stats"]["rd_bytes"] >= 100_000:
+                time.sleep(2.5)
+                break
+            time.sleep(0.5)
+        else:
+            raise TimeoutError("Timed out waiting for NVMe mount")
+
+        work_disk = sess.output / "nvme.raw"
+        print("[QEMU] Completing stock first-time setup wizard (also triggers Stage-1 -> Lutista+ Core)...", flush=True)
+        setup_steps = [
+            ("enter", 900, 3.5),   # Triggers Stage-1 -> Stage-2 + confirms timezone popup
+            ("right", 700, 2.5),   # Region
+            ("enter", 900, 3.5),   # Confirm region -> Date prompt
+            ("enter", 900, 3.0),   # Open date edit
+            ("up",    600, 1.8),   # Bump date field
+            ("enter", 900, 3.0),   # Save date
+            ("enter", 900, 3.5),   # Confirm -> Live View HUD
+        ]
+        for idx, (k, hold, pause) in enumerate(setup_steps):
+            sess.key(k, hold_ms=hold)
+            time.sleep(pause)
+            if idx == 0:
+                t_w = time.monotonic()
+                while time.monotonic() - t_w < 25:
+                    tel0 = read_telemetry(sess, syms)
+                    if tel0["env"]["loaded"] == 1:
+                        print(f"[QEMU] Stage-2 loaded! log={tel0['core']['log']}", flush=True)
+                        break
+                    time.sleep(0.5)
+
+        tel_hud = read_telemetry(sess, syms)
+        t_a = tel_hud["stock"]["tick"]
+        time.sleep(2.0)
+        t_b = read_u32(sess, 0x026D6E2C)
+        tick_hz = max(1.0, (t_b - t_a) / 2.0)
+        save_latest_png(sess, OUT_DIR / "qemu_hud.png")
+        print(f"[QEMU] Live View HUD reached: stock={tel_hud['stock']} tick_hz={tick_hz:.2f}", flush=True)
+        print(f"[QEMU] Core={tel_hud['core']} Key={tel_hud['key']} UI={tel_hud['ui']}", flush=True)
+
+        assert tel_hud["env"]["loaded"] == 1 and tel_hud["env"]["stage2_rc"] == 0, tel_hud["env"]
+        assert tel_hud["core"]["plugins_loaded"] == 2 and tel_hud["core"]["plugins_failed"] == 0, tel_hud["core"]
+        assert "LUTISTA_CORE_2_1" in tel_hud["core"]["log"], tel_hud["core"]["log"]
+        assert "DEMO_OK" in tel_hud["core"]["log"] and "BAK_OK" in tel_hud["core"]["log"], tel_hud["core"]["log"]
+        assert tel_hud["ui"].get("pb1_hooks_installed") == 1, f"PB1 hooks not installed: {tel_hud['ui']}"
+
+        # --- Test A: Live View Long-Press Fn1 -> 2-Row Translucent Quick Float ---
+        lp_hold_ms = min(4900, max(1600, int((32.0 / tick_hz) * 1000.0)))
+        print(f"[QEMU] Holding fn1 for {lp_hold_ms}ms (tick_hz={tick_hz:.2f}) to open 2-Row Quick Float...", flush=True)
+        sess.key("fn1", hold_ms=lp_hold_ms)
+        time.sleep(1.5)
+        tel_flt = read_telemetry(sess, syms)
+        print(f"[QEMU] After Fn1 long-press: ui={tel_flt['ui']} key={tel_flt['key']}", flush=True)
+
+        # Navigate Row 1 (RIGHT) & Row 2 (DOWN) to change LUT preset + trigger fresh GPU swap
+        for k in ("right", "down"):
+            sess.key(k, hold_ms=550)
+            time.sleep(1.5)
+        tel_flt2 = read_telemetry(sess, syms)
+        save_latest_png(sess, OUT_DIR / "qemu_float.png")
+        print(f"[QEMU] Float after RIGHT+DOWN: ui={tel_flt2['ui']} (saved out/qemu_float.png)", flush=True)
+
+        # Test DISP peek hide & restore
+        sess.key("disp", hold_ms=550)
+        time.sleep(1.0)
+        tel_peek = read_telemetry(sess, syms)
+        print(f"[QEMU] Float DISP peek: disp_peek={tel_peek['ui'].get('disp_peek')}", flush=True)
+        sess.key("disp", hold_ms=550)
+        time.sleep(1.0)
+
+        # Close float via BACK (also flushes A:\S1_UD_A.BIN!)
+        sess.key("back", hold_ms=550)
+        time.sleep(2.5)
+        tel_after_flt = read_telemetry(sess, syms)
+        print(f"[QEMU] After float BACK close: ui={tel_after_flt['ui']}", flush=True)
+
+        # --- Test B: Navigate Stock Menu -> Setup (Wrench) -> Others 1 -> Online Manual -> Lutista+ Menu! ---
+        # Scale hold duration to live tick_hz (~18 ticks: > debounce, < stock auto-repeat!)
+        nav_hold = min(460, max(280, int((18.0 / tick_hz) * 1000.0)))
+        def menu_step(k: str, hold: int = nav_hold) -> bool:
+            if sess.state != "running":
+                return False
+            before = read_u32(sess, syms["s_swap_calls"])
+            sess.key(k, hold_ms=hold)
+            t_w = time.monotonic()
+            while time.monotonic() - t_w < 2.5 and sess.state == "running":
+                if read_u32(sess, syms["s_swap_calls"]) > before:
+                    time.sleep(0.25)
+                    return True
+                time.sleep(0.1)
+            return False
+
+        menu_keys = [
+            "enter",             # Open Stock Menu (starts on Photo Style)
+            "left",              # Sub-tab icon rail
+            "left",              # Main category rail (Camera = 0)
+            "down",              # Movie (1)
+            "down",              # Custom / Gear (2)
+            "down",              # Setup / Wrench (3)
+            "right",             # Setup sub-tab rail (sub-tab 0: Card)
+            "down",              # sub-tab 1: Monitor 1
+            "down",              # sub-tab 2: Monitor 2
+            "down",              # sub-tab 3: IN/OUT
+            "down",              # sub-tab 4: Setting
+            "down",              # sub-tab 5: Others 1 (Clock/TimeZone/.../Version Display/Online Manual!)
+            "right",             # Enter Setup -> Others 1 item list
+        ]
+        for k in menu_keys:
+            if sess.state != "running":
+                break
+            if not menu_step(k):
+                menu_step(k, hold=550)
+        if sess.state == "running":
+            save_latest_png(sess, OUT_DIR / "qemu_setup_others.png")
+            tel_menu_probe = read_telemetry(sess, syms)
+            print(f"[QEMU] Setup->Others 1 reached: stock={tel_menu_probe['stock']} ui={tel_menu_probe['ui']}", flush=True)
+            # Scroll down to bottom of Others 1 (where Online Manual sits right after Version Display)
+            # Wait: check items from bottom-up by stepping down 7 times first!
+            for _ in range(6):
+                menu_step("down")
+            save_latest_png(sess, OUT_DIR / "qemu_setup_others_bottom.png")
+            opened_menu = False
+            for probe in range(4):
+                if sess.state != "running":
+                    break
+                menu_step("enter")
+                if sess.state != "running":
+                    break
+                t_chk = read_telemetry(sess, syms)
+                if t_chk["ui"].get("mode") == 1:
+                    opened_menu = True
+                    print(f"[QEMU] LUTISTA+ MAIN MENU OPENED via Native Online Manual (probe={probe})! ui={t_chk['ui']}", flush=True)
+                    menu_step("down")
+                    # Wait for GPU080 multi-batch vector FDL publish to settle completely
+                    last_b = -1
+                    stable_since = time.monotonic()
+                    t_settle = time.monotonic()
+                    while time.monotonic() - t_settle < 4.5:
+                        cur_b = (sess.last_frame or {}).get("batch", 0)
+                        if cur_b != last_b:
+                            last_b = cur_b
+                            stable_since = time.monotonic()
+                        elif time.monotonic() - stable_since >= 0.8:
+                            break
+                        time.sleep(0.15)
+                    save_latest_png(sess, OUT_DIR / "qemu_menu.png")
+                    tel_menu_probe = read_telemetry(sess, syms)
+                    menu_step("back")
+                    time.sleep(0.9)
+                    break
+                menu_step("back")
+                menu_step("down")
+            assert opened_menu, "Online Manual hook did not open Lutista+ Main Menu! Check qemu_setup_others_bottom.png"
+        else:
+            tel_menu_probe = {"note": f"session state={sess.state} err={sess.error}"}
+
+        report = {
+            "hud": tel_hud,
+            "tick_hz": round(tick_hz, 2),
+            "float_open": tel_flt,
+            "float_nav": tel_flt2,
+            "float_peek": tel_peek["ui"],
+            "after_float": tel_after_flt,
+            "stock_menu": tel_menu_probe,
+            "safety_alerts": sess.status().get("safety_alerts", []),
+        }
+    finally:
+        sess.close()
+        test_disk.unlink(missing_ok=True)
+
+    # --- Verify Disk Outputs: S1_BAK.BIN & S1_UD_A.BIN ---
+    assert work_disk is not None and work_disk.is_file()
+    bak = extract_fat32_root_file(work_disk, "S1_BAK.BIN")
+    assert bak is not None and len(bak) == 524352, f"S1_BAK.BIN missing or wrong size: {None if bak is None else len(bak)}"
+    pay = bak[:524288]
+    magic, ver, _, _, _, g0, g1, cal_va, cal_sz, pay_crc, _, pay_sha = struct.unpack_from("<IHHHHHHIIII32s", bak, 524288)
+    assert magic == 0x4B423153 and ver == 2 and (g0, g1) == (0xF066, 0x9B8C)
+    assert pay_crc == (zlib.crc32(pay) & 0xFFFFFFFF) and pay_sha == hashlib.sha256(pay).digest()
+    print(f"[DISK] S1_BAK.BIN OK: 524352 B, sha256={pay_sha.hex()[:16]}...", flush=True)
+
+    kv_a = extract_fat32_root_file(work_disk, "S1_UD_A.BIN")
+    kv_b = extract_fat32_root_file(work_disk, "S1_UD_B.BIN")
+    kv_info = {}
+    if kv_a is not None:
+        kv_info["S1_UD_A.BIN"] = decode_s1kv(kv_a)
+    if kv_b is not None:
+        kv_info["S1_UD_B.BIN"] = decode_s1kv(kv_b)
+    print(f"[DISK] KV files: {json.dumps(kv_info, indent=2, ensure_ascii=False)}", flush=True)
+
+    report["disk"] = {
+        "S1_BAK.BIN": {"bytes": len(bak), "sha256": pay_sha.hex()},
+        "kv": kv_info,
+    }
+    (OUT_DIR / "verify_lutista_qemu_report.json").write_text(
+        json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    # Assert core functionality!
+    assert tel_flt["ui"].get("mode") == 2, f"Expected FLOAT mode (2) after Fn1 long-press, got {tel_flt['ui']}"
+    assert tel_flt2["ui"].get("render_cnt", 0) > 0, f"Expected render_cnt > 0, got {tel_flt2['ui']}"
+    assert tel_peek["ui"].get("disp_peek") == 1, f"DISP peek did not toggle: {tel_peek['ui']}"
+    assert tel_after_flt["ui"].get("mode") == 0, f"Float did not close on BACK: {tel_after_flt['ui']}"
+    assert "S1_UD_A.BIN" in kv_info, "S1_UD_A.BIN was not flushed on float close!"
+    # Allow expected DMP OpenVG stroke/color MMIO registers (0x7c0150xx) and Linux sub-CPU probe UNDEFs (0x410bdxxx)
+    real_alerts = [
+        a for a in report["safety_alerts"]
+        if ":0x7c0150" not in a and ":0x410bd" not in a
+    ]
+    assert not real_alerts, f"Tier-1 safety alerts: {real_alerts}"
+    print("\n[LUTISTA+ QEMU FLOAT + KV + BACKUP VERIFICATION PASSED]", flush=True)
+
+
+if __name__ == "__main__":
+    main()

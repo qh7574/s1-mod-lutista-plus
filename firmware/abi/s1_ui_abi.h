@@ -1,0 +1,146 @@
+/* Lutista+ (DC-S1 V2.40) Finalized Cine Rail UI & 2-Row Live View Float ABI.
+ *
+ * Strictly implements .docs/lutista-ui-design-spec.md Section 4, with
+ * non-breaking persistence integration (S1_UI_FLAG_PERSIST + persist_id in the
+ * 16-bit reserved slot so zero extra bytes are added to S1UiItem!).
+ */
+#ifndef S1_UI_ABI_H
+#define S1_UI_ABI_H
+
+#include <stdint.h>
+
+#define S1_UI_STATE_MAGIC    0x49553153u /* "S1UI" */
+#define S1_UI_MAX_PLUGINS    12u
+#define S1_UI_NAV_DEPTH      4u
+#define S1_UI_ROWS_PER_PAGE  7u
+#define S1_UI_TOAST_MAX      64u
+
+typedef enum {
+    S1_UI_TOGGLE = 0,  /* 开/关 */
+    S1_UI_ENUM,        /* 多档枚举 */
+    S1_UI_INT,         /* 步进数值 + 单位 */
+    S1_UI_ACTION,      /* 一键触发动作 */
+    S1_UI_SUBPAGE,     /* 子页 */
+    S1_UI_INFO         /* 实时状态只读行 */
+} S1UiItemType;
+
+#define S1_UI_FLAG_CONFIRM   (1u << 0) /* ACTION 二次按 MENU/SET 确认 */
+#define S1_UI_FLAG_DISABLED  (1u << 1) /* 灰显不可交互 */
+#define S1_UI_FLAG_PERSIST   (1u << 2) /* 自动绑定 s1_kv 持久化（键名 _u<persist_id>） */
+
+typedef enum {
+    S1_UI_HOTKEY_NONE = 0,
+    S1_UI_HOTKEY_FN1,
+    S1_UI_HOTKEY_FN2,
+    S1_UI_HOTKEY_FN3,
+    S1_UI_HOTKEY_FN4,
+    S1_UI_HOTKEY_AFON
+} S1UiHotkey;
+
+/* Spec alias names preserved for source compatibility with Section 4 draft */
+#define S1_KEY_NONE S1_UI_HOTKEY_NONE
+#define S1_KEY_FN1  S1_UI_HOTKEY_FN1
+#define S1_KEY_FN2  S1_UI_HOTKEY_FN2
+#define S1_KEY_FN3  S1_UI_HOTKEY_FN3
+#define S1_KEY_FN4  S1_UI_HOTKEY_FN4
+#define S1_KEY_AFON S1_UI_HOTKEY_AFON
+
+typedef enum {
+    S1_UI_TOAST_INFO = 0,
+    S1_UI_TOAST_OK   = 1,
+    S1_UI_TOAST_WARN = 2,
+} S1UiToastKind;
+
+struct S1UiPage;
+
+typedef struct S1UiItem {
+    uint8_t     type;       /* S1UiItemType */
+    uint8_t     flags;      /* S1_UI_FLAG_* */
+    uint16_t    persist_id; /* Optional non-zero ID within plugin when S1_UI_FLAG_PERSIST set */
+    const char *label;      /* UTF-8，由原厂 FDL 字库渲染 */
+    union {
+        struct {
+            int32_t *val;
+            void (*on_change)(int32_t new_val);
+        } toggle;
+        struct {
+            int32_t *val;
+            const char *const *opts;
+            uint16_t count;
+            void (*on_change)(int32_t new_idx);
+        } enm;
+        struct {
+            int32_t *val;
+            int32_t min;
+            int32_t max;
+            int32_t step;
+            int32_t coarse_mult;   /* 前拨轮粗调倍率，0 默认按 4 */
+            int8_t  dec_places;    /* 小数位（如 1 表示 val*0.1） */
+            const char *unit;      /* 如 "%", "EV", "IRE", "LV" */
+            void (*on_change)(int32_t new_val);
+        } num;
+        struct {
+            const char *btn_text;
+            int (*on_trigger)(void *ctx);
+            void *ctx;
+        } action;
+        struct {
+            const struct S1UiPage *page;
+            void (*fmt_summary)(char *buf, uint32_t cap);
+        } subpage;
+        struct {
+            uint16_t refresh_ms;
+            void (*fmt_value)(char *buf, uint32_t cap);
+        } info;
+    } u;
+} S1UiItem;
+
+typedef struct S1UiPage {
+    const char     *title;
+    const S1UiItem *items;
+    uint16_t        count;
+} S1UiPage;
+
+typedef struct S1UiPluginDesc {
+    const char     *tab_title;        /* 主面板顶部 Tab 短名，如 "LUT" */
+    const S1UiItem *main_items;       /* 主面板控件数组 */
+    uint16_t        main_count;
+    const S1UiItem *float_items;      /* 可选 Live View 双行浮窗控件数组（NULL=无浮窗） */
+    uint16_t        float_count;
+    uint8_t         default_hotkey;   /* S1UiHotkey，默认长按呼出键 */
+    uint8_t         default_float_en; /* 默认是否启用快速浮窗 (0/1) */
+} S1UiPluginDesc;
+
+typedef enum {
+    S1_UI_MODE_CLOSED = 0,
+    S1_UI_MODE_MENU   = 1,
+    S1_UI_MODE_FLOAT  = 2,
+} S1UiMode;
+
+typedef struct S1UiRuntimeState {
+    uint32_t magic;
+    uint8_t  mode;             /* S1UiMode */
+    uint8_t  disp_peek;        /* 1 = DISP temporary hide in Live View float */
+    uint8_t  active_tab;       /* Current plugin tab index in Menu mode */
+    uint8_t  active_float_idx; /* Current plugin index in Float mode */
+    uint8_t  plugin_count;     /* Registered UI plugins (excluding built-in CORE) */
+    uint8_t  nav_depth;        /* 0 = top-level tab, 1..S1_UI_NAV_DEPTH = subpages */
+    uint8_t  global_float_en;  /* Built-in CORE master switch */
+    uint8_t  dirty;            /* Needs redraw */
+    uint32_t open_menu_cnt;
+    uint32_t open_float_cnt;
+    uint32_t render_cnt;
+    uint32_t egl_epoch;
+    uint32_t gpu_reinit_cnt;
+    uint32_t vg_err_cnt;
+    uint32_t last_vg_err;
+} S1UiRuntimeState;
+
+/* Public plugin-facing UI API */
+int  s1_ui_register_plugin(const S1UiPluginDesc *desc);
+void s1_ui_show_toast(const char *msg, uint8_t kind);
+void s1_ui_invalidate(void);
+void s1_ui_open_menu(void);
+void s1_ui_close(void);
+
+#endif /* S1_UI_ABI_H */

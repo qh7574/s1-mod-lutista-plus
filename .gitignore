@@ -1,1 +1,9 @@
 .docs/
+out/
+build/
+__pycache__/
+*.pyc
+*.o
+*.elf
+*.raw
+*.su

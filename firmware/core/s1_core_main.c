@@ -1,0 +1,311 @@
+/* Lutista+ (DC-S1 V2.40) Stage-2 Core Runtime (A:\S1_DK.BIN @ 0x00E00000, ABI 2.1).
+ *
+ * 100% compatible with the already-flashed Stage-1 bootloader (S1___V24.bin).
+ * Wires: s1_hook + s1_kv + s1_key + s1_ui_mgr + s1_ui_render + .S1P slot loader.
+ */
+#include <stdint.h>
+#include "s1_sdk_abi.h"
+#include "s1_fw_syms.h"
+#include "s1_hook.h"
+
+extern int  s1_ui_init(void);
+extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
+extern int  s1_ui_render_init(void);
+
+typedef int32_t (*fw_vfs_open64_fn)(void *handle_28b, const char *path, uint32_t disp, uint32_t mode);
+typedef int32_t (*fw_vfs_read64_fn)(void *handle_28b, void *buf, uint32_t len);
+typedef int32_t (*fw_vfs_write64_fn)(void *handle_28b, const void *buf, uint32_t len);
+typedef int32_t (*fw_vfs_close64_fn)(void *handle_28b);
+
+#define FW_VFS_OPEN64  ((fw_vfs_open64_fn)(uintptr_t)(S1_FW_VFS_OPEN64 | 1u))
+#define FW_VFS_READ64  ((fw_vfs_read64_fn)(uintptr_t)(S1_FW_VFS_READ64 | 1u))
+#define FW_VFS_WRITE64 ((fw_vfs_write64_fn)(uintptr_t)(S1_FW_VFS_WRITE64 | 1u))
+#define FW_VFS_CLOSE64 ((fw_vfs_close64_fn)(uintptr_t)(S1_FW_VFS_CLOSE64 | 1u))
+
+static S1SdkApi g_sdk_api;
+static volatile S1BootstrapEnv *g_boot_env = 0;
+static uint8_t s_list_buf[512];
+
+static void core_copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    for (uint32_t i = 0u; i < n; ++i) dst[i] = src[i];
+}
+static void core_zero_bytes(uint8_t *dst, uint32_t n) {
+    for (uint32_t i = 0u; i < n; ++i) dst[i] = 0u;
+}
+static int core_mem_eq32(const uint8_t a[32], const uint8_t b[32]) {
+    uint32_t diff = 0u;
+    for (uint32_t i = 0u; i < 32u; ++i) diff |= (uint32_t)(a[i] ^ b[i]);
+    return diff == 0u;
+}
+
+static void core_log_str(const char *msg) {
+    if (!msg) return;
+    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    uint32_t h = cs->log_head;
+    while (*msg) { cs->log_buf[h % S1_LOG_BUF_SIZE] = *msg++; h++; }
+    cs->log_buf[h % S1_LOG_BUF_SIZE] = '\n';
+    h++;
+    cs->log_head = h;
+    if (g_boot_env && g_boot_env->dcache_clean)
+        g_boot_env->dcache_clean(S1_CORE_STATE_VA, (uint32_t)sizeof(S1CoreState));
+}
+
+static int32_t core_read_dma(void *handle_28b, uint8_t *io, uint32_t len) {
+    if (g_boot_env && g_boot_env->dcache_clean_inv)
+        g_boot_env->dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    int32_t n = FW_VFS_READ64(handle_28b, io, len);
+    if (g_boot_env && g_boot_env->dcache_clean_inv)
+        g_boot_env->dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    return n;
+}
+
+static int core_load_one_plugin(char drive_letter, const char *rel_name) {
+    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    char full_path[48];
+    uint32_t pos = 0u;
+    full_path[pos++] = drive_letter;
+    full_path[pos++] = ':';
+    full_path[pos++] = '\\';
+    uint32_t nlen = 0u;
+    while (rel_name[nlen] && pos < sizeof(full_path) - 1u) full_path[pos++] = rel_name[nlen++];
+    full_path[pos] = '\0';
+
+    uint32_t handle[8];
+    if (FW_VFS_OPEN64(handle, full_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
+        core_log_str("PLUG_OPEN_FAIL");
+        return -1;
+    }
+
+    uint8_t *io = (uint8_t *)g_boot_env->dma_bounce_buf;
+    uint32_t io_sz = g_boot_env->dma_bounce_size;
+    int32_t got = core_read_dma(handle, io, (uint32_t)sizeof(S1PluginHeader));
+    if (got != (int32_t)sizeof(S1PluginHeader)) {
+        FW_VFS_CLOSE64(handle);
+        core_log_str("PLUG_HDR_IO");
+        return -2;
+    }
+
+    S1PluginHeader hdr;
+    core_copy_bytes((uint8_t *)&hdr, io, (uint32_t)sizeof(S1PluginHeader));
+
+    uint32_t arena_end = S1_PLUGIN_ARENA_VA + (S1_PLUGIN_MAX_SLOTS * S1_PLUGIN_SLOT_SIZE);
+    if (hdr.magic != S1_PLUGIN_HDR_MAGIC ||
+        hdr.abi_major != S1_SDK_ABI_MAJOR ||
+        hdr.load_addr < S1_PLUGIN_ARENA_VA ||
+        hdr.load_addr >= arena_end ||
+        ((hdr.load_addr - S1_PLUGIN_ARENA_VA) % S1_PLUGIN_SLOT_SIZE) != 0u ||
+        hdr.payload_size == 0u ||
+        hdr.payload_size > S1_PLUGIN_SLOT_SIZE ||
+        hdr.bss_size > S1_PLUGIN_SLOT_SIZE - hdr.payload_size ||
+        hdr.entry_addr < hdr.load_addr ||
+        hdr.entry_addr >= hdr.load_addr + hdr.payload_size ||
+        !(hdr.entry_addr & 1u)) {
+        FW_VFS_CLOSE64(handle);
+        core_log_str("PLUG_BAD_HDR");
+        return -3;
+    }
+
+    uint8_t slot = (uint8_t)((hdr.load_addr - S1_PLUGIN_ARENA_VA) / S1_PLUGIN_SLOT_SIZE);
+    uint32_t slot_va = hdr.load_addr;
+    volatile S1PluginSlotInfo *info = &cs->slots[slot];
+    if (info->loaded) {
+        FW_VFS_CLOSE64(handle);
+        core_log_str("PLUG_SLOT_BUSY");
+        return -7;
+    }
+
+    for (uint32_t i = 0u; i < sizeof(info->name); ++i) info->name[i] = '\0';
+    for (uint32_t i = 0u; i < sizeof(info->name) - 1u && rel_name[i]; ++i) info->name[i] = rel_name[i];
+    info->slot = slot;
+
+    uint8_t *dst = (uint8_t *)(uintptr_t)slot_va;
+    uint32_t rem = hdr.payload_size;
+    uint32_t off = 0u;
+    while (rem > 0u) {
+        uint32_t chunk = (rem > io_sz) ? io_sz : rem;
+        int32_t n = core_read_dma(handle, io, chunk);
+        if (n <= 0 || (uint32_t)n > chunk) break;
+        core_copy_bytes(dst + off, io, (uint32_t)n);
+        off += (uint32_t)n;
+        rem -= (uint32_t)n;
+    }
+    FW_VFS_CLOSE64(handle);
+
+    if (off != hdr.payload_size) {
+        core_log_str("PLUG_READ_IO");
+        return -4;
+    }
+
+    uint32_t crc = g_boot_env->crc32(dst, hdr.payload_size);
+    uint8_t sha[32];
+    if (crc != hdr.crc32 || !g_boot_env->sha256 ||
+        g_boot_env->sha256(dst, hdr.payload_size, sha) != 0 ||
+        !core_mem_eq32(sha, hdr.sha256)) {
+        core_log_str("PLUG_BAD_HASH");
+        return -5;
+    }
+
+    core_zero_bytes(dst + hdr.payload_size, hdr.bss_size);
+    g_boot_env->icache_sync_smp(slot_va, hdr.payload_size + hdr.bss_size);
+
+    uint32_t before_hooks = s1_hook_active_count();
+    s1_hook_set_loading_owner((int32_t)slot);
+    s1_kv_set_loading_owner(rel_name);
+    s1_key_set_loading_owner((int32_t)slot);
+    s1_ui_set_loading_owner((int32_t)slot, rel_name);
+
+    s1_plugin_init_fn entry = (s1_plugin_init_fn)(uintptr_t)hdr.entry_addr;
+    int rc = entry(&g_sdk_api);
+
+    s1_hook_set_loading_owner(-1);
+    s1_kv_set_loading_owner(0);
+    s1_key_set_loading_owner(-1);
+    s1_ui_set_loading_owner(-1, 0);
+
+    if (rc != 0) {
+        (void)s1_hook_remove_owner((int32_t)slot);
+        (void)s1_key_remove_owner((int32_t)slot);
+        info->init_rc = (uint8_t)(rc & 0xFF);
+        core_log_str("PLUG_INIT_FAIL");
+        return -6;
+    }
+
+    uint32_t after_hooks = s1_hook_active_count();
+    info->loaded          = 1u;
+    info->init_rc         = 0u;
+    info->load_addr       = slot_va;
+    info->payload_size    = hdr.payload_size;
+    info->crc32           = crc;
+    info->hooks_installed = (after_hooks >= before_hooks) ? (after_hooks - before_hooks) : 0u;
+    core_log_str(rel_name);
+    return 0;
+}
+
+static void core_load_plugins_from_list(char drive_letter) {
+    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    char list_path[16];
+    list_path[0] = drive_letter; list_path[1] = ':'; list_path[2] = '\\';
+    const char *lname = "S1_PLUG.LST";
+    uint32_t p = 3u;
+    while (*lname) list_path[p++] = *lname++;
+    list_path[p] = '\0';
+
+    uint32_t handle[8];
+    if (FW_VFS_OPEN64(handle, list_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0) {
+        core_log_str("NO_PLUG_LST");
+        return;
+    }
+
+    uint8_t *io = (uint8_t *)g_boot_env->dma_bounce_buf;
+    int32_t n = core_read_dma(handle, io, (uint32_t)(sizeof(s_list_buf) - 1u));
+    FW_VFS_CLOSE64(handle);
+    if (n <= 0 || (uint32_t)n >= sizeof(s_list_buf)) return;
+
+    core_copy_bytes(s_list_buf, io, (uint32_t)n);
+    s_list_buf[n] = '\0';
+
+    uint32_t entries = 0u;
+    uint32_t i = 0u;
+    while (i < (uint32_t)n && entries < S1_PLUGIN_MAX_SLOTS) {
+        while (i < (uint32_t)n && (s_list_buf[i] == ' ' || s_list_buf[i] == '\t' ||
+                                   s_list_buf[i] == '\r' || s_list_buf[i] == '\n')) i++;
+        if (i >= (uint32_t)n) break;
+        if (s_list_buf[i] == '#') {
+            while (i < (uint32_t)n && s_list_buf[i] != '\n') i++;
+            continue;
+        }
+        char entry_name[32];
+        uint32_t elen = 0u;
+        while (i < (uint32_t)n && s_list_buf[i] != '\r' && s_list_buf[i] != '\n' &&
+               s_list_buf[i] != '#' && elen < sizeof(entry_name) - 1u) {
+            char c = (char)s_list_buf[i++];
+            if (c != ' ' && c != '\t') entry_name[elen++] = c;
+        }
+        while (i < (uint32_t)n && s_list_buf[i] != '\n') i++;
+        entry_name[elen] = '\0';
+        if (elen == 0u) continue;
+
+        entries++;
+        if (core_load_one_plugin(drive_letter, entry_name) == 0) cs->plugins_loaded++;
+        else cs->plugins_failed++;
+    }
+}
+
+__attribute__((section(".text.s1_core_main")))
+int s1_core_main(volatile S1BootstrapEnv *env) {
+    if (!env || env->magic != S1_DK_ENV_MAGIC) return -1;
+    g_boot_env = env;
+
+    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    volatile uint8_t *cp = (volatile uint8_t *)cs;
+    for (uint32_t i = 0u; i < sizeof(S1CoreState); ++i) cp[i] = 0u;
+    cs->abi_major   = S1_SDK_ABI_MAJOR;
+    cs->abi_minor   = S1_SDK_ABI_MINOR;
+    cs->struct_size = (uint32_t)sizeof(S1CoreState);
+
+    s1_hook_init(env);
+    s1_kv_init(env->drive_idx);
+    (void)s1_key_init();
+    (void)s1_ui_init();
+    (void)s1_ui_render_init();
+
+    /* Populate v2.0 + v2.1 SDK API table */
+    g_sdk_api.abi_major            = S1_SDK_ABI_MAJOR;
+    g_sdk_api.abi_minor            = S1_SDK_ABI_MINOR;
+    g_sdk_api.struct_size          = (uint32_t)sizeof(S1SdkApi);
+    g_sdk_api.boot_env             = env;
+    g_sdk_api.core_state           = cs;
+    g_sdk_api.hook_bl              = s1_hook_bl;
+    g_sdk_api.hook_inline          = s1_hook_inline;
+    g_sdk_api.hook_remove          = s1_hook_remove;
+    g_sdk_api.hook_active_count    = s1_hook_active_count;
+    g_sdk_api.hook_site_count      = s1_hook_site_count;
+    g_sdk_api.dcache_clean         = env->dcache_clean;
+    g_sdk_api.dcache_clean_inv     = env->dcache_clean_inv;
+    g_sdk_api.icache_sync_smp      = env->icache_sync_smp;
+    g_sdk_api.crc32                = env->crc32;
+    g_sdk_api.sha256               = env->sha256;
+    g_sdk_api.vfs_open64           = FW_VFS_OPEN64;
+    g_sdk_api.vfs_read64           = FW_VFS_READ64;
+    g_sdk_api.vfs_close64          = FW_VFS_CLOSE64;
+    g_sdk_api.log_str              = core_log_str;
+
+    g_sdk_api.vfs_write64          = FW_VFS_WRITE64;
+    g_sdk_api.kv_open_self         = s1_kv_open_self;
+    g_sdk_api.kv_mod_name          = s1_kv_mod_name;
+    g_sdk_api.kv_get_i32           = s1_kv_get_i32;
+    g_sdk_api.kv_set_i32           = s1_kv_set_i32;
+    g_sdk_api.kv_get_u32           = s1_kv_get_u32;
+    g_sdk_api.kv_set_u32           = s1_kv_set_u32;
+    g_sdk_api.kv_get_str           = s1_kv_get_str;
+    g_sdk_api.kv_set_str           = s1_kv_set_str;
+    g_sdk_api.kv_get_blob          = s1_kv_get_blob;
+    g_sdk_api.kv_set_blob          = s1_kv_set_blob;
+    g_sdk_api.kv_del               = s1_kv_del;
+    g_sdk_api.kv_flush             = s1_kv_flush;
+    g_sdk_api.key_register         = s1_key_register;
+    g_sdk_api.key_unregister       = s1_key_unregister;
+    g_sdk_api.key_get_screen_state = s1_key_get_screen_state;
+    g_sdk_api.ui_register_plugin   = s1_ui_register_plugin;
+    g_sdk_api.ui_show_toast        = s1_ui_show_toast;
+    g_sdk_api.ui_invalidate        = s1_ui_invalidate;
+
+    core_log_str("LUTISTA_CORE_2_1");
+
+    char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
+    core_load_plugins_from_list(drv);
+
+    cs->active_hooks = s1_hook_active_count();
+    cs->active_sites = s1_hook_site_count();
+    __asm__ volatile("dmb sy" ::: "memory");
+    cs->magic = S1_CORE_STATE_MAGIC;
+
+    env->stage2_proof_magic = S1_STAGE2_PROOF_MAGIC;
+    env->stage2_runs++;
+
+    if (env->dcache_clean) {
+        env->dcache_clean(S1_CORE_STATE_VA, (uint32_t)sizeof(S1CoreState));
+        env->dcache_clean(S1_BOOT_ENV_VA, (uint32_t)sizeof(S1BootstrapEnv));
+    }
+    return 0;
+}

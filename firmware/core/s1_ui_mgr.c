@@ -1,0 +1,731 @@
+/* Lutista+ (DC-S1 V2.40) Cine Rail Menu Panel & 2-Row Live View Quick Float Manager.
+ *
+ * Strictly implements .docs/lutista-ui-design-spec.md + lutista-ui-prototype.html:
+ *   1. Native Menu Entry: Hooks Setup -> Others -> Online Manual (0x005CAFD4 %4==0)
+ *   2. Top Plugin Tabs + built-in CORE tab; 7-row scrollable list; SUBPAGE stack
+ *   3. Auto-injected per-plugin float controls ("快速浮窗呼出开关" & "浮窗呼出快捷键")
+ *      whenever float_items != NULL, with cross-plugin hotkey conflict detection Toast!
+ *   4. Live View 2-Row Translucent Float:
+ *        - Triggered by long-press (~450ms) of plugin's bound Fn key (short press
+ *          re-injected cleanly to stock; disabled float -> zero-overhead passthrough!)
+ *        - Row 1 (options): LEFT / RIGHT / FRONT_DIAL
+ *        - Row 2 (concrete choices/value): UP / DOWN / REAR_DIAL / MENU-SET
+ *        - DISP: temporary peek hide/restore
+ *        - BACK: close float + flush KV
+ *        - HALF shutter: instant close + PASS shutter to stock (zero capture delay!)
+ *   5. Auto KV persistence via s1_kv for S1_UI_FLAG_PERSIST items + float settings
+ *      + CORE global float master switch (flushed synchronously on close, NEVER in render!).
+ */
+#include <stdint.h>
+#include "s1_ui_abi.h"
+#include "s1_key_abi.h"
+#include "s1_kv_abi.h"
+#include "s1_sdk_abi.h"
+#include "s1_fw_syms.h"
+#include "s1_hook.h"
+
+#define S1_UI_MAX_MERGED_ITEMS 32u
+
+typedef struct {
+    uint8_t               in_use;
+    int8_t                owner_slot;
+    char                  file_name[16];
+    S1KvHandle            kv;
+    const S1UiPluginDesc *desc;
+    int32_t               float_en;
+    int32_t               float_hotkey; /* 0..4 -> FN1/FN2/FN3/FN4/AFON */
+    S1UiItem              inj_float_en;
+    S1UiItem              inj_float_key;
+    uint16_t              menu_cursor;
+    uint16_t              float_cursor;
+} S1UiPluginRec;
+
+typedef struct {
+    const S1UiPage *page;
+    uint16_t        cursor;
+} S1UiNavFrame;
+
+typedef struct {
+    uint8_t  active;
+    uint8_t  kind;
+    uint32_t until_tick;
+    char     msg[S1_UI_TOAST_MAX];
+} S1UiToast;
+
+static const char *const S_HOTKEY_OPTS[5] = {
+    "长按 Fn1|Hold Fn1",
+    "长按 Fn2|Hold Fn2",
+    "长按 Fn3|Hold Fn3",
+    "长按 Fn4|Hold Fn4",
+    "长按 AF-ON|Hold AF-ON"
+};
+
+static S1UiRuntimeState s_ui;
+static S1UiPluginRec    s_plugins[S1_UI_MAX_PLUGINS];
+static S1UiNavFrame     s_nav[S1_UI_NAV_DEPTH];
+static S1UiToast        s_toast;
+static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
+static int32_t          s_global_float_en = 1;
+static uint16_t         s_core_cursor = 0u;
+static const S1UiItem  *s_confirm_item = 0;
+static int32_t          s_loading_slot = -1;
+static char             s_loading_file[16];
+static uint32_t         s_last_tick = 0u;
+
+/* Dynamic Core telemetry buffers for CORE tab INFO rows */
+static void fmt_core_entry(char *buf, uint32_t cap);
+static void fmt_core_slots(char *buf, uint32_t cap);
+static void fmt_core_tick(char *buf, uint32_t cap);
+static int  act_core_save(void *ctx);
+static void on_global_float_chg(int32_t v);
+
+static const S1UiItem S_CORE_ITEMS[5] = {
+    {
+        .type = S1_UI_TOGGLE,
+        .flags = S1_UI_FLAG_PERSIST,
+        .persist_id = 1u,
+        .label = "全局 Live View 浮窗总开关|Global Quick Float",
+        .u.toggle = { &s_global_float_en, on_global_float_chg }
+    },
+    {
+        .type = S1_UI_ACTION,
+        .flags = 0u,
+        .persist_id = 0u,
+        .label = "立即保存全部配置到卡|Flush KV Config Now",
+        .u.action = { "保存|SAVE", act_core_save, 0 }
+    },
+    {
+        .type = S1_UI_INFO,
+        .flags = 0u,
+        .persist_id = 0u,
+        .label = "原生菜单入口|Native Menu Entry",
+        .u.info = { 0u, fmt_core_entry }
+    },
+    {
+        .type = S1_UI_INFO,
+        .flags = 0u,
+        .persist_id = 0u,
+        .label = "槽位 / 活跃 Hook|Plugins / Hooks",
+        .u.info = { 500u, fmt_core_slots }
+    },
+    {
+        .type = S1_UI_INFO,
+        .flags = 0u,
+        .persist_id = 0u,
+        .label = "uiTSK 实时心跳|uiTSK Heartbeat",
+        .u.info = { 500u, fmt_core_tick }
+    }
+};
+
+#ifndef S1_HOST_TEST
+typedef void (*fw_online_manual_fn)(uint32_t mode, uint32_t flag);
+static fw_online_manual_fn s_next_online_manual = 0;
+static S1HookId            s_online_manual_id = S1_HOOK_INVALID_ID;
+#endif
+
+static S1KeyHandle s_ui_key_all_h = S1_KEY_INVALID_HANDLE;
+static S1KeyHandle s_lp_handles[5] = {
+    S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE,
+    S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE
+};
+
+static void ui_str_copy(char *dst, uint32_t cap, const char *src) {
+    if (!dst || cap == 0u) return;
+    if (!src) { dst[0] = '\0'; return; }
+    uint32_t i = 0u;
+    while (src[i] && i < cap - 1u) { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+}
+
+static uint32_t ui_append_str(char *dst, uint32_t pos, uint32_t cap, const char *s) {
+    if (!dst || !s || cap == 0u) return pos;
+    while (*s && pos + 1u < cap) dst[pos++] = *s++;
+    dst[pos] = '\0';
+    return pos;
+}
+
+static uint32_t ui_append_u32(char *dst, uint32_t pos, uint32_t cap, uint32_t v) {
+    char tmp[12];
+    uint32_t n = 0u;
+    if (v == 0u) tmp[n++] = '0';
+    else {
+        while (v > 0u && n < sizeof(tmp)) {
+            tmp[n++] = (char)('0' + (v % 10u));
+            v /= 10u;
+        }
+    }
+    while (n > 0u && pos + 1u < cap) dst[pos++] = tmp[--n];
+    if (cap > 0u) dst[pos] = '\0';
+    return pos;
+}
+
+static void make_persist_key(uint16_t pid, char out[16]) {
+    uint32_t p = 0u;
+    out[p++] = '_';
+    out[p++] = 'u';
+    p = ui_append_u32(out, p, 16u, pid);
+    out[p] = '\0';
+}
+
+static void fmt_core_entry(char *buf, uint32_t cap) {
+    ui_str_copy(buf, cap, "设置→其他→在线使用手册");
+}
+
+static void fmt_core_slots(char *buf, uint32_t cap) {
+    uint32_t p = 0u;
+    p = ui_append_u32(buf, p, cap, s_ui.plugin_count);
+    p = ui_append_str(buf, p, cap, "/12 UI · ");
+    p = ui_append_u32(buf, p, cap, s1_hook_active_count());
+    (void)ui_append_str(buf, p, cap, " Hooks");
+}
+
+static void fmt_core_tick(char *buf, uint32_t cap) {
+    uint32_t p = 0u;
+    p = ui_append_str(buf, p, cap, "TICK #");
+    (void)ui_append_u32(buf, p, cap, s_last_tick);
+}
+
+static int act_core_save(void *ctx) {
+    (void)ctx;
+    int rc = s1_kv_flush();
+    s1_ui_show_toast(rc == S1_KV_OK ? "全部配置已写入 S1_UD_A/B.BIN" : "KV 写入失败",
+                     rc == S1_KV_OK ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
+    return rc;
+}
+
+static void ui_sync_long_press_bindings(void);
+
+static void on_global_float_chg(int32_t v) {
+    s_ui.global_float_en = v ? 1u : 0u;
+    if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", v ? 1 : 0);
+    ui_sync_long_press_bindings();
+}
+
+static uint16_t hotkey_enum_to_key_id(int32_t hk) {
+    switch (hk) {
+        case 0: return S1_KEY_ID_FN1;
+        case 1: return S1_KEY_ID_FN2;
+        case 2: return S1_KEY_ID_FN3;
+        case 3: return S1_KEY_ID_FN4;
+        case 4: return S1_KEY_ID_AF_ON;
+        default: return 0u;
+    }
+}
+
+static int32_t default_hotkey_to_opt_idx(uint8_t hk) {
+    if (hk >= S1_UI_HOTKEY_FN1 && hk <= S1_UI_HOTKEY_AFON)
+        return (int32_t)(hk - S1_UI_HOTKEY_FN1);
+    return 0;
+}
+
+static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
+    if (!rec || !rec->in_use || rec->kv < 0 || !rec->desc) return;
+    if (rec->desc->float_items && rec->desc->float_count > 0u) {
+        if (save) {
+            (void)s1_kv_set_i32(rec->kv, "_flt_en", rec->float_en ? 1 : 0);
+            (void)s1_kv_set_i32(rec->kv, "_flt_hk", rec->float_hotkey);
+        } else {
+            int32_t v = 0;
+            if (s1_kv_get_i32(rec->kv, "_flt_en", &v) == S1_KV_OK) rec->float_en = v ? 1 : 0;
+            if (s1_kv_get_i32(rec->kv, "_flt_hk", &v) == S1_KV_OK && v >= 0 && v < 5) rec->float_hotkey = v;
+        }
+    }
+    for (uint16_t i = 0u; i < rec->desc->main_count; ++i) {
+        const S1UiItem *it = &rec->desc->main_items[i];
+        if (!(it->flags & S1_UI_FLAG_PERSIST) || it->persist_id == 0u) continue;
+        char k[16];
+        make_persist_key(it->persist_id, k);
+        int32_t *vp = 0;
+        if (it->type == S1_UI_TOGGLE) vp = it->u.toggle.val;
+        else if (it->type == S1_UI_ENUM) vp = it->u.enm.val;
+        else if (it->type == S1_UI_INT) vp = it->u.num.val;
+        if (!vp) continue;
+
+        if (save) {
+            (void)s1_kv_set_i32(rec->kv, k, *vp);
+        } else {
+            int32_t v = 0;
+            if (s1_kv_get_i32(rec->kv, k, &v) == S1_KV_OK) {
+                if (it->type == S1_UI_TOGGLE) v = v ? 1 : 0;
+                else if (it->type == S1_UI_ENUM && it->u.enm.count > 0u) {
+                    if (v < 0 || v >= (int32_t)it->u.enm.count) v = 0;
+                } else if (it->type == S1_UI_INT) {
+                    if (v < it->u.num.min) v = it->u.num.min;
+                    if (v > it->u.num.max) v = it->u.num.max;
+                }
+                *vp = v;
+            }
+        }
+    }
+}
+
+static void ui_flush_all_kv(void) {
+    if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
+    for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
+        ui_persist_plugin_items(&s_plugins[i], 1);
+    (void)s1_kv_flush();
+}
+
+static void ui_check_hotkey_conflict(uint8_t changed_idx) {
+    const S1UiPluginRec *a = &s_plugins[changed_idx];
+    if (!a->in_use || !a->float_en || !a->desc || !a->desc->float_items) return;
+    for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
+        if (i == changed_idx) continue;
+        const S1UiPluginRec *b = &s_plugins[i];
+        if (!b->in_use || !b->float_en || !b->desc || !b->desc->float_items) continue;
+        if (a->float_hotkey == b->float_hotkey) {
+            char msg[S1_UI_TOAST_MAX];
+            uint32_t p = 0u;
+            p = ui_append_str(msg, p, sizeof(msg), "快捷键冲突: ");
+            p = ui_append_str(msg, p, sizeof(msg), a->desc->tab_title);
+            p = ui_append_str(msg, p, sizeof(msg), " / ");
+            (void)ui_append_str(msg, p, sizeof(msg), b->desc->tab_title);
+            s1_ui_show_toast(msg, S1_UI_TOAST_WARN);
+            return;
+        }
+    }
+}
+
+static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
+    int32_t hk_idx = (int32_t)(intptr_t)ctx;
+    (void)ev;
+    if (s_ui.mode != S1_UI_MODE_CLOSED) return S1_KEY_PASS;
+    if (!s_global_float_en) return S1_KEY_PASS;
+
+    for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
+        const S1UiPluginRec *r = &s_plugins[i];
+        if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count > 0u &&
+            r->float_en && r->float_hotkey == hk_idx) {
+            s_ui.mode = S1_UI_MODE_FLOAT;
+            s_ui.active_float_idx = i;
+            s_ui.disp_peek = 0u;
+            s_ui.open_float_cnt++;
+            s_confirm_item = 0;
+            s1_ui_invalidate();
+            return S1_KEY_CONSUME;
+        }
+    }
+    return S1_KEY_PASS;
+}
+
+static void ui_sync_long_press_bindings(void) {
+    /* Only register long-press hooks for hotkeys actively bound by an enabled float plugin!
+     * When disabled (or global master OFF), NO hook is registered -> 100% native passthrough! */
+    uint8_t need[5] = { 0u, 0u, 0u, 0u, 0u };
+    if (s_global_float_en) {
+        for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
+            const S1UiPluginRec *r = &s_plugins[i];
+            if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count > 0u &&
+                r->float_en && r->float_hotkey >= 0 && r->float_hotkey < 5) {
+                need[r->float_hotkey] = 1u;
+            }
+        }
+    }
+    s1_key_set_loading_owner(-1);
+    for (int32_t hk = 0; hk < 5; ++hk) {
+        if (need[hk] && s_lp_handles[hk] == S1_KEY_INVALID_HANDLE) {
+            S1KeyHookSpec sp = {
+                .key_id = hotkey_enum_to_key_id(hk),
+                .events = S1_KEY_EV_LONG_PRESS,
+                .scope = S1_KEY_SCOPE_LIVEVIEW,
+                .long_press_ms = S1_KEY_DEFAULT_LONG_PRESS_MS,
+                .priority = 240u,
+                .reserved = 0u,
+                .cb = on_liveview_long_press,
+                .ctx = (void *)(intptr_t)hk,
+            };
+            s_lp_handles[hk] = s1_key_register(&sp);
+        } else if (!need[hk] && s_lp_handles[hk] != S1_KEY_INVALID_HANDLE) {
+            (void)s1_key_unregister(s_lp_handles[hk]);
+            s_lp_handles[hk] = S1_KEY_INVALID_HANDLE;
+        }
+    }
+}
+
+/* --- Active item resolution (includes core-injected float controls) --- */
+uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
+    if (!out_ptrs || max_ptrs == 0u) return 0u;
+    if (s_ui.mode == S1_UI_MODE_FLOAT) {
+        if (s_ui.active_float_idx >= s_ui.plugin_count) return 0u;
+        const S1UiPluginRec *r = &s_plugins[s_ui.active_float_idx];
+        uint16_t n = 0u;
+        for (uint16_t i = 0u; i < r->desc->float_count && n < max_ptrs; ++i)
+            out_ptrs[n++] = &r->desc->float_items[i];
+        return n;
+    }
+    if (s_ui.nav_depth > 0u) {
+        const S1UiPage *pg = s_nav[s_ui.nav_depth - 1u].page;
+        uint16_t n = 0u;
+        for (uint16_t i = 0u; i < pg->count && n < max_ptrs; ++i)
+            out_ptrs[n++] = &pg->items[i];
+        return n;
+    }
+    /* Built-in CORE tab is always last (index == s_ui.plugin_count) */
+    if (s_ui.active_tab >= s_ui.plugin_count) {
+        uint16_t n = 0u;
+        for (uint16_t i = 0u; i < 5u && n < max_ptrs; ++i)
+            out_ptrs[n++] = &S_CORE_ITEMS[i];
+        return n;
+    }
+    const S1UiPluginRec *r = &s_plugins[s_ui.active_tab];
+    uint16_t n = 0u;
+    for (uint16_t i = 0u; i < r->desc->main_count && n < max_ptrs; ++i)
+        out_ptrs[n++] = &r->desc->main_items[i];
+    if (r->desc->float_items && r->desc->float_count > 0u) {
+        if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_en;
+        if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_key;
+    }
+    return n;
+}
+
+uint16_t s1_ui_get_active_cursor(void) {
+    if (s_ui.mode == S1_UI_MODE_FLOAT)
+        return (s_ui.active_float_idx < s_ui.plugin_count) ? s_plugins[s_ui.active_float_idx].float_cursor : 0u;
+    if (s_ui.nav_depth > 0u)
+        return s_nav[s_ui.nav_depth - 1u].cursor;
+    if (s_ui.active_tab >= s_ui.plugin_count)
+        return s_core_cursor;
+    return s_plugins[s_ui.active_tab].menu_cursor;
+}
+
+static void set_active_cursor(uint16_t c) {
+    if (s_ui.mode == S1_UI_MODE_FLOAT) {
+        if (s_ui.active_float_idx < s_ui.plugin_count) s_plugins[s_ui.active_float_idx].float_cursor = c;
+    } else if (s_ui.nav_depth > 0u) {
+        s_nav[s_ui.nav_depth - 1u].cursor = c;
+    } else if (s_ui.active_tab >= s_ui.plugin_count) {
+        s_core_cursor = c;
+    } else {
+        s_plugins[s_ui.active_tab].menu_cursor = c;
+    }
+}
+
+static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
+    if (!it || (it->flags & S1_UI_FLAG_DISABLED)) return;
+    if (it->type == S1_UI_TOGGLE && it->u.toggle.val) {
+        int32_t nv = (*it->u.toggle.val) ? 0 : 1;
+        *it->u.toggle.val = nv;
+        if (it->u.toggle.on_change) it->u.toggle.on_change(nv);
+        /* Check if this was a core-injected float toggle */
+        if (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_ui.active_tab < s_ui.plugin_count &&
+            it == &s_plugins[s_ui.active_tab].inj_float_en) {
+            ui_sync_long_press_bindings();
+            if (nv) ui_check_hotkey_conflict(s_ui.active_tab);
+            s1_ui_show_toast(nv ? "快速浮窗已开启" : "快速浮窗已关闭（快捷键透传原厂）", S1_UI_TOAST_INFO);
+        }
+    } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.count > 0u) {
+        int32_t n = (int32_t)it->u.enm.count;
+        int32_t nv = (*it->u.enm.val + (dir > 0 ? 1 : -1) + n) % n;
+        *it->u.enm.val = nv;
+        if (it->u.enm.on_change) it->u.enm.on_change(nv);
+        if (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_ui.active_tab < s_ui.plugin_count &&
+            it == &s_plugins[s_ui.active_tab].inj_float_key) {
+            ui_sync_long_press_bindings();
+            ui_check_hotkey_conflict(s_ui.active_tab);
+        }
+    } else if (it->type == S1_UI_INT && it->u.num.val) {
+        int32_t step = it->u.num.step > 0 ? it->u.num.step : 1;
+        if (coarse) {
+            int32_t mult = it->u.num.coarse_mult > 0 ? it->u.num.coarse_mult : 4;
+            step *= mult;
+        }
+        int32_t nv = *it->u.num.val + (dir > 0 ? step : -step);
+        if (nv < it->u.num.min) nv = it->u.num.min;
+        if (nv > it->u.num.max) nv = it->u.num.max;
+        if (nv != *it->u.num.val) {
+            *it->u.num.val = nv;
+            if (it->u.num.on_change) it->u.num.on_change(nv);
+        }
+    }
+    s_ui.dirty = 1u;
+}
+
+static void trigger_item(const S1UiItem *it) {
+    if (!it || (it->flags & S1_UI_FLAG_DISABLED)) return;
+    if (it->type == S1_UI_TOGGLE || it->type == S1_UI_ENUM) {
+        adjust_item(it, 1, 0);
+    } else if (it->type == S1_UI_SUBPAGE && it->u.subpage.page && s_ui.nav_depth < S1_UI_NAV_DEPTH) {
+        s_nav[s_ui.nav_depth].page = it->u.subpage.page;
+        s_nav[s_ui.nav_depth].cursor = 0u;
+        s_ui.nav_depth++;
+        s_ui.dirty = 1u;
+    } else if (it->type == S1_UI_ACTION && it->u.action.on_trigger) {
+        if ((it->flags & S1_UI_FLAG_CONFIRM) && s_confirm_item != it) {
+            s_confirm_item = it;
+            s1_ui_show_toast("再按一次 MENU/SET 确认执行", S1_UI_TOAST_WARN);
+            return;
+        }
+        s_confirm_item = 0;
+        (void)it->u.action.on_trigger(it->u.action.ctx);
+        s_ui.dirty = 1u;
+    }
+}
+
+static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
+    (void)ctx;
+    s_last_tick = ev->tick;
+    if (s_toast.active && ev->tick >= s_toast.until_tick) {
+        s_toast.active = 0u;
+        s_ui.dirty = 1u;
+    }
+    if (s_ui.mode == S1_UI_MODE_CLOSED) return S1_KEY_PASS;
+
+    uint16_t k = ev->key_id;
+    /* HALF/FULL shutter: close IMMEDIATELY and PASS to stock (zero capture delay!) */
+    if (k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL) {
+        s1_ui_close();
+        return S1_KEY_PASS;
+    }
+
+    if (k != S1_KEY_ID_CENTER && k != S1_KEY_ID_JOY_CENTER)
+        s_confirm_item = 0;
+
+    /* DISP temporary peek hide/restore in Live View Float */
+    if (k == S1_KEY_ID_DISP && s_ui.mode == S1_UI_MODE_FLOAT) {
+        s_ui.disp_peek = s_ui.disp_peek ? 0u : 1u;
+        s1_ui_invalidate();
+        return S1_KEY_CONSUME_ALL;
+    }
+
+    const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t cnt = s1_ui_get_active_items(items, S1_UI_MAX_MERGED_ITEMS);
+    uint16_t cur = s1_ui_get_active_cursor();
+    if (cnt > 0u && cur >= cnt) { cur = (uint16_t)(cnt - 1u); set_active_cursor(cur); }
+    const S1UiItem *focused = (cnt > 0u) ? items[cur] : 0;
+
+    if (s_ui.mode == S1_UI_MODE_FLOAT) {
+        /* 2-Row Float Dual-Axis Mapping (.docs spec Section 3):
+         *   Row 1 (options): LEFT/RIGHT / JOY_L/R / FRONT_DIAL
+         *   Row 2 (values) : UP/DOWN / JOY_U/D / REAR_DIAL / SET
+         */
+        if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_FRONT_DIAL_L) {
+            if (cnt > 0u) set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_FRONT_DIAL_R) {
+            if (cnt > 0u) set_active_cursor((uint16_t)((cur + 1u) % cnt));
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP || k == S1_KEY_ID_REAR_DIAL_L) {
+            adjust_item(focused, -1, 0);
+        } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN || k == S1_KEY_ID_REAR_DIAL_R) {
+            adjust_item(focused, 1, 0);
+        } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+            trigger_item(focused);
+        } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
+            s1_ui_close();
+            return S1_KEY_CONSUME_ALL;
+        }
+        if (s_ui.dirty) s1_ui_invalidate();
+        return S1_KEY_CONSUME_ALL;
+    }
+
+    /* Menu Main Panel Mapping (.docs spec Section 3) */
+    if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP) {
+        if (cnt > 0u) set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN) {
+        if (cnt > 0u) set_active_cursor((uint16_t)((cur + 1u) % cnt));
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_REAR_DIAL_L) {
+        adjust_item(focused, -1, 0);
+    } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_REAR_DIAL_R) {
+        if ((k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT) && focused && focused->type == S1_UI_SUBPAGE)
+            trigger_item(focused);
+        else
+            adjust_item(focused, 1, 0);
+    } else if (k == S1_KEY_ID_FRONT_DIAL_L || k == S1_KEY_ID_FRONT_DIAL_R) {
+        int32_t dir = (k == S1_KEY_ID_FRONT_DIAL_R) ? 1 : -1;
+        if (s_ui.nav_depth == 0u) {
+            uint8_t total_tabs = (uint8_t)(s_ui.plugin_count + 1u); /* +1 for CORE */
+            s_ui.active_tab = (uint8_t)((s_ui.active_tab + total_tabs + (dir > 0 ? 1u : (total_tabs - 1u))) % total_tabs);
+            s_ui.dirty = 1u;
+        } else if (focused && focused->type == S1_UI_INT) {
+            adjust_item(focused, dir, 1); /* coarse step */
+        } else {
+            adjust_item(focused, dir, 0);
+        }
+    } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+        trigger_item(focused);
+    } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
+        if (s_ui.nav_depth > 0u) {
+            s_ui.nav_depth--;
+            s_ui.dirty = 1u;
+        } else {
+            s1_ui_close();
+            return S1_KEY_CONSUME_ALL;
+        }
+    }
+    if (s_ui.dirty) s1_ui_invalidate();
+    return S1_KEY_CONSUME_ALL;
+}
+
+#ifndef S1_HOST_TEST
+static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
+    (void)mode;
+    (void)flag;
+    s1_ui_open_menu();
+}
+#endif
+
+int s1_ui_init(void) {
+    s_ui.magic = S1_UI_STATE_MAGIC;
+    s_ui.mode = S1_UI_MODE_CLOSED;
+    s_ui.disp_peek = 0u;
+    s_ui.active_tab = 0u;
+    s_ui.active_float_idx = 0u;
+    s_ui.plugin_count = 0u;
+    s_ui.nav_depth = 0u;
+    s_ui.global_float_en = 1u;
+    s_ui.dirty = 0u;
+    s_ui.open_menu_cnt = 0u;
+    s_ui.open_float_cnt = 0u;
+    s_ui.render_cnt = 0u;
+    s_ui.egl_epoch = 0u;
+    s_ui.gpu_reinit_cnt = 0u;
+    s_ui.vg_err_cnt = 0u;
+    s_ui.last_vg_err = 0u;
+    s_confirm_item = 0;
+    s_toast.active = 0u;
+    s_core_cursor = 0u;
+
+    for (uint32_t i = 0u; i < S1_UI_MAX_PLUGINS; ++i) s_plugins[i].in_use = 0u;
+    for (uint32_t i = 0u; i < 5u; ++i) s_lp_handles[i] = S1_KEY_INVALID_HANDLE;
+
+    s_core_kv = s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1u);
+    int32_t gflt = 1;
+    if (s_core_kv >= 0 && s1_kv_get_i32(s_core_kv, "_g_flt", &gflt) == S1_KV_OK) {
+        s_global_float_en = gflt ? 1 : 0;
+        s_ui.global_float_en = (uint8_t)s_global_float_en;
+    }
+
+    /* High-priority (250) UI key interceptor for Menu/Float active states */
+    s1_key_set_loading_owner(-1);
+    S1KeyHookSpec all_sp = {
+        .key_id = S1_KEY_ID_ANY,
+        .events = S1_KEY_EV_PRESS | S1_KEY_EV_REPEAT,
+        .scope = S1_KEY_SCOPE_ALL,
+        .long_press_ms = 0u,
+        .priority = 250u,
+        .reserved = 0u,
+        .cb = ui_on_key,
+        .ctx = 0,
+    };
+    s_ui_key_all_h = s1_key_register(&all_sp);
+
+#ifndef S1_HOST_TEST
+    s1_hook_set_loading_owner(-1);
+    (void)s1_hook_bl(S1_SITE_ONLINE_MANUAL_CALL, (void *)ui_on_online_manual_open,
+                     &s_online_manual_id, (void **)&s_next_online_manual);
+#endif
+    return 0;
+}
+
+void s1_ui_set_loading_owner(int32_t slot, const char *file_name) {
+    s_loading_slot = slot;
+    ui_str_copy(s_loading_file, sizeof(s_loading_file), file_name ? file_name : "");
+}
+
+int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
+    if (!desc || !desc->tab_title || s_ui.plugin_count >= S1_UI_MAX_PLUGINS)
+        return -1;
+
+    uint8_t idx = s_ui.plugin_count++;
+    S1UiPluginRec *r = &s_plugins[idx];
+    r->in_use = 1u;
+    r->owner_slot = (int8_t)s_loading_slot;
+    ui_str_copy(r->file_name, sizeof(r->file_name), s_loading_file[0] ? s_loading_file : desc->tab_title);
+    r->kv = s1_kv_open_internal(r->file_name, 0u);
+    r->desc = desc;
+    r->float_en = desc->default_float_en ? 1 : 0;
+    r->float_hotkey = default_hotkey_to_opt_idx(desc->default_hotkey);
+    r->menu_cursor = 0u;
+    r->float_cursor = 0u;
+
+    /* Prepare auto-injected float controls (spec Section 2.1) */
+    r->inj_float_en.type = S1_UI_TOGGLE;
+    r->inj_float_en.flags = 0u;
+    r->inj_float_en.persist_id = 0u;
+    r->inj_float_en.label = "快速浮窗呼出开关|Live View Quick Float";
+    r->inj_float_en.u.toggle.val = &r->float_en;
+    r->inj_float_en.u.toggle.on_change = 0;
+
+    r->inj_float_key.type = S1_UI_ENUM;
+    r->inj_float_key.flags = 0u;
+    r->inj_float_key.persist_id = 0u;
+    r->inj_float_key.label = "浮窗呼出快捷键|Float Hotkey";
+    r->inj_float_key.u.enm.val = &r->float_hotkey;
+    r->inj_float_key.u.enm.opts = S_HOTKEY_OPTS;
+    r->inj_float_key.u.enm.count = 5u;
+    r->inj_float_key.u.enm.on_change = 0;
+
+    /* Restore persisted values from s1_kv before first render! */
+    ui_persist_plugin_items(r, 0);
+    ui_sync_long_press_bindings();
+    return (int)idx;
+}
+
+void s1_ui_show_toast(const char *msg, uint8_t kind) {
+    if (!msg) return;
+    s_toast.active = 1u;
+    s_toast.kind = kind;
+    s_toast.until_tick = s_last_tick + 100u; /* ~2 seconds @ 50Hz */
+    ui_str_copy(s_toast.msg, sizeof(s_toast.msg), msg);
+    s1_ui_invalidate();
+}
+
+void s1_ui_invalidate(void) {
+    s_ui.dirty = 1u;
+#ifndef S1_HOST_TEST
+    typedef void (*fw_commit_ui_fn)(void);
+    ((fw_commit_ui_fn)(uintptr_t)(S1_FW_COMMIT_UI | 1u))();
+#endif
+}
+
+void s1_ui_open_menu(void) {
+    s_ui.mode = S1_UI_MODE_MENU;
+    s_ui.disp_peek = 0u;
+    s_ui.nav_depth = 0u;
+    s_confirm_item = 0;
+    s_ui.open_menu_cnt++;
+    s1_ui_invalidate();
+}
+
+void s1_ui_close(void) {
+    if (s_ui.mode == S1_UI_MODE_CLOSED) return;
+    s_ui.mode = S1_UI_MODE_CLOSED;
+    s_ui.disp_peek = 0u;
+    s_ui.nav_depth = 0u;
+    s_confirm_item = 0;
+    ui_flush_all_kv();
+    s1_ui_invalidate();
+}
+
+const S1UiRuntimeState *s1_ui_get_state(void) {
+    return &s_ui;
+}
+
+const char *s1_ui_get_toast(uint8_t *out_kind) {
+    if (!s_toast.active) return 0;
+    if (out_kind) *out_kind = s_toast.kind;
+    return s_toast.msg;
+}
+
+const char *s1_ui_get_tab_title(uint8_t tab_idx) {
+    if (tab_idx < s_ui.plugin_count && s_plugins[tab_idx].desc)
+        return s_plugins[tab_idx].desc->tab_title;
+    return "CORE";
+}
+
+const char *s1_ui_get_tab_file(uint8_t tab_idx) {
+    if (tab_idx < s_ui.plugin_count)
+        return s_plugins[tab_idx].file_name;
+    return "S1_DK.BIN";
+}
+
+int s1_ui_is_confirming(const S1UiItem *it) {
+    return (it && s_confirm_item == it) ? 1 : 0;
+}
+
+const char *s1_ui_get_subpage_title(void) {
+    if (s_ui.nav_depth == 0u) return 0;
+    return s_nav[s_ui.nav_depth - 1u].page->title;
+}

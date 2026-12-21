@@ -1,0 +1,351 @@
+/* Comprehensive x86 Host Unit Tests for Lutista+ Core Foundation:
+ *   1. s1_hook: Redline firewall, %4==0 alignment, 05_postboot1 gate, chained remove
+ *   2. s1_kv  : A/B ping-pong persistence, CRC corruption fallback, namespace isolation, quota
+ *   3. s1_key : Priority dispatch, defer-on-press long-press Fn, short-press reinjection, consume-all
+ *   4. s1_ui  : Menu tabs + auto-injected float controls + hotkey conflict Toast + subpage +
+ *               confirm ACTION + 2-row Live View float + DISP peek + HALF shutter passthrough + KV restore
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "s1_hook.h"
+#include "s1_kv_abi.h"
+#include "s1_key_abi.h"
+#include "s1_ui_abi.h"
+#include "s1_fw_syms.h"
+
+typedef int (*s1_kv_host_read_fn)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len);
+typedef int (*s1_kv_host_write_fn)(const char *path, const uint8_t *buf, uint32_t len);
+extern void s1_kv_host_set_io(s1_kv_host_read_fn rd, s1_kv_host_write_fn wr);
+extern int  s1_ui_init(void);
+extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
+extern const S1UiRuntimeState *s1_ui_get_state(void);
+extern uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
+extern const char *s1_ui_get_toast(uint8_t *out_kind);
+
+/* --- Mock in-memory A/B card storage --- */
+static uint8_t  g_file_a[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_len_a = 0u;
+static uint8_t  g_file_b[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_len_b = 0u;
+
+static void mock_fs_reset(void) { g_len_a = 0u; g_len_b = 0u; }
+
+static int mock_fs_read(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len) {
+    if (strstr(path, "S1_UD_A.BIN") && g_len_a > 0u) {
+        uint32_t n = g_len_a < max_len ? g_len_a : max_len;
+        memcpy(buf, g_file_a, n);
+        *out_len = n;
+        return 0;
+    }
+    if (strstr(path, "S1_UD_B.BIN") && g_len_b > 0u) {
+        uint32_t n = g_len_b < max_len ? g_len_b : max_len;
+        memcpy(buf, g_file_b, n);
+        *out_len = n;
+        return 0;
+    }
+    return -1;
+}
+
+static int mock_fs_write(const char *path, const uint8_t *buf, uint32_t len) {
+    if (len > S1_KV_WIRE_BUF_BYTES) return -1;
+    if (strstr(path, "S1_UD_A.BIN")) { memcpy(g_file_a, buf, len); g_len_a = len; return 0; }
+    if (strstr(path, "S1_UD_B.BIN")) { memcpy(g_file_b, buf, len); g_len_b = len; return 0; }
+    return -1;
+}
+
+static void test_hook_engine(void) {
+    s1_hook_init(0);
+    S1HookId id = -1;
+    void *next = (void *)(uintptr_t)0x12345679u;
+
+    /* Unaligned (%4==2) rejected */
+    assert(s1_hook_bl(0x004044F6u, (void *)0x00E00201u, &id, &next) == S1_HOOK_ERR_UNALIGNED);
+    /* Redline EEPROM & Safe-Gate rejected */
+    assert(s1_hook_bl(0x00150000u, (void *)0x00E00201u, &id, &next) == S1_HOOK_ERR_PROTECTED);
+    assert(s1_hook_bl(0x005918E4u, (void *)0x00E00201u, &id, &next) == S1_HOOK_ERR_PROTECTED);
+    /* Valid 03_program & 05_postboot1 (%4==0) sites accepted */
+    assert(s1_hook_bl(S1_SITE_KEY_FILTER_B, (void *)0x00E00201u, &id, &next) == S1_HOOK_OK);
+    S1HookId id_pb1 = -1;
+    void *next_pb1 = (void *)(uintptr_t)0x0038F5E3u;
+    assert(s1_hook_bl(S1_SITE_PB1_EGL_SWAP_MAIN, (void *)0x00E00301u, &id_pb1, &next_pb1) == S1_HOOK_OK);
+    assert(s1_hook_active_count() == 2u);
+    s1_hook_remove_all();
+    assert(s1_hook_active_count() == 0u);
+    printf("[PASS] test_hook_engine\n");
+}
+
+static void test_kv_ab_pingpong(void) {
+    mock_fs_reset();
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
+    s1_kv_init(0u);
+
+    s1_kv_set_loading_owner("LUT.S1P");
+    S1KvHandle h_lut = s1_kv_open_self();
+    assert(h_lut >= 0 && strcmp(s1_kv_mod_name(h_lut), "lut") == 0);
+
+    s1_kv_set_loading_owner("ASSIST.S1P");
+    S1KvHandle h_ast = s1_kv_open_self();
+    assert(h_ast >= 0 && h_ast != h_lut);
+
+    assert(s1_kv_set_i32(h_lut, "strength", 85) == S1_KV_OK);
+    assert(s1_kv_set_str(h_lut, "preset", "KODAK 2383") == S1_KV_OK);
+    assert(s1_kv_set_i32(h_ast, "strength", 3) == S1_KV_OK); /* Isolated namespace! */
+
+    /* Flush 1 -> writes Slot A (gen=1) */
+    assert(s1_kv_flush() == S1_KV_OK);
+    assert(s1_kv_get_state()->active_slot == 1u && s1_kv_get_state()->generation == 1u);
+    assert(g_len_a > 24u && g_len_b == 0u);
+
+    /* Update & Flush 2 -> writes Slot B (gen=2) */
+    assert(s1_kv_set_i32(h_lut, "strength", 95) == S1_KV_OK);
+    assert(s1_kv_flush() == S1_KV_OK);
+    assert(s1_kv_get_state()->active_slot == 2u && s1_kv_get_state()->generation == 2u);
+    assert(g_len_b > 24u);
+
+    /* Reboot cleanly -> loads Slot B (gen=2, strength=95) */
+    s1_kv_init(0u);
+    assert(s1_kv_get_state()->active_slot == 2u && s1_kv_get_state()->generation == 2u);
+    h_lut = s1_kv_open_internal("lut", 0u);
+    h_ast = s1_kv_open_internal("assist", 0u);
+    int32_t v = 0;
+    char sbuf[32];
+    assert(s1_kv_get_i32(h_lut, "strength", &v) == S1_KV_OK && v == 95);
+    assert(s1_kv_get_i32(h_ast, "strength", &v) == S1_KV_OK && v == 3);
+    assert(s1_kv_get_str(h_lut, "preset", sbuf, sizeof(sbuf), 0) == S1_KV_OK && strcmp(sbuf, "KODAK 2383") == 0);
+
+    /* Corrupt 1 bit in Slot B -> reboot MUST automatically recover Slot A (gen=1, strength=85)! */
+    g_file_b[24] ^= 0x01u;
+    s1_kv_init(0u);
+    assert(s1_kv_get_state()->active_slot == 1u && s1_kv_get_state()->generation == 1u);
+    h_lut = s1_kv_open_internal("lut", 0u);
+    assert(s1_kv_get_i32(h_lut, "strength", &v) == S1_KV_OK && v == 85);
+
+    /* Per-mod quota enforcement (> 2048 B rejected) */
+    uint8_t big[512];
+    memset(big, 0xA5, sizeof(big));
+    assert(s1_kv_set_blob(h_lut, "b1", big, 512u) == S1_KV_OK);
+    assert(s1_kv_set_blob(h_lut, "b2", big, 512u) == S1_KV_OK);
+    assert(s1_kv_set_blob(h_lut, "b3", big, 512u) == S1_KV_OK);
+    assert(s1_kv_set_blob(h_lut, "b4", big, 512u) == S1_KV_ERR_FULL);
+    printf("[PASS] test_kv_ab_pingpong\n");
+}
+
+static int g_lp_hits = 0;
+static int cb_test_lp(const S1KeyEventInfo *ev, void *ctx) {
+    (void)ev; (void)ctx;
+    g_lp_hits++;
+    return S1_KEY_CONSUME;
+}
+
+static void test_key_long_press_and_short_reinject(void) {
+    assert(s1_key_init() == 0);
+    g_lp_hits = 0;
+    S1KeyHookSpec sp = {
+        .key_id = S1_KEY_ID_FN1,
+        .events = S1_KEY_EV_LONG_PRESS,
+        .scope = S1_KEY_SCOPE_LIVEVIEW,
+        .long_press_ms = 450u,
+        .priority = 200u,
+        .cb = cb_test_lp,
+        .ctx = 0,
+    };
+    S1KeyHandle h = s1_key_register(&sp);
+    assert(h >= 0);
+
+    uint32_t pkt[22];
+    /* 1. Short press (< 450ms): rising edge swallowed at t=100, then RE-INJECTED at release t=105! */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00080000u; pkt[1] = 0x00080000u; /* FN1 held+trig */
+    s1_key_process_packet(pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(pkt[1] == 0u && pkt[0] == 0u); /* Deferred! Stock doesn't misfire! */
+    assert(g_lp_hits == 0);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[3] = 0x00080000u; /* FN1 released at 105 (100ms < 450ms) */
+    s1_key_process_packet(pkt, 105u, S1_KEY_SCOPE_LIVEVIEW);
+    assert((pkt[1] & 0x00080000u) != 0u); /* Re-injected short press to stock! */
+    assert(g_lp_hits == 0 && s1_key_get_state()->short_reinjected == 1u);
+
+    /* 2. Long press (>= 450ms = 23 ticks): fires EV_LONG_PRESS, suppresses release! */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00080000u; pkt[1] = 0x00080000u;
+    s1_key_process_packet(pkt, 200u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(pkt[1] == 0u);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00080000u; /* Still held at tick 223 (460ms) */
+    s1_key_process_packet(pkt, 223u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(g_lp_hits == 1 && pkt[0] == 0u && pkt[1] == 0u);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[3] = 0x00080000u; /* Release after long-press -> suppressed */
+    s1_key_process_packet(pkt, 225u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(pkt[1] == 0u && pkt[3] == 0u);
+
+    /* 3. Event-driven 2-packet long press (NO intermediate held poll: press at 300, release at 340 = 800ms!) */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00080000u; pkt[1] = 0x00080000u;
+    s1_key_process_packet(pkt, 300u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(pkt[1] == 0u && g_lp_hits == 1);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[3] = 0x00080000u; /* Release at 340 (800ms >= 450ms) -> fires EV_LONG_PRESS, NOT short reinject! */
+    s1_key_process_packet(pkt, 340u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(g_lp_hits == 2 && pkt[1] == 0u && pkt[3] == 0u);
+    assert(s1_key_get_state()->short_reinjected == 1u);
+
+    assert(s1_key_unregister(h) == 0);
+    printf("[PASS] test_key_long_press_and_short_reinject\n");
+}
+
+static int32_t g_lut_en = 1;
+static int32_t g_lut_preset = 0;
+static int32_t g_lut_str = 80;
+static int32_t g_ast_peak = 1;
+static int     g_confirm_ran = 0;
+static const char *const G_LUT_OPTS[3] = { "V-LOG", "KODAK", "ETERNA" };
+
+static int do_confirm_act(void *ctx) { (void)ctx; g_confirm_ran++; return 0; }
+
+static const S1UiItem G_SUB_ITEMS[1] = {
+    { .type = S1_UI_INT, .label = "微调", .u.num = { &g_lut_str, 0, 100, 5, 4, 0, "%", 0 } }
+};
+static const S1UiPage G_SUB_PAGE = { "LUT 进阶", G_SUB_ITEMS, 1u };
+
+static const S1UiItem G_LUT_MAIN[5] = {
+    { .type = S1_UI_TOGGLE,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 1u, .label = "启用 3D LUT", .u.toggle = { &g_lut_en, 0 } },
+    { .type = S1_UI_ENUM,    .flags = S1_UI_FLAG_PERSIST, .persist_id = 2u, .label = "色彩预设", .u.enm = { &g_lut_preset, G_LUT_OPTS, 3u, 0 } },
+    { .type = S1_UI_INT,     .flags = S1_UI_FLAG_PERSIST, .persist_id = 3u, .label = "混合强度", .u.num = { &g_lut_str, 0, 100, 5, 4, 0, "%", 0 } },
+    { .type = S1_UI_SUBPAGE, .label = "LUT 进阶", .u.subpage = { &G_SUB_PAGE, 0 } },
+    { .type = S1_UI_ACTION,  .flags = S1_UI_FLAG_CONFIRM, .label = "危险动作", .u.action = { "执行", do_confirm_act, 0 } },
+};
+static const S1UiItem G_LUT_FLOAT[3] = {
+    { .type = S1_UI_TOGGLE, .label = "3D LUT", .u.toggle = { &g_lut_en, 0 } },
+    { .type = S1_UI_ENUM,   .label = "色彩预设", .u.enm = { &g_lut_preset, G_LUT_OPTS, 3u, 0 } },
+    { .type = S1_UI_INT,    .label = "混合强度", .u.num = { &g_lut_str, 0, 100, 5, 4, 0, "%", 0 } },
+};
+static const S1UiPluginDesc G_LUT_DESC = {
+    .tab_title = "LUT",
+    .main_items = G_LUT_MAIN, .main_count = 5u,
+    .float_items = G_LUT_FLOAT, .float_count = 3u,
+    .default_hotkey = S1_KEY_FN1, .default_float_en = 1u,
+};
+static const S1UiItem G_AST_MAIN[1] = {
+    { .type = S1_UI_TOGGLE, .label = "峰值对焦", .u.toggle = { &g_ast_peak, 0 } },
+};
+static const S1UiItem G_AST_FLOAT[1] = {
+    { .type = S1_UI_TOGGLE, .label = "峰值对焦", .u.toggle = { &g_ast_peak, 0 } },
+};
+static const S1UiPluginDesc G_AST_DESC = {
+    .tab_title = "ASSIST",
+    .main_items = G_AST_MAIN, .main_count = 1u,
+    .float_items = G_AST_FLOAT, .float_count = 1u,
+    .default_hotkey = S1_KEY_FN2, .default_float_en = 1u,
+};
+
+static void send_press(uint32_t b0, uint32_t b1, uint32_t tick, uint8_t screen) {
+    uint32_t pkt[22];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = b0; pkt[1] = b0;
+    pkt[4] = b1; pkt[5] = b1;
+    s1_key_process_packet(pkt, tick, screen);
+}
+
+static void test_lutista_ui_e2e(void) {
+    mock_fs_reset();
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
+    s1_hook_init(0);
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+    s1_ui_set_loading_owner(1, "ASSIST.S1P");
+    assert(s1_ui_register_plugin(&G_AST_DESC) == 1);
+
+    /* 1. Long-press Fn1 in Live View -> opens LUT 2-row float */
+    uint32_t pkt[22];
+    memset(pkt, 0, sizeof(pkt)); pkt[0] = pkt[1] = 0x00080000u;
+    s1_key_process_packet(pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
+    memset(pkt, 0, sizeof(pkt)); pkt[0] = 0x00080000u;
+    s1_key_process_packet(pkt, 35u, S1_KEY_SCOPE_LIVEVIEW); /* 500ms >= 450ms */
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT && s1_ui_get_state()->active_float_idx == 0u);
+
+    /* Row 1 RIGHT -> focus ENUM (色彩预设); Row 2 DOWN -> KODAK (1) */
+    send_press(0x00000002u, 0u, 40u, S1_KEY_SCOPE_LIVEVIEW); /* RIGHT */
+    send_press(0x00000008u, 0u, 42u, S1_KEY_SCOPE_LIVEVIEW); /* DOWN */
+    assert(g_lut_preset == 1);
+
+    /* Row 1 FRONT_DIAL_R -> focus INT (混合强度); Row 2 REAR_DIAL_R -> 85 */
+    send_press(0u, 0x00000002u, 44u, S1_KEY_SCOPE_LIVEVIEW);
+    send_press(0u, 0x00000008u, 46u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(g_lut_str == 85);
+
+    /* DISP peek hides & restores float */
+    send_press(0x00000040u, 0u, 48u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->disp_peek == 1u);
+    send_press(0x00000040u, 0u, 50u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->disp_peek == 0u);
+
+    /* HALF shutter closes float AND passes through to stock (pkt[1] preserved!) */
+    memset(pkt, 0, sizeof(pkt)); pkt[0] = pkt[1] = 0x00000100u;
+    s1_key_process_packet(pkt, 52u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED);
+    assert((pkt[1] & 0x00000100u) != 0u); /* Zero-latency passthrough! */
+
+    /* 2. Menu Main Panel: auto-injected float controls (5 main + 2 injected = 7 items) */
+    s1_ui_open_menu();
+    const S1UiItem *items[16];
+    assert(s1_ui_get_active_items(items, 16u) == 7u);
+
+    /* Navigate to SUBPAGE (index 3), enter via RIGHT, coarse step via FRONT_DIAL_R (+20 -> 100), BACK */
+    send_press(0x00000008u, 0u, 60u, S1_KEY_SCOPE_MENU); /* idx 1 */
+    send_press(0x00000008u, 0u, 61u, S1_KEY_SCOPE_MENU); /* idx 2 */
+    send_press(0x00000008u, 0u, 62u, S1_KEY_SCOPE_MENU); /* idx 3 SUBPAGE */
+    send_press(0x00000002u, 0u, 63u, S1_KEY_SCOPE_MENU); /* RIGHT enters subpage */
+    assert(s1_ui_get_state()->nav_depth == 1u);
+    send_press(0u, 0x00000002u, 64u, S1_KEY_SCOPE_MENU); /* FRONT_DIAL_R coarse +20 -> clamped 100 */
+    assert(g_lut_str == 100);
+    send_press(0x00000080u, 0u, 65u, S1_KEY_SCOPE_MENU); /* BACK pops subpage */
+    assert(s1_ui_get_state()->nav_depth == 0u);
+
+    /* Confirm ACTION (index 4): first SET asks confirm, second SET executes */
+    send_press(0x00000008u, 0u, 66u, S1_KEY_SCOPE_MENU); /* idx 4 */
+    send_press(0x00000010u, 0u, 67u, S1_KEY_SCOPE_MENU); /* SET #1 */
+    assert(g_confirm_ran == 0 && s1_ui_get_toast(0) != 0);
+    send_press(0x00000010u, 0u, 68u, S1_KEY_SCOPE_MENU); /* SET #2 */
+    assert(g_confirm_ran == 1);
+
+    /* Hotkey conflict detection: change LUT hotkey (idx 6) from Fn1(0) to Fn2(1) -> warns conflict with ASSIST! */
+    send_press(0x00000008u, 0u, 69u, S1_KEY_SCOPE_MENU); /* idx 5 inj_float_en */
+    send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* idx 6 inj_float_key */
+    send_press(0x00000002u, 0u, 71u, S1_KEY_SCOPE_MENU); /* RIGHT -> Fn2 */
+    uint8_t tkind = 0u;
+    const char *tmsg = s1_ui_get_toast(&tkind);
+    assert(tmsg != 0 && tkind == S1_UI_TOAST_WARN && strstr(tmsg, "冲突") != 0);
+
+    /* Close menu -> flushes KV; reset globals & reboot -> verify full KV auto-restore! */
+    send_press(0x00000080u, 0u, 72u, S1_KEY_SCOPE_MENU);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED);
+
+    g_lut_en = 0; g_lut_preset = 0; g_lut_str = 10;
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+    assert(g_lut_en == 1 && g_lut_preset == 1 && g_lut_str == 100);
+    printf("[PASS] test_lutista_ui_e2e\n");
+}
+
+int main(void) {
+    test_hook_engine();
+    test_kv_ab_pingpong();
+    test_key_long_press_and_short_reinject();
+    test_lutista_ui_e2e();
+    printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
+    return 0;
+}

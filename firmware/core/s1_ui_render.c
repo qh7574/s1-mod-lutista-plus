@@ -1,0 +1,803 @@
+/* Lutista+ (DC-S1 V2.40) Cine Rail DMP OpenVG 1.1 + Native FDL Vector Font Renderer.
+ *
+ * Implements .docs/lutista-ui-design-spec.md visual language:
+ *   - Brand mark: 3 vertical color bars (#FF4D4F / #2DD4BF / #3B82F6) + LUTISTA+
+ *   - Palette: Movie Orange #FF6B2B primary, Spectral Cyan #2DD4BF accent, Red #EF4444 confirm
+ *   - Zero bitmap icons, zero external textures, zero embedded font blob!
+ *   - Pure integer IEEE-754 float32 bit-packing (100% Zero-FPU compatible with -mfloat-abi=soft!)
+ *   - Full 18-state OpenVG save/restore + (dpy, ctx, epoch) sleep-resume lifecycle safety
+ *   - ZERO SD card I/O inside eglSwapBuffers!
+ */
+#include <stdint.h>
+#include "s1_ui_abi.h"
+#include "s1_fw_syms.h"
+#include "s1_hook.h"
+
+/* External read-only accessors from s1_ui_mgr.c */
+extern const S1UiRuntimeState *s1_ui_get_state(void);
+extern uint16_t    s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
+extern uint16_t    s1_ui_get_active_cursor(void);
+extern const char *s1_ui_get_toast(uint8_t *out_kind);
+extern const char *s1_ui_get_tab_title(uint8_t tab_idx);
+extern const char *s1_ui_get_tab_file(uint8_t tab_idx);
+extern int         s1_ui_is_confirming(const S1UiItem *it);
+extern const char *s1_ui_get_subpage_title(void);
+extern void        s1_ui_close(void);
+
+/* Khronos EGL 1.4 / OpenVG 1.1 constants */
+#define EGL_HEIGHT             0x3056u
+#define EGL_WIDTH              0x3057u
+#define EGL_DRAW               0x3059u
+#define EGL_OPENVG_API         0x30A1u
+
+#define VG_MATRIX_MODE         0x1100u
+#define VG_FILL_RULE           0x1101u
+#define VG_IMAGE_QUALITY       0x1102u
+#define VG_RENDERING_QUALITY   0x1103u
+#define VG_BLEND_MODE          0x1104u
+#define VG_IMAGE_MODE          0x1105u
+#define VG_STROKE_LINE_WIDTH   0x1110u
+#define VG_STROKE_JOIN_STYLE   0x1112u
+#define VG_CLEAR_COLOR         0x1121u
+#define VG_MASKING             0x1130u
+#define VG_SCISSORING          0x1131u
+#define VG_COLOR_TRANSFORM     0x1170u
+
+#define VG_MATRIX_PATH_U2S     0x1400u
+#define VG_MATRIX_IMAGE_U2S    0x1401u
+#define VG_MATRIX_FILL_P2U     0x1402u
+#define VG_MATRIX_STROKE_P2U   0x1403u
+
+#define VG_NON_ZERO            0x1901u
+#define VG_RENDERING_BETTER    0x1202u
+#define VG_BLEND_SRC_OVER      0x2001u
+#define VG_DRAW_IMAGE_NORMAL   0x1F00u
+#define VG_IMAGE_QUAL_BETTER   0x0004u
+
+#define VG_STROKE_PATH         1u
+#define VG_FILL_PATH           2u
+#define VG_PAINT_TYPE          0x1A00u
+#define VG_PAINT_COLOR         0x1A01u
+#define VG_PAINT_TYPE_COLOR    0x1B00u
+
+#define SEG_CLOSE              0x00u
+#define SEG_MOVE_TO            0x02u
+#define SEG_LINE_TO            0x04u
+#define VG_PATH_DATATYPE_S_16  1u
+
+#define F32_0_0                0x00000000u
+#define F32_1_0                0x3F800000u
+#define F32_NEG_1_0            0xBF800000u
+#define F32_2_0                0x40000000u
+
+/* Firmware Thumb function pointers (softfp float32 passed as uint32_t bit-patterns) */
+typedef uint32_t (*fn_u32_v)(void);
+typedef uint32_t (*fn_u32_u)(uint32_t);
+typedef uint32_t (*fn_u32_uu)(uint32_t, uint32_t);
+typedef uint32_t (*fn_egl_qsurf)(uint32_t, uint32_t, uint32_t, int32_t *);
+typedef void     (*fn_v_v)(void);
+typedef void     (*fn_v_u)(uint32_t);
+typedef void     (*fn_v_uu)(uint32_t, uint32_t);
+typedef void     (*fn_v_ui)(uint32_t, int32_t);
+typedef int32_t  (*fn_i_u)(uint32_t);
+typedef void     (*fn_v_pu)(uint32_t *);
+typedef void     (*fn_v_cpu)(const uint32_t *);
+typedef void     (*fn_v_uicpu)(uint32_t, int32_t, const uint32_t *);
+typedef void     (*fn_v_uipu)(uint32_t, int32_t, uint32_t *);
+typedef void     (*fn_v_uui)(uint32_t, uint32_t, int32_t);
+typedef void     (*fn_v_uuicpu)(uint32_t, uint32_t, int32_t, const uint32_t *);
+typedef void     (*fn_vg_clear)(int32_t, int32_t, int32_t, int32_t);
+typedef void     (*fn_vg_path_dmp)(uint32_t, uint32_t, uint32_t, uint32_t, int32_t, const uint8_t *, const void *, uint32_t);
+typedef uint32_t (*fn_txt_create)(const uint8_t *, const char *);
+typedef int32_t  (*fn_txt_draw)(const uint8_t *, uint32_t, uint32_t);
+
+#define FW_EGL_QUERY_SURF  ((fn_egl_qsurf)(uintptr_t)(S1_FW_EGL_QUERY_SURFACE | 1u))
+#define FW_EGL_QUERY_API   ((fn_u32_v)(uintptr_t)(S1_FW_EGL_QUERY_API | 1u))
+#define FW_EGL_GET_CTX     ((fn_u32_v)(uintptr_t)(S1_FW_EGL_GET_CURRENT_CTX | 1u))
+#define FW_EGL_GET_SURF    ((fn_u32_u)(uintptr_t)(S1_FW_EGL_GET_CURRENT_SURF | 1u))
+#define FW_VG_GET_ERROR    ((fn_u32_v)(uintptr_t)(S1_FW_VG_GET_ERROR | 1u))
+#define FW_VG_LOAD_ID      ((fn_v_v)(uintptr_t)(S1_FW_VG_LOAD_IDENTITY | 1u))
+#define FW_VG_LOAD_MAT     ((fn_v_cpu)(uintptr_t)(S1_FW_VG_LOAD_MATRIX | 1u))
+#define FW_VG_GET_MAT      ((fn_v_pu)(uintptr_t)(S1_FW_VG_GET_MATRIX | 1u))
+#define FW_VG_TRANSLATE    ((fn_v_uu)(uintptr_t)(S1_FW_VG_TRANSLATE | 1u))
+#define FW_VG_SCALE        ((fn_v_uu)(uintptr_t)(S1_FW_VG_SCALE | 1u))
+#define FW_VG_SETF         ((fn_v_uu)(uintptr_t)(S1_FW_VG_SETF | 1u))
+#define FW_VG_SETI         ((fn_v_ui)(uintptr_t)(S1_FW_VG_SETI | 1u))
+#define FW_VG_SETFV        ((fn_v_uicpu)(uintptr_t)(S1_FW_VG_SETFV | 1u))
+#define FW_VG_GETF         ((fn_u32_u)(uintptr_t)(S1_FW_VG_GETF | 1u))
+#define FW_VG_GETI         ((fn_i_u)(uintptr_t)(S1_FW_VG_GETI | 1u))
+#define FW_VG_GETFV        ((fn_v_uipu)(uintptr_t)(S1_FW_VG_GETFV | 1u))
+#define FW_VG_SET_PARAM_I  ((fn_v_uui)(uintptr_t)(S1_FW_VG_SET_PARAM_I | 1u))
+#define FW_VG_SET_PARAM_FV ((fn_v_uuicpu)(uintptr_t)(S1_FW_VG_SET_PARAM_FV | 1u))
+#define FW_VG_CLEAR        ((fn_vg_clear)(uintptr_t)(S1_FW_VG_CLEAR | 1u))
+#define FW_VG_CREATE_PAINT ((fn_u32_v)(uintptr_t)(S1_FW_VG_CREATE_PAINT | 1u))
+#define FW_VG_DESTROY_PNT  ((fn_v_u)(uintptr_t)(S1_FW_VG_DESTROY_PAINT | 1u))
+#define FW_VG_SET_PAINT    ((fn_v_uu)(uintptr_t)(S1_FW_VG_SET_PAINT | 1u))
+#define FW_VG_GET_PAINT    ((fn_u32_u)(uintptr_t)(S1_FW_VG_GET_PAINT | 1u))
+#define FW_VG_PATH_DMP     ((fn_vg_path_dmp)(uintptr_t)(S1_FW_VG_DRAW_PATH_DMP | 1u))
+#define FW_TXT_CREATE_LEFT ((fn_txt_create)(uintptr_t)(S1_FW_TEXT_CREATE_LEFT | 1u))
+#define FW_TXT_CREATE_CTR  ((fn_txt_create)(uintptr_t)(S1_FW_TEXT_CREATE_CENTER | 1u))
+#define FW_TXT_RELEASE     ((fn_v_u)(uintptr_t)(S1_FW_TEXT_RELEASE_PATH | 1u))
+#define FW_TXT_DRAW        ((fn_txt_draw)(uintptr_t)(S1_FW_TEXT_DRAW_PATH | 1u))
+
+/* GPU lifecycle state (strictly bound to (dpy, ctx, epoch)) */
+static volatile uint32_t s_render_busy = 0u;
+static uint32_t s_gpu_ready = 0u;
+static uint32_t s_paint_fill = 0u;
+static uint32_t s_paint_stroke = 0u;
+static uint32_t s_gpu_dpy = 0u;
+static uint32_t s_gpu_ctx = 0u;
+static uint32_t s_gpu_epoch = 0u;
+static uint32_t s_egl_epoch = 0u;
+static uint32_t s_render_cnt = 0u;
+static volatile uint32_t s_swap_calls = 0u;
+static volatile int32_t  s_last_surf_w = 0;
+static volatile int32_t  s_last_surf_h = 0;
+static volatile int32_t  s_last_vp_w = 0;
+static volatile int32_t  s_last_vp_h = 0;
+
+static fn_u32_uu s_next_swap_main = 0;
+static fn_u32_uu s_next_swap_alt = 0;
+static fn_u32_u  s_next_egl_term = 0;
+static fn_u32_uu s_next_egl_dctx0 = 0;
+static fn_u32_uu s_next_egl_dctx1 = 0;
+static S1HookId  s_hid_swap_main = S1_HOOK_INVALID_ID;
+static S1HookId  s_hid_swap_alt = S1_HOOK_INVALID_ID;
+static S1HookId  s_hid_egl_term = S1_HOOK_INVALID_ID;
+static S1HookId  s_hid_egl_dctx0 = S1_HOOK_INVALID_ID;
+static S1HookId  s_hid_egl_dctx1 = S1_HOOK_INVALID_ID;
+static uint8_t   s_pb1_hooks_installed = 0u;
+
+/* --- Pure-integer IEEE-754 float32 conversion (Zero-FPU!) --- */
+static uint32_t i32_to_f32(int32_t v) {
+    if (v == 0) return 0u;
+    uint32_t sign = 0u;
+    uint32_t u;
+    if (v < 0) { sign = 0x80000000u; u = (uint32_t)(-(v + 1)) + 1u; }
+    else { u = (uint32_t)v; }
+    int msb = 31;
+    while (msb > 0 && ((u >> msb) & 1u) == 0u) msb--;
+    uint32_t exp = (uint32_t)(msb + 127);
+    uint32_t mant = (msb > 23) ? ((u >> (msb - 23)) & 0x7FFFFFu) : ((u << (23 - msb)) & 0x7FFFFFu);
+    return sign | (exp << 23) | mant;
+}
+
+static uint32_t u8_to_f32(uint8_t c) {
+    if (c == 0u) return 0u;
+    if (c == 255u) return F32_1_0;
+    /* Exact rational c / 255 via fixed-point (c * 0x01010101) >> 8 -> 24-bit mantissa */
+    uint32_t num = ((uint32_t)c << 16) / 255u; /* Q16 in [0..65536] */
+    int msb = 16;
+    while (msb > 0 && ((num >> msb) & 1u) == 0u) msb--;
+    uint32_t exp = (uint32_t)(127 - (16 - msb));
+    uint32_t mant = (num << (23 - msb)) & 0x7FFFFFu;
+    return (exp << 23) | mant;
+}
+
+static void rgba8_to_f32v(uint32_t rgba, uint32_t out[4]) {
+    out[0] = u8_to_f32((uint8_t)((rgba >> 24) & 0xFFu));
+    out[1] = u8_to_f32((uint8_t)((rgba >> 16) & 0xFFu));
+    out[2] = u8_to_f32((uint8_t)((rgba >> 8)  & 0xFFu));
+    out[3] = u8_to_f32((uint8_t)((rgba)       & 0xFFu));
+}
+
+/* Lutista+ Cine Rail Palette (RGBA8) */
+#define COL_BG_DARK      0x080A0EFFu
+#define COL_BG_PANEL     0x090C11FFu
+#define COL_BG_HDR       0x0F131AFFu
+#define COL_BG_ROW_SEL   0x171C24FFu
+#define COL_BG_ROW_IDLE  0x0B0E13FFu
+#define COL_BG_FLOAT     0x090B0FCCu /* rgba(9,11,15,0.80) */
+#define COL_BG_FLOAT_R2  0x0D1118DDu
+#define COL_BORDER       0x232A36FFu
+#define COL_ORANGE       0xFF6B2BFFu /* Primary Movie Orange */
+#define COL_ORANGE_TINT  0xFF6B2B2Au /* 16% orange focus tint */
+#define COL_CYAN         0x2DD4BFFFu /* Spectral Cyan accent */
+#define COL_CYAN_TINT    0x2DD4BF26u /* 15% cyan ON pill fill */
+#define COL_RED          0xEF4444FFu /* Danger confirm / brand bar 1 */
+#define COL_BRAND_RED    0xFF4D4FFFu
+#define COL_BRAND_BLUE   0x3B82F6FFu
+#define COL_WHITE        0xFFFFFFFFu
+#define COL_TEXT_DIM     0xD2DAE6FFu
+#define COL_TEXT_MUTED   0x808A9AFFu
+#define COL_BLACK        0x000000FFu
+#define COL_TOAST_WARN   0x9A3412EEu
+#define COL_TOAST_INFO   0x141923EEu
+
+static void reset_gpu_handles(void) {
+    s_gpu_ready = 0u;
+    s_paint_fill = 0u;
+    s_paint_stroke = 0u;
+    s_gpu_dpy = 0u;
+    s_gpu_ctx = 0u;
+    s_gpu_epoch = 0u;
+}
+
+static int ensure_gpu_assets(uint32_t dpy, uint32_t ctx) {
+    if (s_gpu_ready && s_gpu_dpy == dpy && s_gpu_ctx == ctx &&
+        s_gpu_epoch == s_egl_epoch && s_paint_fill && s_paint_stroke)
+        return 1;
+    reset_gpu_handles();
+    uint32_t pf = FW_VG_CREATE_PAINT();
+    uint32_t ps = FW_VG_CREATE_PAINT();
+    if (!pf || !ps) {
+        if (pf) FW_VG_DESTROY_PNT(pf);
+        if (ps) FW_VG_DESTROY_PNT(ps);
+        reset_gpu_handles();
+        return 0;
+    }
+    s_paint_fill = pf;
+    s_paint_stroke = ps;
+    s_gpu_dpy = dpy;
+    s_gpu_ctx = ctx;
+    s_gpu_epoch = s_egl_epoch;
+    s_gpu_ready = 1u;
+    return 1;
+}
+
+static void set_paint_rgba(uint32_t paint, uint32_t rgba) {
+    uint32_t fv[4];
+    rgba8_to_f32v(rgba, fv);
+    FW_VG_SET_PARAM_I(paint, VG_PAINT_TYPE, (int32_t)VG_PAINT_TYPE_COLOR);
+    FW_VG_SET_PARAM_FV(paint, VG_PAINT_COLOR, 4, fv);
+}
+
+static void draw_rect(int32_t surf_h, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba, uint32_t mode) {
+    if (w <= 0 || h <= 0) return;
+    set_paint_rgba((mode == VG_STROKE_PATH) ? s_paint_stroke : s_paint_fill, rgba);
+    int16_t x0 = (int16_t)x, x1 = (int16_t)(x + w);
+    int16_t y0 = (int16_t)(surf_h - y - h), y1 = (int16_t)(surf_h - y);
+    static const uint8_t segs[5] = { SEG_MOVE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_LINE_TO, SEG_CLOSE };
+    int16_t coords[8] = { x0, y0,  x1, y0,  x1, y1,  x0, y1 };
+    FW_VG_PATH_DMP(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, 5, segs, coords, mode);
+}
+
+static int fdl_ready(void) {
+    if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE != S1_DOMAIN_PB1_MAGIC)
+        return 0;
+    return (*(const volatile uint32_t *)(uintptr_t)S1_FDL_CTX_PTR_VA != 0u);
+}
+
+static int fdl_is_sc(void) {
+    return (*(const volatile uint32_t *)(uintptr_t)S1_FDL_BANK_ID_VA == 2u);
+}
+
+/* Resolve optional "ZH|EN" bilingual literal based on live FDL font bank (zero ABI cost!) */
+static const char *resolve_bilingual(const char *src, char *tmp, uint32_t cap) {
+    if (!src) return "";
+    const char *sep = 0;
+    for (const char *p = src; *p; ++p) {
+        if (*p == '|') { sep = p; break; }
+    }
+    if (!sep) return src;
+    if (fdl_is_sc()) {
+        uint32_t n = (uint32_t)(sep - src);
+        if (n >= cap) n = cap - 1u;
+        for (uint32_t i = 0u; i < n; ++i) tmp[i] = src[i];
+        tmp[n] = '\0';
+        return tmp;
+    }
+    return sep + 1;
+}
+
+static void draw_text_ex(int32_t surf_h, int32_t x, int32_t y_pos, uint8_t sz,
+                         uint32_t rgba, const char *utf8, int centered) {
+    if (!utf8 || !utf8[0] || !fdl_ready()) return;
+    char lbuf[96];
+    const char *txt = resolve_bilingual(utf8, lbuf, sizeof(lbuf));
+    if (!txt[0]) return;
+    uint8_t desc[12];
+    for (uint32_t i = 0u; i < 12u; ++i) desc[i] = 0u;
+    desc[0] = sz;
+    desc[1] = sz;
+    uint32_t path = centered ? FW_TXT_CREATE_CTR(desc, txt) : FW_TXT_CREATE_LEFT(desc, txt);
+    if (!path) return;
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
+    FW_VG_LOAD_ID();
+    FW_VG_TRANSLATE(i32_to_f32(x), i32_to_f32(surf_h - y_pos));
+    FW_VG_SCALE(F32_1_0, F32_NEG_1_0);
+    (void)FW_TXT_DRAW(desc, path, rgba);
+    FW_TXT_RELEASE(path);
+    FW_VG_LOAD_ID();
+    FW_VG_SET_PAINT(s_paint_fill, VG_FILL_PATH);
+    FW_VG_SET_PAINT(s_paint_stroke, VG_STROKE_PATH);
+}
+
+static void draw_text(int32_t surf_h, int32_t x, int32_t y_top, uint8_t sz, uint32_t rgba, const char *utf8) {
+    draw_text_ex(surf_h, x, y_top, sz, rgba, utf8, 0);
+}
+
+static void draw_text_center(int32_t surf_h, int32_t cx, int32_t cy, uint8_t sz, uint32_t rgba, const char *utf8) {
+    draw_text_ex(surf_h, cx, cy, sz, rgba, utf8, 1);
+}
+
+/* Format INT item (with optional decimal places & unit) into stack buffer */
+static void fmt_int_item(const S1UiItem *it, char *buf, uint32_t cap) {
+    if (!it || !it->u.num.val || cap < 4u) { if (cap) buf[0] = '\0'; return; }
+    int32_t v = *it->u.num.val;
+    uint32_t p = 0u;
+    if (v < 0) { buf[p++] = '-'; v = -v; }
+    else if (it->u.num.min < 0 && v > 0) { buf[p++] = '+'; }
+
+    int8_t dp = it->u.num.dec_places;
+    int32_t div = 1;
+    for (int8_t d = 0; d < dp && d < 3; ++d) div *= 10;
+    int32_t whole = v / div;
+    int32_t frac = v % div;
+
+    char tmp[12]; uint32_t n = 0u;
+    if (whole == 0) tmp[n++] = '0';
+    else while (whole > 0 && n < sizeof(tmp)) { tmp[n++] = (char)('0' + (whole % 10)); whole /= 10; }
+    while (n > 0u && p + 1u < cap) buf[p++] = tmp[--n];
+
+    if (dp > 0 && p + 2u < cap) {
+        buf[p++] = '.';
+        if (dp == 1) buf[p++] = (char)('0' + (frac % 10));
+        else {
+            buf[p++] = (char)('0' + ((frac / 10) % 10));
+            if (p + 1u < cap) buf[p++] = (char)('0' + (frac % 10));
+        }
+    }
+    if (it->u.num.unit && it->u.num.unit[0]) {
+        if (p + 1u < cap) buf[p++] = ' ';
+        const char *u = it->u.num.unit;
+        while (*u && p + 1u < cap) buf[p++] = *u++;
+    }
+    buf[p] = '\0';
+}
+
+static void draw_brand_mark(int32_t surf_h, int32_t x, int32_t y, uint8_t sz) {
+    int32_t bh = (int32_t)sz;
+    draw_rect(surf_h, x,      y + 2, 4, bh - 4, COL_BRAND_RED,  VG_FILL_PATH);
+    draw_rect(surf_h, x + 6,  y + 2, 4, bh - 4, COL_CYAN,       VG_FILL_PATH);
+    draw_rect(surf_h, x + 12, y + 2, 4, bh - 4, COL_BRAND_BLUE, VG_FILL_PATH);
+    draw_text(surf_h, x + 22, y, sz, COL_WHITE, "LUTISTA");
+    draw_text(surf_h, x + 22 + (int32_t)sz * 4 + 2, y, sz, COL_ORANGE, "+");
+}
+
+static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
+    /* Opaque clear strictly inside active LCD viewport (OpenVG Y=0 is bottom!) */
+    uint32_t clr[4];
+    rgba8_to_f32v(COL_BG_DARK, clr);
+    FW_VG_SETFV(VG_CLEAR_COLOR, 4, clr);
+    FW_VG_CLEAR(0, surf_h - vp_h, vp_w, vp_h);
+
+    int32_t pad = 16;
+    int32_t px = pad, py = pad, pw = vp_w - pad * 2, ph = vp_h - pad * 2;
+    uint8_t f_main = (vp_h >= 900) ? 28u : 22u;
+    uint8_t f_sub  = (vp_h >= 900) ? 20u : 17u;
+
+    draw_rect(surf_h, px, py, pw, ph, COL_BG_PANEL, VG_FILL_PATH);
+    draw_rect(surf_h, px, py, pw, ph, COL_BORDER, VG_STROKE_PATH);
+
+    /* Top Header & Plugin Tabs */
+    int32_t hdr_h = 56;
+    draw_rect(surf_h, px, py, pw, hdr_h, COL_BG_HDR, VG_FILL_PATH);
+    draw_rect(surf_h, px, py + hdr_h - 1, pw, 1, COL_BORDER, VG_FILL_PATH);
+    draw_brand_mark(surf_h, px + 16, py + (hdr_h - (int32_t)f_sub) / 2, f_sub);
+
+    uint8_t total_tabs = (uint8_t)(st->plugin_count + 1u);
+    int32_t tx = px + 170;
+    int32_t tab_w = 112;
+    for (uint8_t t = 0u; t < total_tabs && tx + tab_w < px + pw - 150; ++t) {
+        int active = (t == st->active_tab);
+        if (active) {
+            draw_rect(surf_h, tx, py + 2, tab_w, hdr_h - 4, COL_BG_ROW_SEL, VG_FILL_PATH);
+            draw_rect(surf_h, tx, py + hdr_h - 4, tab_w, 3, COL_ORANGE, VG_FILL_PATH);
+        }
+        draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_sub,
+                         active ? COL_WHITE : COL_TEXT_MUTED, s1_ui_get_tab_title(t));
+        tx += tab_w + 4;
+    }
+    const char *sub_title = s1_ui_get_subpage_title();
+    draw_text(surf_h, px + pw - 148, py + (hdr_h - (int32_t)f_sub) / 2,
+              f_sub, COL_TEXT_MUTED, sub_title ? sub_title : s1_ui_get_tab_file(st->active_tab));
+
+    /* Middle 7-Row Grid List */
+    const S1UiItem *items[32];
+    uint16_t cnt = s1_ui_get_active_items(items, 32u);
+    uint16_t cur = s1_ui_get_active_cursor();
+    uint16_t win_start = 0u;
+    if (cnt > S1_UI_ROWS_PER_PAGE) {
+        int32_t ws = (int32_t)cur - 3;
+        if (ws < 0) ws = 0;
+        if (ws > (int32_t)(cnt - S1_UI_ROWS_PER_PAGE)) ws = (int32_t)(cnt - S1_UI_ROWS_PER_PAGE);
+        win_start = (uint16_t)ws;
+    }
+
+    int32_t ftr_h = ph / 12;
+    int32_t list_y = py + hdr_h + 14;
+    int32_t list_h = ph - hdr_h - ftr_h - 28;
+    int32_t row_h = list_h / (int32_t)S1_UI_ROWS_PER_PAGE;
+    int32_t lx = px + 16, lw = pw - 32;
+
+    for (uint16_t r = 0u; r < S1_UI_ROWS_PER_PAGE && (win_start + r) < cnt; ++r) {
+        uint16_t idx = (uint16_t)(win_start + r);
+        const S1UiItem *it = items[idx];
+        int sel = (idx == cur);
+        int32_t ry = list_y + (int32_t)r * row_h;
+
+        draw_rect(surf_h, lx, ry, lw, row_h - 4, sel ? COL_BG_ROW_SEL : COL_BG_ROW_IDLE, VG_FILL_PATH);
+        draw_rect(surf_h, lx, ry, lw, row_h - 4, sel ? COL_ORANGE : COL_BORDER, VG_STROKE_PATH);
+        if (sel) draw_rect(surf_h, lx + 2, ry + 8, 6, row_h - 20, COL_ORANGE, VG_FILL_PATH);
+
+        int32_t ty = ry + (row_h - 4 - (int32_t)f_main) / 2;
+        draw_text(surf_h, lx + 20, ty, f_main,
+                  (it->type == S1_UI_INFO) ? COL_TEXT_MUTED : (sel ? COL_WHITE : COL_TEXT_DIM),
+                  it->label);
+
+        /* Right-aligned value widget */
+        int32_t vx = lx + lw - (vp_w >= 1200 ? 360 : 230);
+        char vbuf[64];
+        vbuf[0] = '\0';
+
+        if (it->type == S1_UI_TOGGLE && it->u.toggle.val) {
+            int on = (*it->u.toggle.val != 0);
+            int32_t bw = (vp_w >= 1200) ? 140 : 96;
+            int32_t bx = lx + lw - bw - 18;
+            draw_rect(surf_h, bx, ry + 10, bw, row_h - 24, on ? COL_CYAN_TINT : COL_BG_DARK, VG_FILL_PATH);
+            draw_rect(surf_h, bx, ry + 10, bw, row_h - 24, on ? COL_CYAN : COL_BORDER, VG_STROKE_PATH);
+            draw_text_center(surf_h, bx + bw / 2, ry + (row_h - 4) / 2, f_sub, on ? COL_CYAN : COL_TEXT_MUTED, on ? "ON" : "OFF");
+        } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.opts && it->u.enm.count > 0u) {
+            int32_t vi = *it->u.enm.val;
+            if (vi < 0 || vi >= (int32_t)it->u.enm.count) vi = 0;
+            draw_text(surf_h, vx, ty, f_sub, sel ? COL_ORANGE : COL_WHITE, it->u.enm.opts[vi]);
+        } else if (it->type == S1_UI_INT && it->u.num.val) {
+            int32_t bar_w = (vp_w >= 1200) ? 180 : 110;
+            int32_t bar_x = vx - 30;
+            int32_t bar_y = ry + (row_h - 4) / 2;
+            int32_t span = it->u.num.max - it->u.num.min;
+            int32_t fill = (span > 0) ? (((*it->u.num.val - it->u.num.min) * bar_w) / span) : 0;
+            if (fill < 0) fill = 0;
+            if (fill > bar_w) fill = bar_w;
+            draw_rect(surf_h, bar_x, bar_y - 2, bar_w, 4, COL_BORDER, VG_FILL_PATH);
+            draw_rect(surf_h, bar_x, bar_y - 2, fill, 4, COL_CYAN, VG_FILL_PATH);
+            draw_rect(surf_h, bar_x + fill - 4, bar_y - 10, 8, 20, sel ? COL_ORANGE : COL_WHITE, VG_FILL_PATH);
+            fmt_int_item(it, vbuf, sizeof(vbuf));
+            draw_text(surf_h, bar_x + bar_w + 18, ty, f_sub, sel ? COL_ORANGE : COL_WHITE, vbuf);
+        } else if (it->type == S1_UI_ACTION) {
+            int cfm = s1_ui_is_confirming(it);
+            int32_t bw = (vp_w >= 1200) ? 180 : 120;
+            int32_t bx = lx + lw - bw - 18;
+            draw_rect(surf_h, bx, ry + 10, bw, row_h - 24,
+                      cfm ? COL_RED : (sel ? COL_ORANGE : COL_BG_HDR), VG_FILL_PATH);
+            draw_text_center(surf_h, bx + bw / 2, ry + (row_h - 4) / 2, f_sub,
+                             cfm ? COL_WHITE : (sel ? COL_BLACK : COL_TEXT_DIM),
+                             cfm ? "确认|CONFIRM" : (it->u.action.btn_text ? it->u.action.btn_text : "RUN"));
+        } else if (it->type == S1_UI_SUBPAGE) {
+            if (it->u.subpage.fmt_summary) it->u.subpage.fmt_summary(vbuf, sizeof(vbuf));
+            draw_text(surf_h, vx, ty, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, vbuf[0] ? vbuf : "SUB >");
+        } else if (it->type == S1_UI_INFO) {
+            if (it->u.info.fmt_value) it->u.info.fmt_value(vbuf, sizeof(vbuf));
+            draw_text(surf_h, vx, ty, f_sub, COL_CYAN, vbuf);
+        }
+    }
+
+    /* Bottom Telemetry Bar */
+    int32_t fy = py + ph - ftr_h;
+    draw_rect(surf_h, px, fy, pw, ftr_h, COL_BG_HDR, VG_FILL_PATH);
+    draw_rect(surf_h, px, fy, pw, 1, COL_BORDER, VG_FILL_PATH);
+    draw_text(surf_h, px + 18, fy + (ftr_h - (int32_t)f_sub) / 2, f_sub, COL_CYAN, "CORE OK");
+    draw_text(surf_h, px + pw - 500, fy + (ftr_h - (int32_t)f_sub) / 2,
+              f_sub, COL_TEXT_MUTED, "前拨轮:切Tab  后拨轮/左右:调值  BACK:退|FRONT:Tab  L/R:Val  SET:Act  BACK:Exit");
+}
+
+static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
+    if (st->disp_peek) return; /* DISP temporary peek: 100% pure live view! */
+    const S1UiItem *items[16];
+    uint16_t cnt = s1_ui_get_active_items(items, 16u);
+    if (cnt == 0u) return;
+    uint16_t cur = s1_ui_get_active_cursor();
+    if (cur >= cnt) cur = 0u;
+    const S1UiItem *act = items[cur];
+
+    uint8_t f_main = (vp_h >= 900) ? 26u : 20u;
+    uint8_t f_sub  = (vp_h >= 900) ? 20u : 15u;
+
+    int32_t mx = vp_w / 32;
+    int32_t fw = vp_w - mx * 2;
+    int32_t hdr_h = (vp_h >= 900) ? 44 : 32;
+    int32_t r1_h  = (vp_h >= 900) ? 84 : 60;
+    int32_t r2_h  = (vp_h >= 900) ? 84 : 60;
+    int32_t fh    = hdr_h + r1_h + r2_h;
+    /* Sit cleanly above Panasonic's bottom exposure telemetry bar (y~620..675 on 1024x682 LCD) */
+    int32_t bot_gap = (vp_h <= 720) ? 72 : (vp_h / 10);
+    int32_t fy    = vp_h - fh - bot_gap;
+
+    /* Translucent backdrop + Movie Orange border */
+    draw_rect(surf_h, mx, fy, fw, fh, COL_BG_FLOAT, VG_FILL_PATH);
+    draw_rect(surf_h, mx, fy, fw, fh, COL_ORANGE, VG_STROKE_PATH);
+
+    /* Micro Header */
+    draw_brand_mark(surf_h, mx + 14, fy + (hdr_h - (int32_t)f_sub) / 2, f_sub);
+    draw_text(surf_h, mx + (vp_w >= 1200 ? 220 : 155), fy + (hdr_h - (int32_t)f_sub) / 2,
+              f_sub, COL_ORANGE, s1_ui_get_tab_file(st->active_float_idx));
+    draw_text(surf_h, mx + (vp_w >= 1200 ? 390 : 275), fy + (hdr_h - (int32_t)f_sub) / 2,
+              f_sub, COL_CYAN, "LOCKED");
+    draw_rect(surf_h, mx, fy + hdr_h - 1, fw, 1, COL_BORDER, VG_FILL_PATH);
+
+    /* Row 1: Option Selector Strip */
+    int32_t r1_y = fy + hdr_h;
+    int32_t col_w = fw / (int32_t)cnt;
+    for (uint16_t i = 0u; i < cnt; ++i) {
+        int sel = (i == cur);
+        int32_t cx = mx + (int32_t)i * col_w;
+        if (sel) {
+            draw_rect(surf_h, cx, r1_y, col_w, r1_h, COL_ORANGE_TINT, VG_FILL_PATH);
+            draw_rect(surf_h, cx, r1_y + r1_h - 4, col_w, 4, COL_ORANGE, VG_FILL_PATH);
+        }
+        if (i > 0u) draw_rect(surf_h, cx, r1_y, 1, r1_h, COL_BORDER, VG_FILL_PATH);
+        draw_text(surf_h, cx + 10, r1_y + 10, f_sub, sel ? COL_WHITE : COL_TEXT_MUTED, items[i]->label);
+
+        char sv[32]; sv[0] = '\0';
+        int is_on = 0;
+        if (items[i]->type == S1_UI_TOGGLE && items[i]->u.toggle.val) {
+            is_on = (*items[i]->u.toggle.val != 0);
+            sv[0] = is_on ? 'O' : 'O'; sv[1] = is_on ? 'N' : 'F'; sv[2] = is_on ? '\0' : 'F'; sv[3] = '\0';
+        } else if (items[i]->type == S1_UI_ENUM && items[i]->u.enm.val && items[i]->u.enm.opts) {
+            int32_t vi = *items[i]->u.enm.val;
+            if (vi >= 0 && vi < (int32_t)items[i]->u.enm.count)
+                draw_text(surf_h, cx + 10, r1_y + r1_h / 2 + 4, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, items[i]->u.enm.opts[vi]);
+        } else if (items[i]->type == S1_UI_INT) {
+            fmt_int_item(items[i], sv, sizeof(sv));
+        }
+        if (sv[0])
+            draw_text(surf_h, cx + 10, r1_y + r1_h / 2 + 4, f_sub,
+                      sel ? COL_ORANGE : (is_on ? COL_CYAN : COL_TEXT_MUTED), sv);
+    }
+
+    /* Row 2: Concrete Choices / Value Editor */
+    int32_t r2_y = r1_y + r1_h;
+    draw_rect(surf_h, mx, r2_y, fw, r2_h, COL_BG_FLOAT_R2, VG_FILL_PATH);
+    draw_rect(surf_h, mx, r2_y, fw, 1, COL_BORDER, VG_FILL_PATH);
+    int32_t ty2 = r2_y + (r2_h - (int32_t)f_main) / 2;
+
+    if (act->type == S1_UI_TOGGLE && act->u.toggle.val) {
+        int on = (*act->u.toggle.val != 0);
+        int32_t bx = mx + 20, bw = 130;
+        draw_rect(surf_h, bx, r2_y + 12, bw, r2_h - 24, !on ? COL_ORANGE : COL_BG_DARK, VG_FILL_PATH);
+        draw_text_center(surf_h, bx + bw / 2, r2_y + r2_h / 2, f_sub, !on ? COL_BLACK : COL_TEXT_MUTED, "OFF 关闭|OFF");
+        draw_rect(surf_h, bx + bw + 8, r2_y + 12, bw, r2_h - 24, on ? COL_ORANGE : COL_BG_DARK, VG_FILL_PATH);
+        draw_text_center(surf_h, bx + bw + 8 + bw / 2, r2_y + r2_h / 2, f_sub, on ? COL_BLACK : COL_TEXT_MUTED, "ON 开启|ON");
+        draw_text(surf_h, mx + fw - 130, ty2, f_sub, on ? COL_CYAN : COL_TEXT_MUTED, on ? "ACTIVE" : "BYPASS");
+    } else if (act->type == S1_UI_ENUM && act->u.enm.val && act->u.enm.opts && act->u.enm.count > 0u) {
+        int32_t vi = *act->u.enm.val;
+        int32_t px = mx + 16;
+        int32_t pw = (fw - 32) / (int32_t)act->u.enm.count - 8;
+        if (pw > 220) pw = 220;
+        for (uint16_t e = 0u; e < act->u.enm.count && px + pw <= mx + fw - 12; ++e) {
+            int picked = ((int32_t)e == vi);
+            draw_rect(surf_h, px, r2_y + 12, pw, r2_h - 24, picked ? COL_ORANGE : COL_BG_DARK, VG_FILL_PATH);
+            draw_rect(surf_h, px, r2_y + 12, pw, r2_h - 24, picked ? COL_ORANGE : COL_BORDER, VG_STROKE_PATH);
+            draw_text_center(surf_h, px + pw / 2, r2_y + r2_h / 2, f_sub, picked ? COL_BLACK : COL_TEXT_DIM, act->u.enm.opts[e]);
+            px += pw + 8;
+        }
+    } else if (act->type == S1_UI_INT && act->u.num.val) {
+        int32_t bar_x = mx + 32;
+        int32_t bar_w = fw - 180;
+        int32_t bar_y = r2_y + r2_h / 2;
+        int32_t span = act->u.num.max - act->u.num.min;
+        int32_t fill = (span > 0) ? (((*act->u.num.val - act->u.num.min) * bar_w) / span) : 0;
+        if (fill < 0) fill = 0;
+        if (fill > bar_w) fill = bar_w;
+        draw_rect(surf_h, bar_x, bar_y - 3, bar_w, 6, COL_BORDER, VG_FILL_PATH);
+        draw_rect(surf_h, bar_x, bar_y - 3, fill, 6, COL_CYAN, VG_FILL_PATH);
+        draw_rect(surf_h, bar_x + fill - 5, bar_y - 12, 10, 24, COL_ORANGE, VG_FILL_PATH);
+        char vbuf[32];
+        fmt_int_item(act, vbuf, sizeof(vbuf));
+        draw_text(surf_h, bar_x + bar_w + 18, ty2, f_main, COL_ORANGE, vbuf);
+    } else if (act->type == S1_UI_ACTION) {
+        draw_text(surf_h, mx + 20, ty2, f_sub, COL_TEXT_DIM, "按 MENU/SET 执行:|Press MENU/SET:");
+        draw_rect(surf_h, mx + fw - 180, r2_y + 12, 160, r2_h - 24, COL_ORANGE, VG_FILL_PATH);
+        draw_text_center(surf_h, mx + fw - 100, r2_y + r2_h / 2, f_sub, COL_BLACK, act->u.action.btn_text ? act->u.action.btn_text : "RUN");
+    } else if (act->type == S1_UI_INFO && act->u.info.fmt_value) {
+        char vbuf[64];
+        act->u.info.fmt_value(vbuf, sizeof(vbuf));
+        draw_text(surf_h, mx + 24, ty2, f_sub, COL_CYAN, vbuf);
+    }
+}
+
+static void render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
+    uint8_t kind = 0u;
+    const char *msg = s1_ui_get_toast(&kind);
+    if (!msg || !msg[0]) return;
+    uint8_t f_sub = (vp_h >= 900) ? 22u : 17u;
+    int32_t tw = vp_w / 2;
+    int32_t th = (vp_h >= 900) ? 50 : 38;
+    int32_t tx = (vp_w - tw) / 2;
+    int32_t ty = vp_h / 12;
+    uint32_t bg = (kind == S1_UI_TOAST_WARN) ? COL_TOAST_WARN : COL_TOAST_INFO;
+    uint32_t bd = (kind == S1_UI_TOAST_OK) ? COL_CYAN : COL_ORANGE;
+    draw_rect(surf_h, tx, ty, tw, th, bg, VG_FILL_PATH);
+    draw_rect(surf_h, tx, ty, tw, th, bd, VG_STROKE_PATH);
+    draw_text(surf_h, tx + 18, ty + (th - (int32_t)f_sub) / 2, f_sub, COL_WHITE, msg);
+}
+
+static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
+    const S1UiRuntimeState *st = s1_ui_get_state();
+    if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0)))
+        return;
+    if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
+        return;
+
+    /* Four-gate EGL safety check */
+    if (FW_EGL_QUERY_API() != EGL_OPENVG_API) goto done;
+    uint32_t cur_ctx = FW_EGL_GET_CTX();
+    if (!cur_ctx || FW_EGL_GET_SURF(EGL_DRAW) != surf) goto done;
+
+    int32_t surf_w = 0, surf_h = 0;
+    if (!FW_EGL_QUERY_SURF(dpy, surf, EGL_WIDTH, &surf_w) ||
+        !FW_EGL_QUERY_SURF(dpy, surf, EGL_HEIGHT, &surf_h) ||
+        surf_w < 320 || surf_h < 240)
+        goto done;
+    s_last_surf_w = surf_w;
+    s_last_surf_h = surf_h;
+
+    if (!ensure_gpu_assets(dpy, cur_ctx)) goto done;
+
+    /* Save full 18-item OpenVG state before drawing */
+    int32_t  sv_mat_mode = FW_VG_GETI(VG_MATRIX_MODE);
+    int32_t  sv_masking  = FW_VG_GETI(VG_MASKING);
+    int32_t  sv_scissor  = FW_VG_GETI(VG_SCISSORING);
+    int32_t  sv_col_xfrm = FW_VG_GETI(VG_COLOR_TRANSFORM);
+    int32_t  sv_blend    = FW_VG_GETI(VG_BLEND_MODE);
+    int32_t  sv_img_mode = FW_VG_GETI(VG_IMAGE_MODE);
+    int32_t  sv_rqual    = FW_VG_GETI(VG_RENDERING_QUALITY);
+    int32_t  sv_iqual    = FW_VG_GETI(VG_IMAGE_QUALITY);
+    int32_t  sv_fill     = FW_VG_GETI(VG_FILL_RULE);
+    uint32_t sv_lw       = FW_VG_GETF(VG_STROKE_LINE_WIDTH);
+    int32_t  sv_join     = FW_VG_GETI(VG_STROKE_JOIN_STYLE);
+    uint32_t sv_clr[4];  FW_VG_GETFV(VG_CLEAR_COLOR, 4, sv_clr);
+    uint32_t sv_pf       = FW_VG_GET_PAINT(VG_FILL_PATH);
+    uint32_t sv_ps       = FW_VG_GET_PAINT(VG_STROKE_PATH);
+
+    uint32_t m_path[9], m_img[9], m_fp[9], m_sp[9];
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);   FW_VG_GET_MAT(m_path);
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_IMAGE_U2S);  FW_VG_GET_MAT(m_img);
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_FILL_P2U);   FW_VG_GET_MAT(m_fp);
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_STROKE_P2U); FW_VG_GET_MAT(m_sp);
+
+    /* Clean OpenVG state */
+    FW_VG_SETI(VG_MASKING, 0);
+    FW_VG_SETI(VG_SCISSORING, 0);
+    FW_VG_SETI(VG_COLOR_TRANSFORM, 0);
+    FW_VG_SETI(VG_BLEND_MODE, (int32_t)VG_BLEND_SRC_OVER);
+    FW_VG_SETI(VG_RENDERING_QUALITY, (int32_t)VG_RENDERING_BETTER);
+    FW_VG_SETI(VG_FILL_RULE, (int32_t)VG_NON_ZERO);
+    FW_VG_SETF(VG_STROKE_LINE_WIDTH, F32_2_0);
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
+    FW_VG_LOAD_ID();
+    FW_VG_SET_PAINT(s_paint_fill, VG_FILL_PATH);
+    FW_VG_SET_PAINT(s_paint_stroke, VG_STROKE_PATH);
+
+    /* Query official Panasonic PB1 live viewport table (0x00F6E700 / 0x00F6EBCC):
+     *   mode 0 (Rear LCD) -> 1024x682 at top-left (0,0) of 1600x1200 EGL surface
+     *   mode 1 (OLED EVF) -> 1600x1200 full 4:3
+     *   HDMI / other      -> full eglQuerySurface dimensions (clamped safely) */
+    int32_t vp_w = surf_w;
+    int32_t vp_h = surf_h;
+    if (surf_w == 1600 && surf_h == 1200) {
+        if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
+            uint32_t dmode = *(const volatile uint32_t *)(uintptr_t)S1_PB1_DISP_MODE_VA;
+            if (dmode <= 1u) {
+                const volatile uint32_t *ent =
+                    (const volatile uint32_t *)(uintptr_t)(S1_PB1_DISP_TBL_VA + dmode * 20u);
+                int32_t tw = (int32_t)ent[1];
+                int32_t th = (int32_t)ent[2];
+                if (tw >= 320 && tw <= surf_w && th >= 240 && th <= surf_h) {
+                    vp_w = tw;
+                    vp_h = th;
+                } else {
+                    vp_w = (dmode == 0u) ? 1024 : 1600;
+                    vp_h = (dmode == 0u) ? 682  : 1200;
+                }
+            } else {
+                vp_w = 1024;
+                vp_h = 682;
+            }
+        } else {
+            vp_w = 1024;
+            vp_h = 682;
+        }
+    } else if (surf_w == 1024 && surf_h == 768) {
+        vp_w = 960;
+        vp_h = 640;
+    }
+    s_last_vp_w = vp_w;
+    s_last_vp_h = vp_h;
+
+    if (st->mode == S1_UI_MODE_MENU) render_menu_panel(surf_h, vp_w, vp_h, st);
+    else if (st->mode == S1_UI_MODE_FLOAT) render_two_row_float(surf_h, vp_w, vp_h, st);
+    render_toast(surf_h, vp_w, vp_h);
+    s_render_cnt++;
+
+    if (FW_VG_GET_ERROR() == 0x1000u) /* VG_BAD_HANDLE_ERROR */
+        reset_gpu_handles();
+
+    /* Restore all 18 OpenVG states cleanly */
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);   FW_VG_LOAD_MAT(m_path);
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_IMAGE_U2S);  FW_VG_LOAD_MAT(m_img);
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_FILL_P2U);   FW_VG_LOAD_MAT(m_fp);
+    FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_STROKE_P2U); FW_VG_LOAD_MAT(m_sp);
+    FW_VG_SETI(VG_MATRIX_MODE, sv_mat_mode);
+    FW_VG_SETI(VG_MASKING, sv_masking);
+    FW_VG_SETI(VG_SCISSORING, sv_scissor);
+    FW_VG_SETI(VG_COLOR_TRANSFORM, sv_col_xfrm);
+    FW_VG_SETI(VG_BLEND_MODE, sv_blend);
+    FW_VG_SETI(VG_IMAGE_MODE, sv_img_mode);
+    FW_VG_SETI(VG_RENDERING_QUALITY, sv_rqual);
+    FW_VG_SETI(VG_IMAGE_QUALITY, sv_iqual);
+    FW_VG_SETI(VG_FILL_RULE, sv_fill);
+    FW_VG_SETF(VG_STROKE_LINE_WIDTH, sv_lw);
+    FW_VG_SETI(VG_STROKE_JOIN_STYLE, sv_join);
+    FW_VG_SETFV(VG_CLEAR_COLOR, 4, sv_clr);
+    if (sv_pf) FW_VG_SET_PAINT(sv_pf, VG_FILL_PATH);
+    if (sv_ps) FW_VG_SET_PAINT(sv_ps, VG_STROKE_PATH);
+
+done:
+    __sync_lock_release(&s_render_busy);
+}
+
+static uint32_t hook_swap_main(uint32_t dpy, uint32_t surf) {
+    s_swap_calls++;
+    ui_render_overlay(dpy, surf);
+    return s_next_swap_main(dpy, surf);
+}
+
+static uint32_t hook_swap_alt(uint32_t dpy, uint32_t surf) {
+    s_swap_calls++;
+    ui_render_overlay(dpy, surf);
+    return s_next_swap_alt(dpy, surf);
+}
+
+static uint32_t hook_egl_term(uint32_t dpy) {
+    s_egl_epoch++;
+    reset_gpu_handles();
+    return s_next_egl_term(dpy);
+}
+
+static uint32_t hook_egl_dctx0(uint32_t dpy, uint32_t ctx) {
+    if (s_gpu_ready && (ctx == s_gpu_ctx || ctx == 0u)) {
+        s_egl_epoch++;
+        reset_gpu_handles();
+    }
+    return s_next_egl_dctx0(dpy, ctx);
+}
+
+static uint32_t hook_egl_dctx1(uint32_t dpy, uint32_t ctx) {
+    if (s_gpu_ready && (ctx == s_gpu_ctx || ctx == 0u)) {
+        s_egl_epoch++;
+        reset_gpu_handles();
+    }
+    return s_next_egl_dctx1(dpy, ctx);
+}
+
+int s1_ui_render_init(void) {
+    reset_gpu_handles();
+    s_egl_epoch = 0u;
+    s_render_cnt = 0u;
+    s_pb1_hooks_installed = 0u;
+    s1_hook_set_loading_owner(-1);
+
+    /* Hook eglTerminate in 03_program (%4==0) immediately */
+    (void)s1_hook_inline(S1_FW_EGL_TERMINATE, (void *)hook_egl_term,
+                         &s_hid_egl_term, (void **)&s_next_egl_term);
+
+    /* Hook 05_postboot1 eglSwapBuffers & eglDestroyContext (%4==0 BLs) if LOAD header is live */
+    if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
+        (void)s1_hook_bl(S1_SITE_PB1_EGL_SWAP_MAIN, (void *)hook_swap_main,
+                         &s_hid_swap_main, (void **)&s_next_swap_main);
+        (void)s1_hook_bl(S1_SITE_PB1_EGL_SWAP_ALT, (void *)hook_swap_alt,
+                         &s_hid_swap_alt, (void **)&s_next_swap_alt);
+        (void)s1_hook_bl(S1_SITE_PB1_EGL_DCTX_0, (void *)hook_egl_dctx0,
+                         &s_hid_egl_dctx0, (void **)&s_next_egl_dctx0);
+        (void)s1_hook_bl(S1_SITE_PB1_EGL_DCTX_1, (void *)hook_egl_dctx1,
+                         &s_hid_egl_dctx1, (void **)&s_next_egl_dctx1);
+        s_pb1_hooks_installed = 1u;
+    }
+    return 0;
+}
+
+uint32_t s1_ui_render_get_count(void) {
+    return s_render_cnt;
+}
