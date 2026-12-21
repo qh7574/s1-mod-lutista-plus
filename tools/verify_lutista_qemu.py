@@ -355,6 +355,8 @@ def main() -> None:
     subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", str(SEED_NVME), str(test_disk)], check=True)
     lut_dir = SD_DIR / "LUT"
     lut_files = [(p.name, p.read_bytes()) for p in sorted(lut_dir.iterdir()) if p.is_file()]
+    # Also test LIST.TXT manifest loading live on stock DC-S1 V2.40 vfs_open64 (with dedup + missing-entry skip)
+    lut_files.append(("LIST.TXT", b"# Lutista+ exFAT manifest test\r\nKODAK23.S1L|Kodak 2383 Warm\r\nMISSING.CUBE\r\n"))
     inject_fat32_files(
         test_disk,
         [(n, (SD_DIR / n).read_bytes()) for n in ("S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "BACKUP.S1P")],
@@ -419,7 +421,8 @@ def main() -> None:
         cat_cnt = read_u32(sess, lut_syms["s_cat_cnt"])
         pr_cnt = read_u32(sess, lut_syms["s_preset_cnt"])
         print(f"[QEMU] LUT.S1P loaded: catalog={cat_cnt} presets={pr_cnt} photo_style={read_guest(sess, 0x029003CE, 1)[0]:#x}", flush=True)
-        assert cat_cnt == len(lut_files), f"Expected {len(lut_files)} scanned LUTs, got {cat_cnt}"
+        expected_luts = [n for n, _ in lut_files if n.upper().endswith((".S1L", ".S5L", ".VLT", ".CUB", ".CUBE"))]
+        assert cat_cnt == len(expected_luts), f"Expected {len(expected_luts)} scanned LUTs, got {cat_cnt}"
         assert pr_cnt == 0, f"Expected initially empty presets (0), got {pr_cnt}"
 
         def wait_settled(max_s: float = 4.5) -> None:
@@ -515,6 +518,11 @@ def main() -> None:
             if idx_mk == 0:
                 wait_settled(1.5)
         if sess.state == "running":
+            # If fast host tick jitter dropped 1 DOWN on main rail (landed on Custom 0x4002 instead of Setup 0x1), step down once to Setup!
+            if read_u32(sess, 0x026C6A8C) == 0x4002:
+                for rk in ("left", "left", "down", "right", "down", "down", "down", "down", "down", "right"):
+                    if not menu_step(rk):
+                        menu_step(rk, hold=max(320, nav_hold))
             save_latest_png(sess, OUT_DIR / "qemu_setup_others.png")
             tel_menu_probe = read_telemetry(sess, syms)
             print(f"[QEMU] Setup->Others 1 reached: stock={tel_menu_probe['stock']} ui={tel_menu_probe['ui']}", flush=True)

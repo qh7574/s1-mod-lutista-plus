@@ -82,7 +82,7 @@ static inline void lut_build_path(char *out, uint32_t cap, uint8_t drv,
                                   const char *subdir, const char *fname) {
     uint32_t p = 0u;
     if (cap < 10u) return;
-    out[p++] = (drv == 1u) ? 'B' : 'A';
+    out[p++] = (drv == 1u) ? 'B' : ((drv == 2u) ? 'C' : 'A');
     out[p++] = ':';
     out[p++] = '\\';
     out[p++] = 'L'; out[p++] = 'U'; out[p++] = 'T'; out[p++] = '\\';
@@ -186,37 +186,42 @@ static inline const char *lut_parse_q15(const char *p, int32_t *out_q15, int *ok
     return p;
 }
 
-/* Probe header of a .S1L / .CUBE / .VLT file for title + #LUMIXPHOTOSTYLE style tag. */
-static inline void lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *ent,
-                                        uint8_t io_buf[S1_LUT_IO_CHUNK]) {
-    /* Default title = filename stem */
-    uint32_t stem = 0u;
-    while (ent->fname[stem] && ent->fname[stem] != '.' && stem + 1u < sizeof(ent->title)) {
-        ent->title[stem] = ent->fname[stem];
-        stem++;
+/* Probe header of a .S1L / .CUBE / .VLT file for title + #LUMIXPHOTOSTYLE style tag.
+ * Preserves any pre-populated custom title (e.g. from LIST.TXT "file|Title").
+ * Returns 1 if the file exists and was readable, 0 if open/read failed. */
+static inline int lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *ent,
+                                       uint8_t io_buf[S1_LUT_IO_CHUNK]) {
+    int has_custom_title = (ent->title[0] != '\0');
+    if (!has_custom_title) {
+        /* Default title = filename stem */
+        uint32_t stem = 0u;
+        while (ent->fname[stem] && ent->fname[stem] != '.' && stem + 1u < sizeof(ent->title)) {
+            ent->title[stem] = ent->fname[stem];
+            stem++;
+        }
+        ent->title[stem] = '\0';
     }
-    ent->title[stem] = '\0';
     ent->style = S1_STYLE_UNSET;
 
     char path[96];
     lut_build_path(path, sizeof(path), ent->drv, 0, ent->fname);
     uint32_t hnd[8];
     if (api->vfs_open64(hnd, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
-        return;
+        return 0;
 
     int32_t got = lut_vfs_read_dma(api, hnd, io_buf, (ent->fmt == S1_LUT_FMT_S1L) ? S1L_HEADER_SIZE : 1024u);
     api->vfs_close64(hnd);
-    if (got <= 0) return;
+    if (got <= 0) return 0;
 
     if (ent->fmt == S1_LUT_FMT_S1L && (uint32_t)got >= S1L_HEADER_SIZE) {
         const S1LHeader *hdr = (const S1LHeader *)io_buf;
         if (hdr->magic == S1L_MAGIC && hdr->version == S1L_VERSION) {
-            if (hdr->title[0] >= 32 && hdr->title[0] < 127)
+            if (!has_custom_title && hdr->title[0] >= 32 && hdr->title[0] < 127)
                 lut_str_copy(ent->title, sizeof(ent->title), hdr->title);
             if (hdr->reserved[S1L_HDR_STYLE_IDX] < S1_STYLE_COUNT)
                 ent->style = hdr->reserved[S1L_HDR_STYLE_IDX];
         }
-        return;
+        return 1;
     }
 
     /* Scan first <=1024 B of text .CUBE / .VLT for TITLE and #LUMIXPHOTOSTYLE */
@@ -249,8 +254,8 @@ static inline void lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *
                 if (st != S1_STYLE_UNSET) ent->style = st;
             }
         }
-        /* TITLE "..." */
-        if (ll > 6u && lut_to_upper(line[0]) == 'T' && lut_to_upper(line[1]) == 'I' &&
+        /* TITLE "..." (do not overwrite explicit LIST.TXT custom title) */
+        if (!has_custom_title && ll > 6u && lut_to_upper(line[0]) == 'T' && lut_to_upper(line[1]) == 'I' &&
             lut_to_upper(line[2]) == 'T' && lut_to_upper(line[3]) == 'L' &&
             lut_to_upper(line[4]) == 'E' && (line[5] == ' ' || line[5] == '\t')) {
             const char *t = line + 6;
@@ -265,6 +270,7 @@ static inline void lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *
             }
         }
     }
+    return 1;
 }
 
 /* Load a verified .S1L binary file directly into out_ycbcr (17^3 or 33^3).

@@ -33,7 +33,7 @@ typedef struct {
     S1KvHandle            kv;
     const S1UiPluginDesc *desc;
     int32_t               float_en;
-    int32_t               float_hotkey; /* 0..4 -> FN1/FN2/FN3/FN4/AFON */
+    int32_t               float_hotkey; /* 0..8 -> FN1/FN2/AFON/Q/WB/ISO/EV/LVF/JOY_C */
     S1UiItem              inj_float_en;
     S1UiItem              inj_float_key;
     uint16_t              menu_cursor;
@@ -52,12 +52,16 @@ typedef struct {
     char     msg[S1_UI_TOAST_MAX];
 } S1UiToast;
 
-static const char *const S_HOTKEY_OPTS[5] = {
+static const char *const S_HOTKEY_OPTS[S1_UI_HOTKEY_OPT_COUNT] = {
     "长按 Fn1|Hold Fn1",
     "长按 Fn2|Hold Fn2",
-    "长按 Fn3|Hold Fn3",
-    "长按 Fn4|Hold Fn4",
-    "长按 AF-ON|Hold AF-ON"
+    "长按 AF-ON|Hold AF-ON",
+    "长按 Q 键|Hold Q",
+    "长按 WB|Hold WB",
+    "长按 ISO|Hold ISO",
+    "长按曝光补偿|Hold EV",
+    "长按 LVF|Hold LVF",
+    "长按摇杆中键|Hold JoyBtn"
 };
 
 static S1UiRuntimeState s_ui;
@@ -148,9 +152,10 @@ static S1HookId            s_online_manual_id = S1_HOOK_INVALID_ID;
 #endif
 
 static S1KeyHandle s_ui_key_all_h = S1_KEY_INVALID_HANDLE;
-static S1KeyHandle s_lp_handles[5] = {
+static S1KeyHandle s_lp_handles[S1_UI_HOTKEY_OPT_COUNT] = {
     S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE,
-    S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE
+    S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE,
+    S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE, S1_KEY_INVALID_HANDLE
 };
 
 static void ui_str_copy(char *dst, uint32_t cap, const char *src) {
@@ -229,15 +234,19 @@ static uint16_t hotkey_enum_to_key_id(int32_t hk) {
     switch (hk) {
         case 0: return S1_KEY_ID_FN1;
         case 1: return S1_KEY_ID_FN2;
-        case 2: return S1_KEY_ID_FN3;
-        case 3: return S1_KEY_ID_FN4;
-        case 4: return S1_KEY_ID_AF_ON;
+        case 2: return S1_KEY_ID_AF_ON;
+        case 3: return S1_KEY_ID_Q_MENU;
+        case 4: return S1_KEY_ID_WB;
+        case 5: return S1_KEY_ID_ISO;
+        case 6: return S1_KEY_ID_EXPOSE;
+        case 7: return S1_KEY_ID_LVF;
+        case 8: return S1_KEY_ID_JOY_CENTER;
         default: return 0u;
     }
 }
 
 static int32_t default_hotkey_to_opt_idx(uint8_t hk) {
-    if (hk >= S1_UI_HOTKEY_FN1 && hk <= S1_UI_HOTKEY_AFON)
+    if (hk >= S1_UI_HOTKEY_FN1 && hk <= S1_UI_HOTKEY_JOY_C)
         return (int32_t)(hk - S1_UI_HOTKEY_FN1);
     return 0;
 }
@@ -279,7 +288,7 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
         } else {
             int32_t v = 0;
             if (s1_kv_get_i32(rec->kv, "_flt_en", &v) == S1_KV_OK) rec->float_en = v ? 1 : 0;
-            if (s1_kv_get_i32(rec->kv, "_flt_hk", &v) == S1_KV_OK && v >= 0 && v < 5) rec->float_hotkey = v;
+            if (s1_kv_get_i32(rec->kv, "_flt_hk", &v) == S1_KV_OK && v >= 0 && v < (int32_t)S1_UI_HOTKEY_OPT_COUNT) rec->float_hotkey = v;
         }
     }
     for (uint16_t i = 0u; i < rec->desc->main_count; ++i) {
@@ -367,18 +376,19 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
 static void ui_sync_long_press_bindings(void) {
     /* Only register long-press hooks for hotkeys actively bound by an enabled float plugin!
      * When disabled (or global master OFF), NO hook is registered -> 100% native passthrough! */
-    uint8_t need[5] = { 0u, 0u, 0u, 0u, 0u };
+    uint8_t need[S1_UI_HOTKEY_OPT_COUNT];
+    for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) need[k] = 0u;
     if (s_global_float_en) {
         for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
             const S1UiPluginRec *r = &s_plugins[i];
             if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count > 0u &&
-                r->float_en && r->float_hotkey >= 0 && r->float_hotkey < 5) {
+                r->float_en && r->float_hotkey >= 0 && r->float_hotkey < (int32_t)S1_UI_HOTKEY_OPT_COUNT) {
                 need[r->float_hotkey] = 1u;
             }
         }
     }
     s1_key_set_loading_owner(-1);
-    for (int32_t hk = 0; hk < 5; ++hk) {
+    for (int32_t hk = 0; hk < (int32_t)S1_UI_HOTKEY_OPT_COUNT; ++hk) {
         if (need[hk] && s_lp_handles[hk] == S1_KEY_INVALID_HANDLE) {
             S1KeyHookSpec sp = {
                 .key_id = hotkey_enum_to_key_id(hk),
@@ -796,7 +806,7 @@ int s1_ui_init(void) {
     s_core_cursor = 0u;
 
     for (uint32_t i = 0u; i < S1_UI_MAX_PLUGINS; ++i) s_plugins[i].in_use = 0u;
-    for (uint32_t i = 0u; i < 5u; ++i) s_lp_handles[i] = S1_KEY_INVALID_HANDLE;
+    for (uint32_t i = 0u; i < S1_UI_HOTKEY_OPT_COUNT; ++i) s_lp_handles[i] = S1_KEY_INVALID_HANDLE;
 
     s_core_kv = s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1u);
     int32_t gflt = 1;
@@ -862,7 +872,7 @@ int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
     r->inj_float_key.label = "浮窗呼出快捷键|Float Hotkey";
     r->inj_float_key.u.enm.val = &r->float_hotkey;
     r->inj_float_key.u.enm.opts = S_HOTKEY_OPTS;
-    r->inj_float_key.u.enm.count = 5u;
+    r->inj_float_key.u.enm.count = S1_UI_HOTKEY_OPT_COUNT;
     r->inj_float_key.u.enm.on_change = 0;
 
     /* Restore persisted values from s1_kv before first render! */

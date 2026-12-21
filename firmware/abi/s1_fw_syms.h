@@ -54,11 +54,8 @@
 #define S1_FW_FS_UNLINK            0x00558FF2u /* int32_t(const char *path) */
 #define S1_FW_FS_MKDIR             0x0055901Cu /* int32_t(const char *path) */
 #define S1_FW_FS_DIR_EXISTS        0x00559066u /* int32_t(const char *path) */
-#define S1_FW_FS_FIND_FIRST        0x0048F460u /* uint32_t(drv, spec20, &hnd, out, &cnt, 0, &extra) */
-#define S1_FW_FS_FIND_CLOSE        0x0048F54Eu /* uint32_t(hnd, extra) */
-#define S1_FW_FS_DIR_OPEN          0x005A82AAu /* void*(const char *path) - unified FAT/exFAT dir open */
-#define S1_FW_FS_DIR_READ32        0x005A837Eu /* int32_t(void *dir, void *buf32, uint32_t max_entries) */
-#define S1_FW_FS_DIR_CLOSE         0x005A834Au /* int32_t(void *dir) */
+#define S1_FW_FS_FIND_FIRST        0x0048F460u /* uint32_t(drv, spec20, &hnd, out, &cnt, 0, &extra) -> Linux dfs IPC cmd 26 */
+#define S1_FW_FS_FIND_CLOSE        0x0048F54Eu /* uint32_t(hnd, extra) -> Linux dfs IPC cmd 28 */
 
 /* --- RTOS Unified DRAM Allocator (verified from 0x0048F4A2/B4/B8/C0/540) --- */
 #define S1_FW_DRAM_ALLOC           0x005E96E0u

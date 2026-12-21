@@ -30,21 +30,26 @@ typedef enum {
 #define S1_UI_FLAG_PERSIST   (1u << 2) /* 自动绑定 s1_kv 持久化（键名 _u<persist_id>） */
 #define S1_UI_FLAG_HIDDEN    (1u << 3) /* 动态隐藏条目（菜单与双行浮窗自动自适应跳过） */
 
+/* Real DC-S1 physical customizable buttons (100% matched to official DC-S1 manual & 0x00C3AAB4) */
 typedef enum {
     S1_UI_HOTKEY_NONE = 0,
-    S1_UI_HOTKEY_FN1,
-    S1_UI_HOTKEY_FN2,
-    S1_UI_HOTKEY_FN3,
-    S1_UI_HOTKEY_FN4,
-    S1_UI_HOTKEY_AFON
+    S1_UI_HOTKEY_FN1,    /* Front upper Fn1 (manual p.29 #3) */
+    S1_UI_HOTKEY_FN2,    /* Front lower Fn2 / Preview (manual p.29 #5) */
+    S1_UI_HOTKEY_AFON,   /* Rear AF-ON (manual p.27 #8) */
+    S1_UI_HOTKEY_Q,      /* Rear Q button (manual p.27 #11) */
+    S1_UI_HOTKEY_WB,     /* Top WB button (manual p.26 #10) */
+    S1_UI_HOTKEY_ISO,    /* Top ISO button (manual p.26 #12) */
+    S1_UI_HOTKEY_EXPOSE, /* Top single Exposure Comp button (manual p.26 #11) */
+    S1_UI_HOTKEY_LVF,    /* Top-rear LVF button (manual p.26 #6) */
+    S1_UI_HOTKEY_JOY_C,  /* Rear Joystick center press / Fn8 (manual p.27 #10) */
 } S1UiHotkey;
 
-/* Spec alias names preserved for source compatibility with Section 4 draft */
+#define S1_UI_HOTKEY_OPT_COUNT 9u
+
+/* Spec alias names preserved for source compatibility */
 #define S1_KEY_NONE S1_UI_HOTKEY_NONE
 #define S1_KEY_FN1  S1_UI_HOTKEY_FN1
 #define S1_KEY_FN2  S1_UI_HOTKEY_FN2
-#define S1_KEY_FN3  S1_UI_HOTKEY_FN3
-#define S1_KEY_FN4  S1_UI_HOTKEY_FN4
 #define S1_KEY_AFON S1_UI_HOTKEY_AFON
 
 typedef enum {

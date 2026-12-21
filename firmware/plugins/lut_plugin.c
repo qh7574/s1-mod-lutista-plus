@@ -86,6 +86,10 @@ static uint32_t        s_baked_shots     = 0u;
 static uint32_t        s_cat_cnt       = 0u;
 static uint32_t        s_cat_cnt_a     = 0u;
 static uint32_t        s_cat_cnt_b     = 0u;
+static uint32_t        s_cat_cnt_c     = 0u;
+static int32_t         s_scan_rc_a     = 0;
+static int32_t         s_scan_rc_b     = 0;
+static int32_t         s_scan_rc_c     = 0;
 static uint32_t        s_lut1_grid     = 0u; /* 0 = unloaded, 17 or 33 */
 static uint32_t        s_lut2_grid     = 0u;
 static uint32_t        s_comp_grid     = 17u;
@@ -200,12 +204,12 @@ static int on_dir_entry(const S1DirEntry *ent, void *ctx) {
     return (s_cat_cnt < LUT_MAX_CATALOG) ? 1 : 0;
 }
 
-static void sort_catalog_alpha(void) {
-    if (!s_mem || s_cat_cnt < 2u) return;
-    for (uint32_t i = 1u; i < s_cat_cnt; ++i) {
+static void sort_catalog_range_alpha(uint32_t start_idx, uint32_t end_idx) {
+    if (!s_mem || end_idx <= start_idx + 1u) return;
+    for (uint32_t i = start_idx + 1u; i < end_idx; ++i) {
         S1LutCatalogEntry key = s_mem->catalog[i];
         int32_t j = (int32_t)i - 1;
-        while (j >= 0) {
+        while (j >= (int32_t)start_idx) {
             const char *a = s_mem->catalog[j].fname;
             const char *b = key.fname;
             int cmp = 0;
@@ -223,22 +227,132 @@ static void sort_catalog_alpha(void) {
     }
 }
 
+/* Layer 1: Manifest scan (<DRV>:\LUT\LIST.TXT) via direct vfs_open64.
+ * On DC-S1 exFAT cards, Linux /usr/pvc/bin/dfs cmd 26 (find_first) hardcodes an 8.3 filter
+ * (len <= 12, stem <= 8, ext <= 3), silently skipping .CUBE (4-char ext) and long filenames,
+ * whereas vfs_open64 natively opens full 255-char exFAT filenames, spaces, and .CUBE!
+ * Line syntax: "filename.cube" or "filename.cube|Custom UTF-8 Display Title". */
+static void __attribute__((noinline)) lut_scan_manifest(uint8_t drv) {
+    if (!s_api || !s_api->vfs_open64 || !s_api->vfs_read64 || !s_api->vfs_close64 || !s_mem)
+        return;
+    char mpath[32];
+    lut_build_path(mpath, sizeof(mpath), drv, 0, "LIST.TXT");
+
+    uint32_t hnd[8];
+    if (s_api->vfs_open64(hnd, mpath, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
+        return;
+
+    /* Copy manifest text into scratch area (s_mem->lut1_raw has >=140 KiB, completely idle during scan!) */
+    uint8_t *mbuf = (uint8_t *)s_mem->lut1_raw;
+    uint32_t mlen = 0u;
+    const uint32_t mcap = 16383u;
+    while (mlen < mcap) {
+        uint32_t want = mcap - mlen;
+        if (want > S1_LUT_IO_CHUNK) want = S1_LUT_IO_CHUNK;
+        int32_t got = lut_vfs_read_dma(s_api, hnd, s_io_buf, want);
+        if (got <= 0) break;
+        for (int32_t i = 0; i < got; ++i) mbuf[mlen++] = s_io_buf[i];
+        if ((uint32_t)got < want) break;
+    }
+    s_api->vfs_close64(hnd);
+    mbuf[mlen] = '\0';
+
+    const char *p = (const char *)mbuf;
+    /* Strip UTF-8 BOM if present */
+    if (mlen >= 3u && (uint8_t)p[0] == 0xEFu && (uint8_t)p[1] == 0xBBu && (uint8_t)p[2] == 0xBFu)
+        p += 3;
+
+    while (*p && s_cat_cnt < LUT_MAX_CATALOG) {
+        const char *line = p;
+        while (*p && *p != '\n') p++;
+        uint32_t ll = (uint32_t)(p - line);
+        if (*p == '\n') p++;
+        while (ll > 0u && (line[ll - 1u] == '\r' || line[ll - 1u] == ' ' || line[ll - 1u] == '\t')) ll--;
+        while (ll > 0u && (*line == ' ' || *line == '\t')) { line++; ll--; }
+        if (ll == 0u || line[0] == '#') continue;
+
+        /* Split optional "fname|Custom Display Title" */
+        uint32_t fn_len = ll;
+        const char *custom_title = 0;
+        uint32_t ct_len = 0u;
+        for (uint32_t k = 0u; k < ll; ++k) {
+            if (line[k] == '|') {
+                fn_len = k;
+                custom_title = line + k + 1u;
+                ct_len = ll - (k + 1u);
+                break;
+            }
+        }
+        while (fn_len > 0u && (line[fn_len - 1u] == ' ' || line[fn_len - 1u] == '\t')) fn_len--;
+        if (fn_len == 0u || fn_len >= sizeof(s_mem->catalog[0].fname)) continue;
+
+        char fname[64];
+        for (uint32_t k = 0u; k < fn_len; ++k) fname[k] = line[k];
+        fname[fn_len] = '\0';
+
+        int fmt = lut_detect_fmt(fname);
+        if (fmt < 0) continue;
+
+        int dup = 0;
+        for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
+            if (lut_str_ieq(s_mem->catalog[i].fname, fname)) { dup = 1; break; }
+        }
+        if (dup) continue;
+
+        S1LutCatalogEntry tmp;
+        lut_str_copy(tmp.fname, sizeof(tmp.fname), fname);
+        tmp.drv = drv;
+        tmp.fmt = (uint8_t)fmt;
+        tmp.style = S1_STYLE_UNSET;
+        tmp.reserved = 0u;
+        tmp.title[0] = '\0';
+        if (custom_title && ct_len > 0u) {
+            while (ct_len > 0u && (*custom_title == ' ' || *custom_title == '\t')) { custom_title++; ct_len--; }
+            if (ct_len >= sizeof(tmp.title)) ct_len = sizeof(tmp.title) - 1u;
+            for (uint32_t k = 0u; k < ct_len; ++k) tmp.title[k] = custom_title[k];
+            tmp.title[ct_len] = '\0';
+        }
+        /* Verify the listed file actually exists & opens cleanly via vfs_open64 */
+        if (lut_probe_entry_meta(s_api, &tmp, s_io_buf)) {
+            s_mem->catalog[s_cat_cnt++] = tmp;
+        }
+    }
+}
+
 static void lut_scan_catalog(void) {
     if (!s_api || !s_api->fs_dir_list || !ensure_heap_mem()) return;
     s_cat_cnt = 0u;
     s_cat_cnt_a = 0u;
     s_cat_cnt_b = 0u;
+    s_cat_cnt_c = 0u;
 
+    /* Layer 1: Manifest files (preserves user order, supports long .cube + spaces + UTF-8 titles on exFAT!) */
+    lut_scan_manifest(0u);
+    uint32_t man_a = s_cat_cnt;
+    lut_scan_manifest(1u);
+    uint32_t man_b = s_cat_cnt - man_a;
+    uint32_t dir_start = s_cat_cnt;
+
+    /* Layer 2: Native directory enumeration (zero-config 8.3 .CUB/.VLT/.S1L on exFAT, all names on FAT32) */
     ScanCtx sc0 = { 0u };
-    (void)s_api->fs_dir_list("A:\\LUT", on_dir_entry, &sc0);
-    s_cat_cnt_a = s_cat_cnt;
-    ScanCtx sc1 = { 1u };
-    (void)s_api->fs_dir_list("B:\\LUT", on_dir_entry, &sc1);
-    s_cat_cnt_b = s_cat_cnt - s_cat_cnt_a;
+    s_scan_rc_a = s_api->fs_dir_list("A:\\LUT", on_dir_entry, &sc0);
+    uint32_t dir_a = s_cat_cnt - dir_start;
 
-    sort_catalog_alpha();
-    for (uint32_t i = 0u; i < s_cat_cnt; ++i)
-        lut_probe_entry_meta(s_api, &s_mem->catalog[i], s_io_buf);
+    ScanCtx sc1 = { 1u };
+    s_scan_rc_b = s_api->fs_dir_list("B:\\LUT", on_dir_entry, &sc1);
+    uint32_t dir_b = s_cat_cnt - dir_start - dir_a;
+
+    ScanCtx sc2 = { 2u };
+    s_scan_rc_c = s_api->fs_dir_list("C:\\LUT", on_dir_entry, &sc2);
+    s_cat_cnt_c = s_cat_cnt - dir_start - dir_a - dir_b;
+
+    s_cat_cnt_a = man_a + dir_a;
+    s_cat_cnt_b = man_b + dir_b;
+
+    /* Keep manifest entries in user order; sort auto-discovered entries alphabetically */
+    sort_catalog_range_alpha(dir_start, s_cat_cnt);
+    for (uint32_t i = dir_start; i < s_cat_cnt; ++i)
+        (void)lut_probe_entry_meta(s_api, &s_mem->catalog[i], s_io_buf);
 
     /* Re-resolve filename bindings cleanly after scan */
     s_free_l1_idx = find_catalog_by_fname(s_free_l1_name);
@@ -860,10 +974,20 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
     p = append_u32(buf, p, cap, s_cat_cnt_a);
     p = append_str(buf, p, cap, " B:");
     p = append_u32(buf, p, cap, s_cat_cnt_b);
+    if (s_cat_cnt_c > 0u) {
+        p = append_str(buf, p, cap, " C:");
+        p = append_u32(buf, p, cap, s_cat_cnt_c);
+    }
     p = append_str(buf, p, cap, " PR:");
     p = append_u32(buf, p, cap, (uint32_t)s_preset_cnt);
     if (!s_mem) {
         (void)append_str(buf, p, cap, " NOHEAP");
+    } else if (s_cat_cnt == 0u) {
+        p = append_str(buf, p, cap, " R(");
+        p = append_str(buf, p, cap, s_scan_rc_a < 0 ? "-" : "+");
+        p = append_str(buf, p, cap, s_scan_rc_b < 0 ? "-" : "+");
+        p = append_str(buf, p, cap, s_scan_rc_c < 0 ? "-" : "+");
+        (void)append_str(buf, p, cap, ")");
     } else if (s_enabled && s_comp_ready) {
         p = append_str(buf, p, cap, " ");
         p = append_u32(buf, p, cap, s_comp_grid);

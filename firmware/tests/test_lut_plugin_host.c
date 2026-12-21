@@ -25,8 +25,6 @@ extern void s1_kv_host_set_io(
     int (*rd)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len),
     int (*wr)(const char *path, const uint8_t *buf, uint32_t len));
 extern void s1_fs_host_set_roots(const char *root_a, const char *root_b);
-extern int  s1_fs_host_parse_exfat_raw32(const uint8_t *raw32, uint32_t n_entries, uint32_t chunk_entries,
-                                         s1_dir_cb_fn cb, void *ctx, int *out_seen_exfat);
 extern void s1_style_host_reset(uint8_t initial_fw_style);
 extern uint32_t s1_style_host_set_calls(void);
 extern int  s1_ui_init(void);
@@ -596,91 +594,51 @@ static void test_jpeg_bake_17_33_nv16_nv12_bayer(void) {
     printf("[PASS] test_jpeg_bake_17_33_nv16_nv12_bayer\n");
 }
 
-typedef struct {
-    char     names[8][64];
-    uint64_t sizes[8];
-    uint32_t cnt;
-} ExfatCap;
+static void test_exfat_manifest_list_txt(const char *tmp_root) {
+    /* Verify LIST.TXT manifest loading: UTF-8 BOM, comments, long .cube with spaces,
+     * custom UTF-8 title via "file|Title", missing file skip, and dedup with dir_list! */
+    char mpath[512], cpath[512];
+    snprintf(cpath, sizeof(cpath), "%s/LUT/Kodak 2383 Warm Film.cube", tmp_root);
+    FILE *fc = fopen(cpath, "wb");
+    assert(fc != 0);
+    fprintf(fc, "#LUMIXPHOTOSTYLE VLOG\nTITLE \"Kodak 2383\"\nLUT_3D_SIZE 2\n");
+    for (int b = 0; b < 2; ++b)
+        for (int g = 0; g < 2; ++g)
+            for (int r = 0; r < 2; ++r)
+                fprintf(fc, "%.6f %.6f %.6f\n", (double)r, (double)g, (double)b);
+    fclose(fc);
 
-static int exfat_cap_cb(const S1DirEntry *ent, void *ctx) {
-    ExfatCap *ec = (ExfatCap *)ctx;
-    if (ec->cnt < 8u) {
-        memcpy(ec->names[ec->cnt], ent->name, sizeof(ec->names[0]));
-        ec->names[ec->cnt][63] = '\0';
-        ec->sizes[ec->cnt] = ent->size;
-        ec->cnt++;
+    snprintf(mpath, sizeof(mpath), "%s/LUT/LIST.TXT", tmp_root);
+    FILE *fm = fopen(mpath, "wb");
+    assert(fm != 0);
+    /* UTF-8 BOM + comment + custom title + stale missing file + duplicate */
+    const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
+    fwrite(bom, 1, 3, fm);
+    fprintf(fm, "# User LUT Manifest\r\n");
+    fprintf(fm, "Kodak 2383 Warm Film.cube|Kodak Custom\r\n");
+    fprintf(fm, "MISSING_FILE.cube\r\n");
+    fprintf(fm, "Kodak 2383 Warm Film.cube\r\n");
+    fclose(fm);
+
+    S1SdkApi api = build_host_api();
+    s_api = &api;
+    lut_scan_catalog();
+    /* Manifest entry must appear FIRST with custom title & VLOG style, deduplicated! */
+    assert(s_cat_cnt >= 1u);
+    assert(strcmp(s_mem->catalog[0].fname, "Kodak 2383 Warm Film.cube") == 0);
+    assert(strcmp(s_mem->catalog[0].title, "Kodak Custom") == 0);
+    assert(s_mem->catalog[0].style == S1_STYLE_VLOG);
+    /* Missing file must NOT be in catalog; duplicate must NOT appear twice */
+    int hits = 0;
+    for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
+        assert(strcmp(s_mem->catalog[i].fname, "MISSING_FILE.cube") != 0);
+        if (strcmp(s_mem->catalog[i].fname, "Kodak 2383 Warm Film.cube") == 0) hits++;
     }
-    return 1;
-}
+    assert(hits == 1);
 
-static uint32_t emit_exfat_file(uint8_t *buf, uint32_t slot, const uint16_t *u16_name,
-                                uint32_t nlen, uint64_t fsize, uint16_t attr) {
-    uint32_t n_c1 = (nlen + 14u) / 15u;
-    uint8_t *e0 = buf + slot * 32u;
-    memset(e0, 0, (1u + 1u + n_c1) * 32u);
-    e0[0] = 0x85u;
-    e0[1] = (uint8_t)(1u + n_c1);
-    e0[4] = (uint8_t)(attr & 0xFFu);
-    e0[5] = (uint8_t)((attr >> 8) & 0xFFu);
-    uint8_t *ec0 = buf + (slot + 1u) * 32u;
-    ec0[0] = 0xC0u;
-    ec0[3] = (uint8_t)nlen;
-    for (uint32_t b = 0u; b < 8u; ++b) ec0[0x18u + b] = (uint8_t)((fsize >> (b * 8u)) & 0xFFu);
-    for (uint32_t c = 0u; c < n_c1; ++c) {
-        uint8_t *ec1 = buf + (slot + 2u + c) * 32u;
-        ec1[0] = 0xC1u;
-        for (uint32_t j = 0u; j < 15u && (c * 15u + j) < nlen; ++j) {
-            uint16_t ch = u16_name[c * 15u + j];
-            ec1[2u + j * 2u] = (uint8_t)(ch & 0xFFu);
-            ec1[3u + j * 2u] = (uint8_t)(ch >> 8);
-        }
-    }
-    return slot + 2u + n_c1;
-}
-
-static void test_exfat_raw_dir_parser(void) {
-    uint8_t raw[32u * 20u];
-    memset(raw, 0, sizeof(raw));
-    uint32_t s = 0u;
-
-    /* 1. Long .cube filename with spaces (25 chars -> 2 x 0xC1 slots) */
-    const char *n1 = "Kodak 2383 Warm Film.cube";
-    uint16_t u1[32];
-    uint32_t l1 = (uint32_t)strlen(n1);
-    for (uint32_t i = 0u; i < l1; ++i) u1[i] = (uint16_t)(uint8_t)n1[i];
-    s = emit_exfat_file(raw, s, u1, l1, 123456u, 0x20u);
-
-    /* 2. Chinese UTF-16 filename -> cleanly skipped without corrupting stream */
-    const uint16_t u_cn[7] = { 0x67EF, 0x8FBE, '.', 'c', 'u', 'b', 'e' };
-    s = emit_exfat_file(raw, s, u_cn, 7u, 99999u, 0x20u);
-
-    /* 3. Another valid .VLT file after Chinese entry */
-    const char *n3 = "My_VLog_Cinema_709.vlt";
-    uint16_t u3[32];
-    uint32_t l3 = (uint32_t)strlen(n3);
-    for (uint32_t i = 0u; i < l3; ++i) u3[i] = (uint16_t)(uint8_t)n3[i];
-    s = emit_exfat_file(raw, s, u3, l3, 54321u, 0x20u);
-
-    /* Feed in tiny 2-entry chunks to stress cross-chunk state machine! */
-    ExfatCap cap;
-    memset(&cap, 0, sizeof(cap));
-    int seen_exfat = 0;
-    int got = s1_fs_host_parse_exfat_raw32(raw, s + 1u, 2u, exfat_cap_cb, &cap, &seen_exfat);
-    assert(seen_exfat == 1 && got == 2 && cap.cnt == 2u);
-    assert(strcmp(cap.names[0], n1) == 0 && cap.sizes[0] == 123456u);
-    assert(strcmp(cap.names[1], n3) == 0 && cap.sizes[1] == 54321u);
-
-    /* 4. FAT32 raw entries (no 0x85) -> seen_exfat == 0 -> falls back to FIND_FIRST! */
-    uint8_t fat32[64];
-    memset(fat32, 0, sizeof(fat32));
-    memcpy(fat32, "KODAK23 S1L", 11u);
-    fat32[11] = 0x20u;
-    memset(&cap, 0, sizeof(cap));
-    seen_exfat = 1;
-    got = s1_fs_host_parse_exfat_raw32(fat32, 2u, 2u, exfat_cap_cb, &cap, &seen_exfat);
-    assert(seen_exfat == 0 && got == 0 && cap.cnt == 0u);
-
-    printf("[PASS] test_exfat_raw_dir_parser\n");
+    remove(mpath);
+    remove(cpath);
+    printf("[PASS] test_exfat_manifest_list_txt\n");
 }
 
 int main(int argc, char **argv) {
@@ -690,7 +648,7 @@ int main(int argc, char **argv) {
     test_still_dag_and_mmu();
     test_cdu_lru_exact_once_planner();
     test_jpeg_bake_17_33_nv16_nv12_bayer();
-    test_exfat_raw_dir_parser();
+    test_exfat_manifest_list_txt(argv[1]);
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;
 }
