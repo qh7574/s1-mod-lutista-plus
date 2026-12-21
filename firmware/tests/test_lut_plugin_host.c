@@ -278,7 +278,7 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     lut_build_path(cpath, sizeof(cpath), 0u, "CACHE", cname);
     assert(s1_fs_file_exists(cpath) == 1);
     uint8_t reb = 1u; uint32_t og = 0u;
-    assert(lut_load_entry(&api, &s_mem->catalog[idx_vlog - 1], s_io_buf, s_beef_tmp,
+    assert(lut_load_entry(&api, &s_mem->catalog[idx_vlog - 1], s_io_buf, s_beef_buf[s_beef_idx ^ 1u],
                           s_mem->lut2_raw, &og, &reb) == 0);
     assert(reb == 0u && og == 17u); /* Cache HIT! */
 
@@ -655,6 +655,72 @@ static void test_exfat_manifest_list_txt(const char *tmp_root) {
     printf("[PASS] test_exfat_manifest_list_txt\n");
 }
 
+static uint32_t s_mock_apply_calls = 0u;
+static uint32_t s_mock_last_slot = 99u, s_mock_last_lcd = 99u, s_mock_last_hdmi = 99u;
+
+static void mock_lv_apply_cb(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
+    s_mock_apply_calls++;
+    s_mock_last_slot = slot;
+    s_mock_last_lcd  = lcd_en;
+    s_mock_last_hdmi = hdmi_en;
+}
+
+static void test_smp_pri_and_avio_pingpong(void) {
+    /* 1. DC-S1 V2.40 WFI Idle tasks (TID 2/3/4 @ 0x00210182..D8) run at pri 217/218/219!
+     *    Worker priority MUST be strictly higher priority (< 217) and below real stock tasks (> 209). */
+    assert(S1_SMP_BG_WORKER_PRI >= 210u && S1_SMP_BG_WORKER_PRI <= 213u);
+    assert(S1_SMP_BG_WORKER_PRI < 217u);
+    assert(S1_SMP_JOIN_TIMEOUT_MS >= 1000u && S1_SMP_JOIN_TIMEOUT_MS <= 10000u);
+
+    /* 2. AVIO ping-pong buffer swap MUST preserve stock Slot 1 pointer and handle Playback HOLD cleanly */
+    static uint16_t buf_a[S1L_BEEF9_WORDS];
+    static uint16_t buf_b[S1L_BEEF9_WORDS];
+    buf_a[0] = 0xBEEFu; buf_a[1] = 1u;
+    buf_b[0] = 0xBEEFu; buf_b[1] = 1u;
+
+    S1LvMockHw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.slot_ptrs[1]    = 0x00166000u; /* Stock Slot 1 */
+    hw.disp_mode       = 0u;          /* Live View */
+    hw.direct_apply_fn = mock_lv_apply_cb;
+
+    S1LvAvioState st;
+    s1_lv_avio_init(&st, 0, buf_a);
+    st.mock_hw = &hw;
+
+    s_mock_apply_calls = 0u;
+    s1_lv_avio_sync(&st, 1);
+    assert(st.saved_slot1 == 0x00166000u);
+    assert(hw.slot_ptrs[1] == (uint32_t)(uintptr_t)buf_a);
+    assert(st.applied == 1u);
+
+    /* Swap to buf_b (ping-pong!) -> saved_slot1 MUST remain stock 0x00166000! */
+    s1_lv_avio_set_buf(&st, buf_b);
+    s1_lv_avio_sync(&st, 1);
+    assert(st.saved_slot1 == 0x00166000u);
+    assert(hw.slot_ptrs[1] == (uint32_t)(uintptr_t)buf_b);
+
+    /* Playback HOLD (disp_mode == 2): restores stock Slot 1, sets pending_dirty=1, applied=0,
+     * and suppresses V-Log View Assist when lcd_en/hdmi_en != 0 */
+    hw.disp_mode = 2u;
+    s1_lv_avio_on_apply(&st, 1u, 1u, 1u, 1, mock_lv_apply_cb);
+    assert(hw.slot_ptrs[1] == 0x00166000u);
+    assert(st.applied == 0u);
+    assert(st.pending_dirty == 1u);
+    assert(s_mock_last_slot == 0u && s_mock_last_lcd == 0u && s_mock_last_hdmi == 0u);
+
+    /* Return to Live View (disp_mode == 0): re-binds buf_b and force-pushes dirty! */
+    hw.disp_mode = 0u;
+    hw.lcd_force = 0u; hw.hdmi_force = 0u;
+    s1_lv_avio_on_apply(&st, 0u, 0u, 0u, 1, mock_lv_apply_cb);
+    assert(hw.slot_ptrs[1] == (uint32_t)(uintptr_t)buf_b);
+    assert(hw.lcd_force == 1u && hw.hdmi_force == 1u);
+    assert(st.applied == 1u && st.pending_dirty == 0u);
+    assert(s_mock_last_slot == 1u && s_mock_last_lcd == 1u && s_mock_last_hdmi == 1u);
+
+    printf("[PASS] test_smp_pri_and_avio_pingpong\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_lut_math_and_dual_compose();
@@ -663,6 +729,7 @@ int main(int argc, char **argv) {
     test_cdu_lru_exact_once_planner();
     test_jpeg_bake_17_33_nv16_nv12_bayer();
     test_exfat_manifest_list_txt(argv[1]);
+    test_smp_pri_and_avio_pingpong();
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;
 }

@@ -186,11 +186,27 @@ static inline const char *lut_parse_q15(const char *p, int32_t *out_q15, int *ok
     return p;
 }
 
+/* Static scratch workspace (lives in plugin .bss, NOT on uiTSK stack!)
+ * Cuts lut_load_entry stack frame from 824 B down to ~112 B, preventing uiTSK
+ * stack overflow when switching .CUBE LUTs live in the 2-Row Quick Float. */
+typedef struct S1LutParseScratch {
+    char         path[96];
+    char         cpath[96];
+    char         cdir[32];
+    char         cname[16];
+    char         line[128];
+    uint32_t     hnd[8];
+    S1LHeader    hdr;
+    S1LCacheMeta cmeta;
+} S1LutParseScratch;
+
+static S1LutParseScratch s_lut_parse_scratch;
+
 /* Probe header of a .S1L / .CUBE / .VLT file for title + #LUMIXPHOTOSTYLE style tag.
  * Preserves any pre-populated custom title (e.g. from LIST.TXT "file|Title").
  * Returns 1 if the file exists and was readable, 0 if open/read failed. */
-static inline int lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *ent,
-                                       uint8_t io_buf[S1_LUT_IO_CHUNK]) {
+static __attribute__((noinline)) int lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *ent,
+                                                          uint8_t io_buf[S1_LUT_IO_CHUNK]) {
     int has_custom_title = (ent->title[0] != '\0');
     if (!has_custom_title) {
         /* Default title = filename stem */
@@ -203,14 +219,13 @@ static inline int lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *e
     }
     ent->style = S1_STYLE_UNSET;
 
-    char path[96];
-    lut_build_path(path, sizeof(path), ent->drv, 0, ent->fname);
-    uint32_t hnd[8];
-    if (api->vfs_open64(hnd, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
+    S1LutParseScratch *sc = &s_lut_parse_scratch;
+    lut_build_path(sc->path, sizeof(sc->path), ent->drv, 0, ent->fname);
+    if (api->vfs_open64(sc->hnd, sc->path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return 0;
 
-    int32_t got = lut_vfs_read_dma(api, hnd, io_buf, (ent->fmt == S1_LUT_FMT_S1L) ? S1L_HEADER_SIZE : 1024u);
-    api->vfs_close64(hnd);
+    int32_t got = lut_vfs_read_dma(api, sc->hnd, io_buf, (ent->fmt == S1_LUT_FMT_S1L) ? S1L_HEADER_SIZE : 1024u);
+    api->vfs_close64(sc->hnd);
     if (got <= 0) return 0;
 
     if (ent->fmt == S1_LUT_FMT_S1L && (uint32_t)got >= S1L_HEADER_SIZE) {
@@ -276,39 +291,39 @@ static inline int lut_probe_entry_meta(const S1SdkApi *api, S1LutCatalogEntry *e
 /* Load a verified .S1L binary file directly into out_ycbcr (17^3 or 33^3).
  * Optionally validates S1LCacheMeta if expect_cache != NULL.
  * Returns 0 on success (sets *out_grid and optional *out_style), <0 on error. */
-static inline int lut_load_s1l_file(const S1SdkApi *api, const char *path,
-                                    uint8_t io_buf[S1_LUT_IO_CHUNK],
-                                    const S1LCacheMeta *expect_cache,
-                                    uint32_t *out_ycbcr, uint32_t *out_grid,
-                                    uint8_t *out_style) {
-    uint32_t hnd[8];
-    if (api->vfs_open64(hnd, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
+static __attribute__((noinline)) int lut_load_s1l_file(const S1SdkApi *api, const char *path,
+                                                       uint8_t io_buf[S1_LUT_IO_CHUNK],
+                                                       const S1LCacheMeta *expect_cache,
+                                                       uint32_t *out_ycbcr, uint32_t *out_grid,
+                                                       uint8_t *out_style) {
+    S1LutParseScratch *sc = &s_lut_parse_scratch;
+    if (api->vfs_open64(sc->hnd, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return -1;
 
-    int32_t n = lut_vfs_read_dma(api, hnd, io_buf, S1L_HEADER_SIZE);
-    if (n != (int32_t)S1L_HEADER_SIZE) { api->vfs_close64(hnd); return -2; }
+    int32_t n = lut_vfs_read_dma(api, sc->hnd, io_buf, S1L_HEADER_SIZE);
+    if (n != (int32_t)S1L_HEADER_SIZE) { api->vfs_close64(sc->hnd); return -2; }
 
-    S1LHeader hdr;
+    S1LHeader *hdr = &sc->hdr;
     const uint8_t *hb = io_buf;
-    for (uint32_t i = 0u; i < S1L_HEADER_SIZE; ++i) ((uint8_t *)&hdr)[i] = hb[i];
+    for (uint32_t i = 0u; i < S1L_HEADER_SIZE; ++i) ((uint8_t *)hdr)[i] = hb[i];
 
-    if (hdr.magic != S1L_MAGIC || hdr.version != S1L_VERSION) {
-        api->vfs_close64(hnd);
+    if (hdr->magic != S1L_MAGIC || hdr->version != S1L_VERSION) {
+        api->vfs_close64(sc->hnd);
         return -2;
     }
     if (expect_cache) {
-        const S1LCacheMeta *cm = (const S1LCacheMeta *)(const void *)&hdr.reserved[0];
+        const S1LCacheMeta *cm = (const S1LCacheMeta *)(const void *)&hdr->reserved[0];
         if (cm->magic != S1L_CACHE_MAGIC ||
             cm->src_size != expect_cache->src_size ||
             cm->head_crc != expect_cache->head_crc ||
             cm->tail_crc != expect_cache->tail_crc) {
-            api->vfs_close64(hnd);
+            api->vfs_close64(sc->hnd);
             return -4; /* Cache stale */
         }
     }
 
-    uint32_t grid = (hdr.flags & S1L_FLAG_YCBCR33) ? 33u : ((hdr.flags & S1L_FLAG_YCBCR17) ? 17u : 0u);
-    if (grid == 0u) { api->vfs_close64(hnd); return -2; }
+    uint32_t grid = (hdr->flags & S1L_FLAG_YCBCR33) ? 33u : ((hdr->flags & S1L_FLAG_YCBCR17) ? 17u : 0u);
+    if (grid == 0u) { api->vfs_close64(sc->hnd); return -2; }
 
     uint32_t y_bytes = grid * grid * grid * 4u;
     uint32_t crc = 0xFFFFFFFFu;
@@ -317,8 +332,8 @@ static inline int lut_load_s1l_file(const S1SdkApi *api, const char *path,
     uint32_t rem = S1L_BEEF9_BYTES;
     while (rem > 0u) {
         uint32_t ch = (rem > S1_LUT_IO_CHUNK) ? S1_LUT_IO_CHUNK : rem;
-        int32_t r = lut_vfs_read_dma(api, hnd, io_buf, ch);
-        if (r != (int32_t)ch) { api->vfs_close64(hnd); return -2; }
+        int32_t r = lut_vfs_read_dma(api, sc->hnd, io_buf, ch);
+        if (r != (int32_t)ch) { api->vfs_close64(sc->hnd); return -2; }
         crc = lut_crc32_update(crc, io_buf, ch);
         rem -= ch;
     }
@@ -329,38 +344,37 @@ static inline int lut_load_s1l_file(const S1SdkApi *api, const char *path,
     rem = y_bytes;
     while (rem > 0u) {
         uint32_t ch = (rem > S1_LUT_IO_CHUNK) ? S1_LUT_IO_CHUNK : rem;
-        int32_t r = lut_vfs_read_dma(api, hnd, io_buf, ch);
-        if (r != (int32_t)ch) { api->vfs_close64(hnd); return -2; }
+        int32_t r = lut_vfs_read_dma(api, sc->hnd, io_buf, ch);
+        if (r != (int32_t)ch) { api->vfs_close64(sc->hnd); return -2; }
         crc = lut_crc32_update(crc, io_buf, ch);
         for (uint32_t i = 0u; i < ch; ++i) dst[off + i] = io_buf[i];
         off += ch;
         rem -= ch;
     }
-    api->vfs_close64(hnd);
+    api->vfs_close64(sc->hnd);
 
-    if ((~crc) != hdr.crc32) return -3;
+    if ((~crc) != hdr->crc32) return -3;
     *out_grid = grid;
-    if (out_style && hdr.reserved[S1L_HDR_STYLE_IDX] < S1_STYLE_COUNT)
-        *out_style = hdr.reserved[S1L_HDR_STYLE_IDX];
+    if (out_style && hdr->reserved[S1L_HDR_STYLE_IDX] < S1_STYLE_COUNT)
+        *out_style = hdr->reserved[S1L_HDR_STYLE_IDX];
     return 0;
 }
 
 /* Save a baked Direct-YCbCr table + 9^3 0xBEEF into a persistent .S1L cache file. */
-static inline int lut_save_s1l_cache(const S1SdkApi *api, uint8_t drv, const char *cache_fname,
-                                     const char *title, uint8_t style_id,
-                                     const S1LCacheMeta *cmeta,
-                                     const uint32_t *ycbcr, uint32_t grid,
-                                     uint16_t tmp_beef9[S1L_BEEF9_WORDS],
-                                     uint8_t io_buf[S1_LUT_IO_CHUNK]) {
-    char cdir[32];
-    cdir[0] = (drv == 1u) ? 'B' : 'A';
-    cdir[1] = ':'; cdir[2] = '\\'; cdir[3] = 'L'; cdir[4] = 'U'; cdir[5] = 'T';
-    cdir[6] = '\\'; cdir[7] = 'C'; cdir[8] = 'A'; cdir[9] = 'C'; cdir[10] = 'H';
-    cdir[11] = 'E'; cdir[12] = '\0';
-    (void)api->fs_mkdir(cdir);
+static __attribute__((noinline)) int lut_save_s1l_cache(const S1SdkApi *api, uint8_t drv, const char *cache_fname,
+                                                        const char *title, uint8_t style_id,
+                                                        const S1LCacheMeta *cmeta,
+                                                        const uint32_t *ycbcr, uint32_t grid,
+                                                        uint16_t tmp_beef9[S1L_BEEF9_WORDS],
+                                                        uint8_t io_buf[S1_LUT_IO_CHUNK]) {
+    S1LutParseScratch *sc = &s_lut_parse_scratch;
+    sc->cdir[0] = (drv == 1u) ? 'B' : 'A';
+    sc->cdir[1] = ':'; sc->cdir[2] = '\\'; sc->cdir[3] = 'L'; sc->cdir[4] = 'U'; sc->cdir[5] = 'T';
+    sc->cdir[6] = '\\'; sc->cdir[7] = 'C'; sc->cdir[8] = 'A'; sc->cdir[9] = 'C'; sc->cdir[10] = 'H';
+    sc->cdir[11] = 'E'; sc->cdir[12] = '\0';
+    (void)api->fs_mkdir(sc->cdir);
 
-    char cpath[96];
-    lut_build_path(cpath, sizeof(cpath), drv, "CACHE", cache_fname);
+    lut_build_path(sc->cpath, sizeof(sc->cpath), drv, "CACHE", cache_fname);
 
     s1_lut_build_beef9_from_ycbcr(ycbcr, grid, tmp_beef9);
     uint32_t y_bytes = grid * grid * grid * 4u;
@@ -368,33 +382,32 @@ static inline int lut_save_s1l_cache(const S1SdkApi *api, uint8_t drv, const cha
     crc = lut_crc32_update(crc, (const uint8_t *)tmp_beef9, S1L_BEEF9_BYTES);
     crc = lut_crc32_update(crc, (const uint8_t *)ycbcr, y_bytes);
 
-    S1LHeader hdr;
-    for (uint32_t i = 0u; i < S1L_HEADER_SIZE; ++i) ((uint8_t *)&hdr)[i] = 0u;
-    hdr.magic   = S1L_MAGIC;
-    hdr.version = S1L_VERSION;
-    hdr.flags   = S1L_FLAG_BEEF9 | ((grid == 33u) ? S1L_FLAG_YCBCR33 : S1L_FLAG_YCBCR17);
-    hdr.crc32   = ~crc;
-    lut_str_copy(hdr.title, sizeof(hdr.title), title);
+    S1LHeader *hdr = &sc->hdr;
+    for (uint32_t i = 0u; i < S1L_HEADER_SIZE; ++i) ((uint8_t *)hdr)[i] = 0u;
+    hdr->magic   = S1L_MAGIC;
+    hdr->version = S1L_VERSION;
+    hdr->flags   = S1L_FLAG_BEEF9 | ((grid == 33u) ? S1L_FLAG_YCBCR33 : S1L_FLAG_YCBCR17);
+    hdr->crc32   = ~crc;
+    lut_str_copy(hdr->title, sizeof(hdr->title), title);
     if (cmeta) {
         const uint8_t *cm = (const uint8_t *)cmeta;
-        for (uint32_t i = 0u; i < sizeof(S1LCacheMeta); ++i) hdr.reserved[i] = cm[i];
+        for (uint32_t i = 0u; i < sizeof(S1LCacheMeta); ++i) hdr->reserved[i] = cm[i];
     }
-    hdr.reserved[S1L_HDR_STYLE_IDX] = style_id;
+    hdr->reserved[S1L_HDR_STYLE_IDX] = style_id;
 
-    uint32_t hnd[8];
-    if (api->vfs_open64(hnd, cpath, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0)
+    if (api->vfs_open64(sc->hnd, sc->cpath, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0)
         return -1;
 
-    for (uint32_t i = 0u; i < S1L_HEADER_SIZE; ++i) io_buf[i] = ((const uint8_t *)&hdr)[i];
-    if (lut_vfs_write_dma(api, hnd, io_buf, S1L_HEADER_SIZE) != (int32_t)S1L_HEADER_SIZE) {
-        api->vfs_close64(hnd);
+    for (uint32_t i = 0u; i < S1L_HEADER_SIZE; ++i) io_buf[i] = ((const uint8_t *)hdr)[i];
+    if (lut_vfs_write_dma(api, sc->hnd, io_buf, S1L_HEADER_SIZE) != (int32_t)S1L_HEADER_SIZE) {
+        api->vfs_close64(sc->hnd);
         return -2;
     }
 
     const uint8_t *bp = (const uint8_t *)tmp_beef9;
     for (uint32_t i = 0u; i < S1L_BEEF9_BYTES; ++i) io_buf[i] = bp[i];
-    if (lut_vfs_write_dma(api, hnd, io_buf, S1L_BEEF9_BYTES) != (int32_t)S1L_BEEF9_BYTES) {
-        api->vfs_close64(hnd);
+    if (lut_vfs_write_dma(api, sc->hnd, io_buf, S1L_BEEF9_BYTES) != (int32_t)S1L_BEEF9_BYTES) {
+        api->vfs_close64(sc->hnd);
         return -2;
     }
 
@@ -403,13 +416,13 @@ static inline int lut_save_s1l_cache(const S1SdkApi *api, uint8_t drv, const cha
     while (off < y_bytes) {
         uint32_t ch = (y_bytes - off > S1_LUT_IO_CHUNK) ? S1_LUT_IO_CHUNK : (y_bytes - off);
         for (uint32_t i = 0u; i < ch; ++i) io_buf[i] = yp[off + i];
-        if (lut_vfs_write_dma(api, hnd, io_buf, ch) != (int32_t)ch) {
-            api->vfs_close64(hnd);
+        if (lut_vfs_write_dma(api, sc->hnd, io_buf, ch) != (int32_t)ch) {
+            api->vfs_close64(sc->hnd);
             return -2;
         }
         off += ch;
     }
-    api->vfs_close64(hnd);
+    api->vfs_close64(sc->hnd);
     return 0;
 }
 
@@ -458,56 +471,55 @@ static inline void lut_eval_src_rgb_q15(const uint16_t *rgb, uint32_t n,
 }
 
 /* Stream-parse .CUBE / .VLT, bake Direct-YCbCr table (17^3 if src<=17 else 33^3),
- * and persist cache to <DRV>:\LUT\CACHE\<id>.S1L. */
-static inline int lut_load_entry(const S1SdkApi *api, const S1LutCatalogEntry *ent,
-                                 uint8_t io_buf[S1_LUT_IO_CHUNK],
-                                 uint16_t tmp_beef9[S1L_BEEF9_WORDS],
-                                 uint32_t *out_ycbcr, uint32_t *out_grid,
-                                 uint8_t *out_rebaked) {
+ * and persist cache to <DRV>:\LUT\CACHE\<id>.S1L.
+ * Uses s_lut_parse_scratch (.bss) + cooperative yield_ms(1) to keep uiTSK stack tiny
+ * and RTOS responsive during live Float switching. */
+static __attribute__((noinline)) int lut_load_entry(const S1SdkApi *api, const S1LutCatalogEntry *ent,
+                                                    uint8_t io_buf[S1_LUT_IO_CHUNK],
+                                                    uint16_t tmp_beef9[S1L_BEEF9_WORDS],
+                                                    uint32_t *out_ycbcr, uint32_t *out_grid,
+                                                    uint8_t *out_rebaked) {
     if (out_rebaked) *out_rebaked = 0u;
-    char src_path[96];
-    lut_build_path(src_path, sizeof(src_path), ent->drv, 0, ent->fname);
+    S1LutParseScratch *sc = &s_lut_parse_scratch;
+    lut_build_path(sc->path, sizeof(sc->path), ent->drv, 0, ent->fname);
 
     if (ent->fmt == S1_LUT_FMT_S1L) {
-        return lut_load_s1l_file(api, src_path, io_buf, 0, out_ycbcr, out_grid, 0);
+        return lut_load_s1l_file(api, sc->path, io_buf, 0, out_ycbcr, out_grid, 0);
     }
 
     /* Compute O(1) source fingerprint: size + head 4 KiB CRC + tail 4 KiB CRC */
-    uint32_t hnd[8];
-    if (api->vfs_open64(hnd, src_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
+    if (api->vfs_open64(sc->hnd, sc->path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return -1;
-    int64_t fsz = api->vfs_size64(hnd);
-    if (fsz <= 0 || fsz > (16LL * 1024LL * 1024LL)) { api->vfs_close64(hnd); return -2; }
+    int64_t fsz = api->vfs_size64(sc->hnd);
+    if (fsz <= 0 || fsz > (16LL * 1024LL * 1024LL)) { api->vfs_close64(sc->hnd); return -2; }
 
     uint32_t head_n = ((uint64_t)fsz < S1_LUT_IO_CHUNK) ? (uint32_t)fsz : S1_LUT_IO_CHUNK;
-    int32_t hr = lut_vfs_read_dma(api, hnd, io_buf, head_n);
-    if (hr != (int32_t)head_n) { api->vfs_close64(hnd); return -2; }
+    int32_t hr = lut_vfs_read_dma(api, sc->hnd, io_buf, head_n);
+    if (hr != (int32_t)head_n) { api->vfs_close64(sc->hnd); return -2; }
     uint32_t head_crc = lut_crc32_buf(io_buf, head_n);
     uint32_t tail_crc = head_crc;
     if ((uint64_t)fsz > S1_LUT_IO_CHUNK) {
-        (void)api->vfs_seek64(hnd, fsz - (int64_t)S1_LUT_IO_CHUNK, S1_FS_SEEK_SET);
-        int32_t tr = lut_vfs_read_dma(api, hnd, io_buf, S1_LUT_IO_CHUNK);
-        if (tr != (int32_t)S1_LUT_IO_CHUNK) { api->vfs_close64(hnd); return -2; }
+        (void)api->vfs_seek64(sc->hnd, fsz - (int64_t)S1_LUT_IO_CHUNK, S1_FS_SEEK_SET);
+        int32_t tr = lut_vfs_read_dma(api, sc->hnd, io_buf, S1_LUT_IO_CHUNK);
+        if (tr != (int32_t)S1_LUT_IO_CHUNK) { api->vfs_close64(sc->hnd); return -2; }
         tail_crc = lut_crc32_buf(io_buf, S1_LUT_IO_CHUNK);
     }
-    api->vfs_close64(hnd);
+    api->vfs_close64(sc->hnd);
 
-    S1LCacheMeta cmeta;
-    cmeta.magic    = S1L_CACHE_MAGIC;
-    cmeta.src_size = (uint32_t)fsz;
-    cmeta.head_crc = head_crc;
-    cmeta.tail_crc = tail_crc;
-    cmeta.src_grid = 0u;
+    sc->cmeta.magic    = S1L_CACHE_MAGIC;
+    sc->cmeta.src_size = (uint32_t)fsz;
+    sc->cmeta.head_crc = head_crc;
+    sc->cmeta.tail_crc = tail_crc;
+    sc->cmeta.src_grid = 0u;
 
     /* Fast path: check persistent CACHE\<id>.S1L */
-    char cname[16], cpath[96];
-    lut_make_cache_name(ent->fname, ent->fmt, cname);
-    lut_build_path(cpath, sizeof(cpath), ent->drv, "CACHE", cname);
-    if (lut_load_s1l_file(api, cpath, io_buf, &cmeta, out_ycbcr, out_grid, 0) == 0)
+    lut_make_cache_name(ent->fname, ent->fmt, sc->cname);
+    lut_build_path(sc->cpath, sizeof(sc->cpath), ent->drv, "CACHE", sc->cname);
+    if (lut_load_s1l_file(api, sc->cpath, io_buf, &sc->cmeta, out_ycbcr, out_grid, 0) == 0)
         return 0;
 
     /* Slow path: streaming fixed-point parse of .CUBE / .VLT */
-    if (api->vfs_open64(hnd, src_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
+    if (api->vfs_open64(sc->hnd, sc->path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return -1;
 
     uint32_t src_grid = 0u;
@@ -517,18 +529,21 @@ static inline int lut_load_entry(const S1SdkApi *api, const S1LutCatalogEntry *e
     int32_t dom_min[3] = { 0, 0, 0 };
     int32_t dom_max[3] = { 32768, 32768, 32768 };
 
-    char line[128];
+    char *line = sc->line;
     uint32_t llen = 0u;
     int parse_err = 0;
+    uint32_t chunks_read = 0u;
 
     for (;;) {
-        int32_t r = lut_vfs_read_dma(api, hnd, io_buf, S1_LUT_IO_CHUNK);
+        int32_t r = lut_vfs_read_dma(api, sc->hnd, io_buf, S1_LUT_IO_CHUNK);
         if (r <= 0) break;
+        if ((++chunks_read & 15u) == 0u && api->yield_ms)
+            api->yield_ms(1u);
         for (int32_t bi = 0; bi < r; ++bi) {
             char ch = (char)io_buf[bi];
             if (ch == '\r') continue;
             if (ch != '\n') {
-                if (llen + 1u < sizeof(line)) line[llen++] = ch;
+                if (llen + 1u < sizeof(sc->line)) line[llen++] = ch;
                 continue;
             }
             line[llen] = '\0';
@@ -622,7 +637,7 @@ static inline int lut_load_entry(const S1SdkApi *api, const S1LutCatalogEntry *e
             }
         }
     }
-    api->vfs_close64(hnd);
+    api->vfs_close64(sc->hnd);
 
     if (parse_err != 0 || !rgb_cube || got_nodes != total_nodes) {
         if (rgb_cube) api->heap_free(rgb_cube);
@@ -638,6 +653,8 @@ static inline int lut_load_entry(const S1SdkApi *api, const S1LutCatalogEntry *e
 
     uint32_t idx = 0u;
     for (uint32_t cr_i = 0u; cr_i < target_grid; ++cr_i) {
+        if (api->yield_ms && (cr_i & 3u) == 3u)
+            api->yield_ms(1u);
         int32_t cr = (int32_t)((cr_i == target_grid - 1u) ? 255u : (cr_i << sh)) - 128;
         for (uint32_t cb_i = 0u; cb_i < target_grid; ++cb_i) {
             int32_t cb = (int32_t)((cb_i == target_grid - 1u) ? 255u : (cb_i << sh)) - 128;
@@ -670,9 +687,9 @@ static inline int lut_load_entry(const S1SdkApi *api, const S1LutCatalogEntry *e
 
     api->heap_free(rgb_cube);
 
-    cmeta.src_grid = src_grid;
-    (void)lut_save_s1l_cache(api, ent->drv, cname, ent->title, ent->style,
-                             &cmeta, out_ycbcr, target_grid, tmp_beef9, io_buf);
+    sc->cmeta.src_grid = src_grid;
+    (void)lut_save_s1l_cache(api, ent->drv, sc->cname, ent->title, ent->style,
+                             &sc->cmeta, out_ycbcr, target_grid, tmp_beef9, io_buf);
     *out_grid = target_grid;
     if (out_rebaked) *out_rebaked = 1u;
     return 0;

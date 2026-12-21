@@ -69,9 +69,12 @@ static const S1SdkApi *s_api = 0;
 static S1KvHandle      s_kv  = S1_KV_INVALID_HANDLE;
 static S1LutHeapMem   *s_mem = 0;
 
-static uint8_t         s_io_buf[S1_LUT_IO_CHUNK]  __attribute__((aligned(64)));
-static uint16_t        s_beef_act[S1L_BEEF9_WORDS] __attribute__((aligned(64)));
-static uint16_t        s_beef_tmp[S1L_BEEF9_WORDS] __attribute__((aligned(64)));
+static uint8_t         s_io_buf[S1_LUT_IO_CHUNK]     __attribute__((aligned(64)));
+/* Double-buffered ping-pong 9^3 0xBEEF tables: AVIO DMA reads s_beef_buf[s_beef_idx]
+ * while lut_apply_all() composes/caches into s_beef_buf[s_beef_idx ^ 1u] (zero tearing!). */
+static uint16_t        s_beef_buf[2][S1L_BEEF9_WORDS] __attribute__((aligned(64)));
+static uint8_t         s_beef_idx = 0u;
+static volatile uint32_t s_reconfig_busy = 0u;
 
 static S1LvAvioState   s_lv;
 static s1_lv_style_fn  s_next_style_gate = 0;
@@ -232,14 +235,17 @@ static void sort_catalog_range_alpha(uint32_t start_idx, uint32_t end_idx) {
  * (len <= 12, stem <= 8, ext <= 3), silently skipping .CUBE (4-char ext) and long filenames,
  * whereas vfs_open64 natively opens full 255-char exFAT filenames, spaces, and .CUBE!
  * Line syntax: "filename.cube" or "filename.cube|Custom UTF-8 Display Title". */
+static char              s_man_path[32];
+static uint32_t          s_man_hnd[8];
+static char              s_man_fname[64];
+static S1LutCatalogEntry s_man_tmp;
+
 static void __attribute__((noinline)) lut_scan_manifest(uint8_t drv) {
     if (!s_api || !s_api->vfs_open64 || !s_api->vfs_read64 || !s_api->vfs_close64 || !s_mem)
         return;
-    char mpath[32];
-    lut_build_path(mpath, sizeof(mpath), drv, 0, "LIST.TXT");
+    lut_build_path(s_man_path, sizeof(s_man_path), drv, 0, "LIST.TXT");
 
-    uint32_t hnd[8];
-    if (s_api->vfs_open64(hnd, mpath, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
+    if (s_api->vfs_open64(s_man_hnd, s_man_path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return;
 
     /* Copy manifest text into scratch area (s_mem->lut1_raw has >=140 KiB, completely idle during scan!) */
@@ -249,12 +255,12 @@ static void __attribute__((noinline)) lut_scan_manifest(uint8_t drv) {
     while (mlen < mcap) {
         uint32_t want = mcap - mlen;
         if (want > S1_LUT_IO_CHUNK) want = S1_LUT_IO_CHUNK;
-        int32_t got = lut_vfs_read_dma(s_api, hnd, s_io_buf, want);
+        int32_t got = lut_vfs_read_dma(s_api, s_man_hnd, s_io_buf, want);
         if (got <= 0) break;
         for (int32_t i = 0; i < got; ++i) mbuf[mlen++] = s_io_buf[i];
         if ((uint32_t)got < want) break;
     }
-    s_api->vfs_close64(hnd);
+    s_api->vfs_close64(s_man_hnd);
     mbuf[mlen] = '\0';
 
     const char *p = (const char *)mbuf;
@@ -286,35 +292,33 @@ static void __attribute__((noinline)) lut_scan_manifest(uint8_t drv) {
         while (fn_len > 0u && (line[fn_len - 1u] == ' ' || line[fn_len - 1u] == '\t')) fn_len--;
         if (fn_len == 0u || fn_len >= sizeof(s_mem->catalog[0].fname)) continue;
 
-        char fname[64];
-        for (uint32_t k = 0u; k < fn_len; ++k) fname[k] = line[k];
-        fname[fn_len] = '\0';
+        for (uint32_t k = 0u; k < fn_len; ++k) s_man_fname[k] = line[k];
+        s_man_fname[fn_len] = '\0';
 
-        int fmt = lut_detect_fmt(fname);
+        int fmt = lut_detect_fmt(s_man_fname);
         if (fmt < 0) continue;
 
         int dup = 0;
         for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
-            if (lut_str_ieq(s_mem->catalog[i].fname, fname)) { dup = 1; break; }
+            if (lut_str_ieq(s_mem->catalog[i].fname, s_man_fname)) { dup = 1; break; }
         }
         if (dup) continue;
 
-        S1LutCatalogEntry tmp;
-        lut_str_copy(tmp.fname, sizeof(tmp.fname), fname);
-        tmp.drv = drv;
-        tmp.fmt = (uint8_t)fmt;
-        tmp.style = S1_STYLE_UNSET;
-        tmp.reserved = 0u;
-        tmp.title[0] = '\0';
+        lut_str_copy(s_man_tmp.fname, sizeof(s_man_tmp.fname), s_man_fname);
+        s_man_tmp.drv = drv;
+        s_man_tmp.fmt = (uint8_t)fmt;
+        s_man_tmp.style = S1_STYLE_UNSET;
+        s_man_tmp.reserved = 0u;
+        s_man_tmp.title[0] = '\0';
         if (custom_title && ct_len > 0u) {
             while (ct_len > 0u && (*custom_title == ' ' || *custom_title == '\t')) { custom_title++; ct_len--; }
-            if (ct_len >= sizeof(tmp.title)) ct_len = sizeof(tmp.title) - 1u;
-            for (uint32_t k = 0u; k < ct_len; ++k) tmp.title[k] = custom_title[k];
-            tmp.title[ct_len] = '\0';
+            if (ct_len >= sizeof(s_man_tmp.title)) ct_len = sizeof(s_man_tmp.title) - 1u;
+            for (uint32_t k = 0u; k < ct_len; ++k) s_man_tmp.title[k] = custom_title[k];
+            s_man_tmp.title[ct_len] = '\0';
         }
         /* Verify the listed file actually exists & opens cleanly via vfs_open64 */
-        if (lut_probe_entry_meta(s_api, &tmp, s_io_buf)) {
-            s_mem->catalog[s_cat_cnt++] = tmp;
+        if (lut_probe_entry_meta(s_api, &s_man_tmp, s_io_buf)) {
+            s_mem->catalog[s_cat_cnt++] = s_man_tmp;
         }
     }
 }
@@ -458,7 +462,8 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
         return -1;
     }
     uint8_t rebaked = 0u;
-    int rc = lut_load_entry(s_api, &s_mem->catalog[idx - 1], s_io_buf, s_beef_tmp,
+    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
+    int rc = lut_load_entry(s_api, &s_mem->catalog[idx - 1], s_io_buf, scratch_beef,
                             raw_buf, out_grid, &rebaked);
     if (rc != 0) {
         loaded_name[0] = '\0';
@@ -500,6 +505,15 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 }
 
 static void lut_apply_all(int allow_style_switch) {
+#ifndef S1_HOST_TEST
+    if (__sync_lock_test_and_set(&s_reconfig_busy, 1u) != 0u)
+        return;
+#else
+    if (s_reconfig_busy != 0u)
+        return;
+    s_reconfig_busy = 1u;
+#endif
+
     lut_ensure_catalog();
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
@@ -510,7 +524,7 @@ static void lut_apply_all(int allow_style_switch) {
         sync_photo_active(0);
         s1_lv_avio_sync(&s_lv, 0);
         if (allow_style_switch) lut_apply_style_linkage();
-        return;
+        goto out_unlock;
     }
 
     if (!ensure_heap_mem()) {
@@ -518,8 +532,12 @@ static void lut_apply_all(int allow_style_switch) {
         s_beef_ready = 0u;
         sync_photo_active(0);
         s1_lv_avio_sync(&s_lv, 0);
-        return;
+        goto out_unlock;
     }
+
+    /* Drain any in-flight CDU bake BEFORE mutating s_mem->lut1_raw / comp_ycbcr! */
+    s_comp_ready = 0u;
+    sync_photo_active(0);
 
     const char *l1, *l2;
     int32_t s1, s2;
@@ -539,25 +557,29 @@ static void lut_apply_all(int allow_style_switch) {
     if (!p1 && !p2) {
         s_comp_ready = 0u;
         s_beef_ready = 0u;
-        sync_photo_active(0);
         s1_lv_avio_sync(&s_lv, 0);
         if (allow_style_switch) lut_apply_style_linkage();
-        return;
+        goto out_unlock;
     }
 
+    /* Compose into INACTIVE ping-pong 0xBEEF buffer so live AVIO DMA never sees torn data */
+    uint8_t next_idx = (uint8_t)(s_beef_idx ^ 1u);
+    uint16_t *next_beef = s_beef_buf[next_idx];
     s_comp_grid = s1_lut_compose_dual(
         p1, s_lut1_grid, s1,
         p2, s_lut2_grid, s2,
         s_mem->comp_ycbcr, s_mem->y17_hot,
-        s_beef_act, &s_comp_is_mono
+        next_beef, &s_comp_is_mono
     );
 
 #ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
 #endif
     if (s_api && s_api->dcache_clean)
-        s_api->dcache_clean((uint32_t)(uintptr_t)s_beef_act, S1L_BEEF9_BYTES);
+        s_api->dcache_clean((uint32_t)(uintptr_t)next_beef, S1L_BEEF9_BYTES);
 
+    s_beef_idx = next_idx;
+    s1_lv_avio_set_buf(&s_lv, next_beef);
     s_comp_ready = 1u;
     s_beef_ready = 1u;
     s_lv.pending_dirty = 1u;
@@ -568,6 +590,13 @@ static void lut_apply_all(int allow_style_switch) {
 
     if (allow_style_switch) lut_apply_style_linkage();
     s1_lv_avio_sync(&s_lv, lv_want_enable());
+
+out_unlock:
+#ifndef S1_HOST_TEST
+    __sync_lock_release(&s_reconfig_busy);
+#else
+    s_reconfig_busy = 0u;
+#endif
 }
 
 /* --- AVIO Live View 9^3 Hardware 3-Hook Handlers --- */
@@ -996,7 +1025,16 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
         p = append_str(buf, p, cap, " LV:");
         p = append_u32(buf, p, cap, s_lv.apply_hits);
         p = append_str(buf, p, cap, " SH:");
-        (void)append_u32(buf, p, cap, s_baked_shots);
+        p = append_u32(buf, p, cap, s_baked_shots);
+        if (s_api && s_api->photo_get_stats) {
+            S1PhotoStats pst;
+            s_api->photo_get_stats(&pst);
+            p = append_str(buf, p, cap, "/");
+            p = append_u32(buf, p, cap, pst.cdu_calls);
+        }
+        p = append_str(buf, p, cap, " ");
+        p = append_u32(buf, p, cap, (uint32_t)(1u + s_smp.workers));
+        (void)append_str(buf, p, cap, "C");
     } else {
         (void)append_str(buf, p, cap, " BYPASS");
     }
@@ -1253,7 +1291,9 @@ int plugin_init(const S1SdkApi *api) {
 
     s_api = api;
     s_kv  = api->kv_open_self ? api->kv_open_self() : S1_KV_INVALID_HANDLE;
-    s1_lv_avio_init(&s_lv, api, s_beef_act);
+    s_beef_idx = 0u;
+    s_reconfig_busy = 0u;
+    s1_lv_avio_init(&s_lv, api, s_beef_buf[0]);
 
     /* Load saved settings & presets (initially empty if none saved), then scan A:\LUT\ & B:\LUT\ */
     lut_load_kv();

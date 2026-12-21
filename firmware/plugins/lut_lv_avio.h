@@ -113,13 +113,20 @@ static inline void s1_lv_mark_force_dirty(S1LvAvioState *st) {
 #endif
 }
 
+static inline void s1_lv_avio_set_buf(S1LvAvioState *st, const uint16_t *beef_buf) {
+    if (!st) return;
+    st->beef_buf  = beef_buf;
+    st->beef_addr = (uint32_t)(uintptr_t)beef_buf;
+}
+
 static inline void s1_lv_bind_slot1(S1LvAvioState *st) {
     if (!st || !st->beef_buf) return;
     volatile uint32_t *ptrs = s1_lv_slot_ptrs(st);
     if (!ptrs) return;
     if (st->api && st->api->dcache_clean)
         st->api->dcache_clean(st->beef_addr, S1L_BEEF9_BYTES);
-    if (ptrs[1] != st->beef_addr && ptrs[1] != 0u)
+    /* Save stock Slot 1 pointer ONCE (never overwrite with our own ping-pong buffer!) */
+    if (st->saved_slot1 == 0u && ptrs[1] != 0u && ptrs[1] != st->beef_addr)
         st->saved_slot1 = ptrs[1];
     ptrs[1] = st->beef_addr;
 }
@@ -128,7 +135,7 @@ static inline void s1_lv_restore_slot1(S1LvAvioState *st) {
     if (!st) return;
     volatile uint32_t *ptrs = s1_lv_slot_ptrs(st);
     if (!ptrs) return;
-    if (ptrs[1] == st->beef_addr && st->saved_slot1 != 0u)
+    if (st->saved_slot1 != 0u && ptrs[1] != st->saved_slot1)
         ptrs[1] = st->saved_slot1;
 }
 
@@ -232,12 +239,17 @@ static inline void s1_lv_avio_on_apply(S1LvAvioState *st,
 
     /* Playback / Auto Review HOLD: ALWAYS restore stock Slot 1 and suppress AVIO LUT
      * while our plugin is enabled (SOOC JPEGs are already baked!). */
-    if (st) s1_lv_restore_slot1(st);
-    if (want_enable) {
-        if (next_apply) next_apply(0u, 0u, 0u);
-    } else {
-        if (next_apply) next_apply(slot, lcd_en, hdmi_en);
+    if (st) {
+        if (st->applied)
+            st->pending_dirty = 1u;
+        s1_lv_restore_slot1(st);
+        st->applied = 0u;
     }
+    if (want_enable && (lcd_en != 0u || hdmi_en != 0u)) {
+        if (next_apply) next_apply(0u, 0u, 0u);
+        return;
+    }
+    if (next_apply) next_apply(slot, lcd_en, hdmi_en);
 }
 
 #endif /* S1_LUT_LV_AVIO_H */

@@ -1,20 +1,26 @@
 /* Lutista+ (DC-S1 V2.40) 3-Core Cortex-A7 SMP uITRON Transient Worker Pool.
  *
  * All firmware symbols 100% statically verified against DC-S1 V2.40 03_program.bin:
- *   - _tx_thread_current_ptr  : 0x00020040
- *   - _tx_thread_execute_ptr  : 0x0002004C
+ *   - _tx_thread_current_ptr  : 0x00020040 (0x006C1BE8 / 0x006D19B0)
+ *   - _tx_thread_execute_ptr  : 0x0002004C (0x006C1BE4)
  *   - uITRON max_tid          : 0x026D708C (0 in single-core QEMU -> auto 1-core!)
  *   - uITRON tcb_tbl          : 0x02A5FBE4 (tcb+0xEC == 0x10 = TTS_DMT)
  *   - cre_tsk                 : 0x0021F5B0 | 1
  *   - sta_tsk                 : 0x00299C80 | 1
  *   - set_tsk_affinity        : 0x0032FEB6 | 1
  *   - dly_tsk                 : 0x004CBAB4 | 1
+ *   - WFI Idle tasks (TID 2/3/4 @ 0x00210182..0x002101D8, fn 0x0021EB19):
+ *       Core 0 = pri 217, Core 1 = pri 218, Core 2 = pri 219!
+ *     Stock active tasks occupy pri 1..209 -> band 210..213 is 100% UNUSED,
+ *     strictly HIGHER priority than all 3 WFI Idle tasks and strictly LOWER
+ *     priority than every real-time camera/shutter/LV/UI/SD/CDU task!
  *
- * Clean-Exit Transient Workers (background priority 222):
+ * Clean-Exit Transient Workers (background priority 213):
  *   - Workers are created ONCE dormant (tskatr=0), pinned to the two sibling cores,
- *     started per JPEG bake job via sta_tsk(), and return naturally to TTS_DMT.
- *   - Zero persistent sleeping threads in plugin arena; gracefully falls back to
- *     1-core execution on host tests or single-core QEMU.
+ *     started per JPEG bake job via sta_tsk(), and return naturally -> 0x003395A4
+ *     -> uiSYST (0x0035E32C) -> tx_thread_terminate -> TTS_DMT.
+ *   - Zero persistent sleeping threads; dormant TCB reuse across reloads;
+ *     bounded 5-second dormancy join watchdog guarantees CDU can NEVER deadlock.
  */
 #ifndef S1_LUT_SMP_POOL_H
 #define S1_LUT_SMP_POOL_H
@@ -23,7 +29,8 @@
 #include "s1_sdk_abi.h"
 #include "s1_fw_syms.h"
 
-#define S1_SMP_BG_WORKER_PRI    222u
+#define S1_SMP_BG_WORKER_PRI    213u /* 100% unused band 210..213, strictly above WFI Idle (217/218/219)! */
+#define S1_SMP_JOIN_TIMEOUT_MS  5000u
 
 typedef struct {
     uint32_t tskatr;
@@ -176,21 +183,85 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)S1_VA_RTOS_TCB_TBL;
     s1_rtos_cre_tsk_fn fn_cre = (s1_rtos_cre_tsk_fn)(uintptr_t)(S1_FW_RTOS_CRE_TSK | 1u);
 
+    uint32_t my_entry = (uint32_t)(uintptr_t)&s1_smp_worker_entry;
+    uint32_t my_stksz = pool->stack_size;
+    uint32_t my_stk0  = (uint32_t)(uintptr_t)pool->stacks_base;
+    uint32_t my_stk1  = my_stk0 + my_stksz;
+    uint32_t my_end   = my_stk1 + my_stksz;
+
+    /* Pass 1: Reuse exact dormant TCBs across reload (0 TID leak) */
+    int32_t reused_tid[2] = { 0, 0 };
+    const volatile uint32_t *reused_tcb[2] = { 0, 0 };
+    int conflict_tcb = 0;
+    uint32_t free_tids = 0u;
+
+    for (int32_t tid = (int32_t)max_tid; tid >= 16; --tid) {
+        uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[tid - 1];
+        if (tva == 0u) {
+            free_tids++;
+            continue;
+        }
+        if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u))
+            continue;
+        const volatile uint32_t *tcb = (const volatile uint32_t *)(uintptr_t)tva;
+        uint32_t entry_fn = tcb[0xD8u / 4u];
+        uint32_t stk_va   = tcb[0x0Cu / 4u];
+        uint32_t stk_sz   = tcb[0x14u / 4u];
+        int dormant       = s1_smp_tcb_is_dormant(tcb, 1);
+
+        if (entry_fn == my_entry && stk_sz == my_stksz && dormant) {
+            if (stk_va == my_stk0 && reused_tid[0] == 0) {
+                reused_tid[0] = tid;
+                reused_tcb[0] = tcb;
+                continue;
+            }
+            if (stk_va == my_stk1 && reused_tid[1] == 0) {
+                reused_tid[1] = tid;
+                reused_tcb[1] = tcb;
+                continue;
+            }
+        }
+        uint32_t stk_end = (stk_va <= 0xFFFFFFFFu - stk_sz) ? (stk_va + stk_sz) : 0xFFFFFFFFu;
+        if ((stk_va < my_end && stk_end > my_stk0) || (!dormant && entry_fn == my_entry))
+            conflict_tcb = 1;
+    }
+
+    if (conflict_tcb) {
+        pool->workers = 0u;
+        pool->state   = 2u;
+        return;
+    }
+
+    /* Pass 2: Reuse matched dormant TCBs or create fresh dormant background tasks (pri=213).
+     * Always preserve >= 1 spare stock TID! */
     uint32_t created = 0u;
-    for (int32_t tid = (int32_t)max_tid; tid >= 16 && created < 2u; --tid) {
-        if (tcb_tbl[tid - 1] != 0) continue;
-        S1RtosCtsk ct;
-        ct.tskatr  = 0u;
-        ct.exinf   = 0u;
-        ct.task    = (void *)(uintptr_t)s1_smp_worker_entry;
-        ct.itskpri = S1_SMP_BG_WORKER_PRI;
-        ct.stksz   = pool->stack_size;
-        ct.stk     = pool->stacks_base + created * pool->stack_size;
-        if (fn_cre(tid, &ct) == 0 && tcb_tbl[tid - 1] != 0) {
-            uint32_t mask = 1u << other[created];
-            (void)fn_aff(tid, mask);
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        int32_t tid = reused_tid[i];
+        const volatile uint32_t *tcb = reused_tcb[i];
+        if (tid == 0) {
+            if (free_tids < 2u) break;
+            for (int32_t cand = (int32_t)max_tid; cand >= 16; --cand) {
+                if (tcb_tbl[cand - 1] == 0) { tid = cand; break; }
+            }
+            if (tid == 0) break;
+
+            S1RtosCtsk ct;
+            ct.tskatr  = 0u;
+            ct.exinf   = (uint32_t)(uintptr_t)&pool->w_ctx[i];
+            ct.task    = (void *)(uintptr_t)my_entry;
+            ct.itskpri = S1_SMP_BG_WORKER_PRI;
+            ct.stksz   = my_stksz;
+            ct.stk     = pool->stacks_base + i * my_stksz;
+            if (fn_cre(tid, &ct) != 0) continue;
+            free_tids--;
+            uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[tid - 1];
+            if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u)) continue;
+            tcb = (const volatile uint32_t *)(uintptr_t)tva;
+        }
+        uint32_t mask = 1u << other[i];
+        if (fn_aff(tid, mask) == 0) {
             pool->w_tid[created] = tid;
-            pool->w_tcb[created] = (const volatile uint32_t *)tcb_tbl[tid - 1];
+            pool->w_tcb[created] = tcb;
             pool->w_aff[created] = mask;
             created++;
         }
@@ -266,27 +337,41 @@ static inline void s1_smp_pool_run(S1SmpPool *pool, const S1SdkApi *api,
         }
     }
 
-    /* Full kernel TCB dormancy join before returning */
-    uint32_t spins = 0u;
-    for (;;) {
-        int all_done = (pool->active_mask == 0u);
-        if (all_done) {
-            for (uint32_t i = 0u; i < pool->workers; ++i) {
-                if ((launched & (1u << i)) != 0u && !s1_smp_tcb_is_dormant(pool->w_tcb[i], 0)) {
-                    all_done = 0;
-                    break;
+    /* Close dispatch BEFORE waiting for active_mask == 0 & full kernel TCB dormancy */
+    pool->running = 0u;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    /* Bounded kernel TCB dormancy join: guarantees CDU task can NEVER deadlock! */
+    if (launched != 0u) {
+        uint32_t spins = 0u;
+        uint32_t wait_ms = 0u;
+        int joined = 0;
+        while (wait_ms < S1_SMP_JOIN_TIMEOUT_MS) {
+            __asm__ volatile("dmb sy" ::: "memory");
+            int all_done = (pool->active_mask == 0u);
+            if (all_done) {
+                for (uint32_t i = 0u; i < pool->workers; ++i) {
+                    if ((launched & (1u << i)) != 0u && !s1_smp_tcb_is_dormant(pool->w_tcb[i], 0)) {
+                        all_done = 0;
+                        break;
+                    }
                 }
             }
+            if (all_done) { joined = 1; break; }
+            if (++spins < 2048u) {
+                __asm__ volatile("yield" ::: "memory");
+            } else {
+                if (api && api->yield_ms) api->yield_ms(1u);
+                wait_ms++;
+                spins = 0u;
+            }
         }
-        if (all_done) break;
-        if (++spins < 2048u) {
-            __asm__ volatile("yield" ::: "memory");
-        } else {
-            if (api && api->yield_ms) api->yield_ms(1u);
-            spins = 0u;
+        if (!joined) {
+            /* Safety fuse: permanently disable SMP fallback to 1-core so camera never hangs */
+            pool->state   = 2u;
+            pool->workers = 0u;
         }
     }
-    pool->running = 0u;
     __asm__ volatile("dsb sy" ::: "memory");
 #endif
 }

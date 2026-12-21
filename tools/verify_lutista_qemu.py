@@ -462,7 +462,8 @@ def main() -> None:
         slot1_ptr = read_u32(sess, 0x026CE0FC + 4)
         print(f"[QEMU] Float after LUT1 select: comp_ready={comp_ready} beef_ready={beef_ready} slot1={slot1_ptr:#x} photo={tel_flt2['photo']}", flush=True)
         assert comp_ready == 1 and beef_ready == 1, "Dual-LUT composite / 0xBEEF not ready!"
-        assert slot1_ptr == lut_syms["s_beef_act"], f"AVIO Slot 1 not bound: {slot1_ptr:#x} != {lut_syms['s_beef_act']:#x}"
+        beef_valid = (lut_syms["s_beef_buf"], lut_syms["s_beef_buf"] + 2944)
+        assert slot1_ptr in beef_valid, f"AVIO Slot 1 not bound: {slot1_ptr:#x} not in {[hex(x) for x in beef_valid]}"
         assert tel_flt2["photo"].get("active_count") == 1 and tel_flt2["photo"].get("dag_refcount") == 1, tel_flt2["photo"]
 
         # Test DISP peek hide & restore
