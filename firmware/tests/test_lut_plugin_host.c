@@ -163,7 +163,7 @@ static void test_lut_math_and_dual_compose(void) {
     static uint8_t  y17[S1L_YCBCR17_NODES];
     uint16_t beef[S1L_BEEF9_WORDS];
 
-    /* 1. Verify 729-node BEEF9 bijection */
+    /* 1. Verify 729-node BEEF9 bijection + exact DC-S1 V2.40 (0x166000) hardware anchors */
     uint8_t seen[729];
     memset(seen, 0, sizeof(seen));
     for (uint32_t b = 0u; b < 9u; ++b)
@@ -173,6 +173,20 @@ static void test_lut_math_and_dual_compose(void) {
                 assert(sl < 729u && seen[sl] == 0u);
                 seen[sl] = 1u;
             }
+    assert(s1_beef9_slot_off(0u, 0u, 0u) == 0u);
+    assert(s1_beef9_slot_off(1u, 0u, 0u) == 125u); /* oct 1 (odd R) */
+    assert(s1_beef9_slot_off(2u, 0u, 0u) == 1u);   /* oct 0 core rx=1 */
+    assert(s1_beef9_slot_off(8u, 0u, 0u) == 96u);  /* oct 0 R=8 boundary face */
+    assert(s1_beef9_slot_off(0u, 0u, 1u) == 225u); /* oct 2 (odd B) */
+    assert(s1_beef9_slot_off(1u, 0u, 1u) == 325u); /* oct 3 (odd R,B) */
+    assert(s1_beef9_slot_off(0u, 1u, 0u) == 405u); /* oct 4 (odd G) */
+    assert(s1_beef9_slot_off(1u, 1u, 0u) == 505u); /* oct 5 (odd R,G) */
+    assert(s1_beef9_slot_off(0u, 1u, 1u) == 585u); /* oct 6 (odd G,B) */
+    assert(s1_beef9_slot_off(1u, 1u, 1u) == 665u); /* oct 7 (odd R,G,B) */
+    assert(s1_beef9_slot_off(0u, 8u, 0u) == 64u);  /* oct 0 G=8 boundary face */
+    assert(s1_beef9_slot_off(0u, 0u, 8u) == 80u);  /* oct 0 B=8 boundary face */
+    assert(s1_beef9_slot_off(8u, 8u, 8u) == 124u); /* oct 0 corner (8,8,8) */
+    assert(s1_beef9_slot_off(7u, 7u, 7u) == 728u); /* oct 7 last core slot */
 
     /* 2. Exact 0-LSB Identity on 17^3 */
     s1_lut_fill_identity(t1, 17u);

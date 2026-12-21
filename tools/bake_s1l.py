@@ -30,11 +30,39 @@ def clamp8(v: int) -> int:
 
 
 def beef9_slot(ri: int, gi: int, bi: int) -> int:
+    """Exact Panasonic AVIO 9^3 0xBEEF v1 8-octant slot (verified 729/729 on DC-S1 V2.40 0x166000)."""
     ro, go, bo = ri & 1, gi & 1, bi & 1
-    oct_i = (bo << 2) | (go << 1) | ro
-    nr = 4 if ro else 5
-    ng = 4 if go else 5
-    return OCT_BASE[oct_i] + (bi >> 1) * (nr * ng) + (gi >> 1) * nr + (ri >> 1)
+    oct_i = (go << 2) | (bo << 1) | ro
+    rx, gx, bx = ri >> 1, gi >> 1, bi >> 1
+    base = OCT_BASE[oct_i]
+    if rx < 4 and gx < 4 and bx < 4:
+        return base + gx * 16 + bx * 4 + rx
+    off = 64
+    if go == 0:
+        if gx == 4 and rx < 4 and bx < 4:
+            return base + off + bx * 4 + rx
+        off += 16
+    if bo == 0:
+        if bx == 4 and rx < 4 and gx < 4:
+            return base + off + gx * 4 + rx
+        off += 16
+    if ro == 0:
+        if rx == 4 and gx < 4 and bx < 4:
+            return base + off + gx * 4 + bx
+        off += 16
+    if go == 0 and bo == 0:
+        if gx == 4 and bx == 4 and rx < 4:
+            return base + off + rx
+        off += 4
+    if go == 0 and ro == 0:
+        if gx == 4 and rx == 4 and bx < 4:
+            return base + off + bx
+        off += 4
+    if bo == 0 and ro == 0:
+        if bx == 4 and rx == 4 and gx < 4:
+            return base + off + gx
+        off += 4
+    return base + off
 
 
 def parse_cube(path: Path) -> tuple[int, list[tuple[float, float, float]], str, int]:
