@@ -214,16 +214,19 @@ static const S1UiItem G_SUB_ITEMS[1] = {
 };
 static const S1UiPage G_SUB_PAGE = { "LUT 进阶", G_SUB_ITEMS, 1u };
 
+extern const S1UiItem *s1_ui_get_active_picker(uint16_t *out_cursor);
+extern uint16_t s1_ui_get_active_cursor(void);
+extern int s1_ui_is_tab_focused(void);
 static const S1UiItem G_LUT_MAIN[5] = {
     { .type = S1_UI_TOGGLE,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 1u, .label = "启用 3D LUT", .u.toggle = { &g_lut_en, 0 } },
-    { .type = S1_UI_ENUM,    .flags = S1_UI_FLAG_PERSIST, .persist_id = 2u, .label = "色彩预设", .u.enm = { &g_lut_preset, G_LUT_OPTS, 3u, 0 } },
+    { .type = S1_UI_PICKER,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 2u, .label = "色彩预设", .u.picker = { &g_lut_preset, G_LUT_OPTS, 3u, 0, 0, 0, 0 } },
     { .type = S1_UI_INT,     .flags = S1_UI_FLAG_PERSIST, .persist_id = 3u, .label = "混合强度", .u.num = { &g_lut_str, 0, 100, 5, 4, 0, "%", 0 } },
     { .type = S1_UI_SUBPAGE, .label = "LUT 进阶", .u.subpage = { &G_SUB_PAGE, 0 } },
     { .type = S1_UI_ACTION,  .flags = S1_UI_FLAG_CONFIRM, .label = "危险动作", .u.action = { "执行", do_confirm_act, 0 } },
 };
 static const S1UiItem G_LUT_FLOAT[3] = {
     { .type = S1_UI_TOGGLE, .label = "3D LUT", .u.toggle = { &g_lut_en, 0 } },
-    { .type = S1_UI_ENUM,   .label = "色彩预设", .u.enm = { &g_lut_preset, G_LUT_OPTS, 3u, 0 } },
+    { .type = S1_UI_PICKER, .label = "色彩预设", .u.picker = { &g_lut_preset, G_LUT_OPTS, 3u, 0, 0, 0, 0 } },
     { .type = S1_UI_INT,    .label = "混合强度", .u.num = { &g_lut_str, 0, 100, 5, 4, 0, "%", 0 } },
 };
 static const S1UiPluginDesc G_LUT_DESC = {
@@ -301,8 +304,33 @@ static void test_lutista_ui_e2e(void) {
     const S1UiItem *items[16];
     assert(s1_ui_get_active_items(items, 16u) == 7u);
 
+    /* Top Tab Bar focus: UP from row 0 focuses Tab Bar -> RIGHT switches to ASSIST(1) -> LEFT back to LUT(0) -> DOWN enters row 0! */
+    assert(s1_ui_is_tab_focused() == 0);
+    send_press(0x00000004u, 0u, 58u, S1_KEY_SCOPE_MENU); /* UP from row 0 -> Tab bar */
+    assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
+    send_press(0x00000002u, 0u, 58u, S1_KEY_SCOPE_MENU); /* RIGHT -> ASSIST tab (1) */
+    assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 1u);
+    send_press(0x00000001u, 0u, 59u, S1_KEY_SCOPE_MENU); /* LEFT -> back to LUT tab (0) */
+    assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
+    send_press(0x00000008u, 0u, 59u, S1_KEY_SCOPE_MENU); /* DOWN -> back to row 0 */
+    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 0u);
+
+    /* Navigate to PICKER (index 1): SET expands full list, DOWN+BACK cancels, SET+DOWN+SET applies ETERNA(2)! */
+    send_press(0x00000008u, 0u, 60u, S1_KEY_SCOPE_MENU); /* idx 1 PICKER */
+    send_press(0x00000010u, 0u, 60u, S1_KEY_SCOPE_MENU); /* SET expands picker */
+    uint16_t pcur = 0u;
+    assert(s1_ui_get_active_picker(&pcur) == &G_LUT_MAIN[1] && pcur == 1u);
+    send_press(0x00000008u, 0u, 60u, S1_KEY_SCOPE_MENU); /* DOWN -> cursor 2 */
+    assert(s1_ui_get_active_picker(&pcur) != 0 && pcur == 2u && g_lut_preset == 1);
+    send_press(0x00000080u, 0u, 60u, S1_KEY_SCOPE_MENU); /* BACK cancels without applying */
+    assert(s1_ui_get_active_picker(0) == 0 && g_lut_preset == 1);
+    send_press(0x00000002u, 0u, 60u, S1_KEY_SCOPE_MENU); /* RIGHT also expands picker */
+    assert(s1_ui_get_active_picker(&pcur) == &G_LUT_MAIN[1] && pcur == 1u);
+    send_press(0x00000008u, 0u, 60u, S1_KEY_SCOPE_MENU); /* DOWN -> cursor 2 (ETERNA) */
+    send_press(0x00000010u, 0u, 60u, S1_KEY_SCOPE_MENU); /* SET confirms! */
+    assert(s1_ui_get_active_picker(0) == 0 && g_lut_preset == 2);
+
     /* Navigate to SUBPAGE (index 3), enter via RIGHT, coarse step via FRONT_DIAL_R (+20 -> 100), BACK */
-    send_press(0x00000008u, 0u, 60u, S1_KEY_SCOPE_MENU); /* idx 1 */
     send_press(0x00000008u, 0u, 61u, S1_KEY_SCOPE_MENU); /* idx 2 */
     send_press(0x00000008u, 0u, 62u, S1_KEY_SCOPE_MENU); /* idx 3 SUBPAGE */
     send_press(0x00000002u, 0u, 63u, S1_KEY_SCOPE_MENU); /* RIGHT enters subpage */
@@ -337,7 +365,7 @@ static void test_lutista_ui_e2e(void) {
     assert(s1_ui_init() == 0);
     s1_ui_set_loading_owner(0, "LUT.S1P");
     assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
-    assert(g_lut_en == 1 && g_lut_preset == 1 && g_lut_str == 100);
+    assert(g_lut_en == 1 && g_lut_preset == 2 && g_lut_str == 100);
     printf("[PASS] test_lutista_ui_e2e\n");
 }
 

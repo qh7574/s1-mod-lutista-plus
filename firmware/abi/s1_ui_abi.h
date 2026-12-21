@@ -17,11 +17,12 @@
 
 typedef enum {
     S1_UI_TOGGLE = 0,  /* 开/关 */
-    S1_UI_ENUM,        /* 多档枚举 */
+    S1_UI_ENUM,        /* 内联多档枚举 */
     S1_UI_INT,         /* 步进数值 + 单位 */
     S1_UI_ACTION,      /* 一键触发动作 */
     S1_UI_SUBPAGE,     /* 子页 */
-    S1_UI_INFO         /* 实时状态只读行 */
+    S1_UI_INFO,        /* 实时状态只读行 */
+    S1_UI_PICKER       /* 可展开全列表选择器（支持静态数组或动态回调，如 LUT 列表） */
 } S1UiItemType;
 
 #define S1_UI_FLAG_CONFIRM   (1u << 0) /* ACTION 二次按 MENU/SET 确认 */
@@ -92,6 +93,15 @@ typedef struct S1UiItem {
             uint16_t refresh_ms;
             void (*fmt_value)(char *buf, uint32_t cap);
         } info;
+        struct {
+            int32_t           *val;
+            const char *const *opts;       /* Static labels (NULL if get_label used) */
+            uint16_t           count;      /* Static count (when get_count == NULL) */
+            uint16_t           (*get_count)(void *ctx);
+            void               (*get_label)(uint16_t idx, char *buf, uint32_t cap, void *ctx);
+            void              *ctx;
+            void               (*on_change)(int32_t new_idx);
+        } picker;
     } u;
 } S1UiItem;
 

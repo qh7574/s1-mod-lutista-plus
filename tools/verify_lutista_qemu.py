@@ -457,20 +457,52 @@ def main() -> None:
                 if t_chk["ui"].get("mode") == 1:
                     opened_menu = True
                     print(f"[QEMU] LUTISTA+ MAIN MENU OPENED via Native Online Manual (probe={probe})! ui={t_chk['ui']}", flush=True)
-                    menu_step("down")
-                    # Wait for GPU080 multi-batch vector FDL publish to settle completely
-                    last_b = -1
-                    stable_since = time.monotonic()
-                    t_settle = time.monotonic()
-                    while time.monotonic() - t_settle < 4.5:
-                        cur_b = (sess.last_frame or {}).get("batch", 0)
-                        if cur_b != last_b:
-                            last_b = cur_b
-                            stable_since = time.monotonic()
-                        elif time.monotonic() - stable_since >= 0.8:
-                            break
-                        time.sleep(0.15)
+                    def wait_settled(max_s: float = 4.5) -> None:
+                        last_b = -1
+                        stable_since = time.monotonic()
+                        t_s = time.monotonic()
+                        while time.monotonic() - t_s < max_s:
+                            cur_b = (sess.last_frame or {}).get("batch", 0)
+                            if cur_b != last_b:
+                                last_b = cur_b
+                                stable_since = time.monotonic()
+                            elif time.monotonic() - stable_since >= 0.8:
+                                break
+                            time.sleep(0.15)
+
+                    # Test Top Tab Bar focus: UP from row 0 -> Tab Bar -> RIGHT (BACKUP tab) -> capture qemu_tabs.png -> LEFT -> DOWN
+                    menu_step("up")
+                    menu_step("right")
+                    wait_settled()
+                    save_latest_png(sess, OUT_DIR / "qemu_tabs.png")
+                    # Focus row 1 (3D LUT Preset, S1_UI_PICKER) deterministically!
+                    menu_step("left")
+                    wait_settled(1.2)
+                    menu_step("down", hold=320)  # Enter LUT list row 0
+                    wait_settled(1.2)
+                    menu_step("down", hold=320)  # Focus row 1: 3D LUT Preset
+                    wait_settled()
                     save_latest_png(sess, OUT_DIR / "qemu_menu.png")
+
+                    # Press ENTER to expand full 8-item S1_UI_PICKER LUT list (if cursor overshot to row 2, step up first!)
+                    if "s_picker_item" in syms:
+                        menu_step("enter", hold=320)
+                        wait_settled(1.2)
+                        if read_u32(sess, syms["s_picker_item"]) == 0:
+                            menu_step("up", hold=320)
+                            wait_settled(1.2)
+                            menu_step("enter", hold=320)
+                            wait_settled(1.2)
+                        assert read_u32(sess, syms["s_picker_item"]) != 0, "S1_UI_PICKER did not open!"
+                        menu_step("down", hold=320)
+                        wait_settled(1.2)
+                        menu_step("down", hold=320)
+                        wait_settled()
+                        save_latest_png(sess, OUT_DIR / "qemu_picker.png")
+                        menu_step("enter", hold=320)  # Confirm selection -> back to main menu
+                        wait_settled(1.8)
+                        assert read_u32(sess, syms["s_picker_item"]) == 0, "S1_UI_PICKER did not close on SET!"
+
                     tel_menu_probe = read_telemetry(sess, syms)
                     menu_step("back")
                     time.sleep(0.9)

@@ -13,11 +13,15 @@ static int32_t g_lut_strength = 85;
 static int32_t g_lut_ev = 0;
 static int32_t g_lut_rolloff = 1;
 
-static const char *const G_PRESETS[4] = {
+static const char *const G_PRESETS[8] = {
     "V-LOG->709",
     "KODAK 2383",
     "FUJI ETERNA",
-    "MONO HC"
+    "MONO HC",
+    "ARRI LOGC->709",
+    "CINE TEAL",
+    "BLEACH BYPASS",
+    "CLASSIC CHROME"
 };
 
 static void copy_str(char *dst, uint32_t cap, const char *s) {
@@ -31,7 +35,7 @@ static void fmt_sub_summary(char *buf, uint32_t cap) {
 }
 
 static void fmt_pipe_info(char *buf, uint32_t cap) {
-    copy_str(buf, cap, g_lut_en ? G_PRESETS[g_lut_preset & 3] : "BYPASS 直出|BYPASS");
+    copy_str(buf, cap, g_lut_en ? G_PRESETS[g_lut_preset & 7] : "BYPASS 直出|BYPASS");
 }
 
 static int do_save_cfg(void *ctx) {
@@ -56,8 +60,8 @@ static const S1UiPage G_ADV_PAGE = { "LUT 进阶管线|LUT Pipeline", G_ADV_ITEM
 static const S1UiItem G_MAIN_ITEMS[6] = {
     { .type = S1_UI_TOGGLE,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 1u,
       .label = "启用实时 3D LUT|Enable 3D LUT", .u.toggle = { &g_lut_en, 0 } },
-    { .type = S1_UI_ENUM,    .flags = S1_UI_FLAG_PERSIST, .persist_id = 2u,
-      .label = "色彩预设|Color Preset", .u.enm = { &g_lut_preset, G_PRESETS, 4u, 0 } },
+    { .type = S1_UI_PICKER,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 2u,
+      .label = "3D LUT 预设|3D LUT Preset", .u.picker = { &g_lut_preset, G_PRESETS, 8u, 0, 0, 0, 0 } },
     { .type = S1_UI_INT,     .flags = S1_UI_FLAG_PERSIST, .persist_id = 3u,
       .label = "混合强度|Blend Strength", .u.num = { &g_lut_strength, 0, 100, 5, 4, 0, "%", 0 } },
     { .type = S1_UI_INT,     .flags = S1_UI_FLAG_PERSIST, .persist_id = 4u,
@@ -70,7 +74,7 @@ static const S1UiItem G_MAIN_ITEMS[6] = {
 
 static const S1UiItem G_FLOAT_ITEMS[5] = {
     { .type = S1_UI_TOGGLE, .label = "3D LUT",            .u.toggle = { &g_lut_en, 0 } },
-    { .type = S1_UI_ENUM,   .label = "色彩预设|PRESET",   .u.enm = { &g_lut_preset, G_PRESETS, 4u, 0 } },
+    { .type = S1_UI_PICKER, .label = "3D LUT 预设|PRESET", .u.picker = { &g_lut_preset, G_PRESETS, 8u, 0, 0, 0, 0 } },
     { .type = S1_UI_INT,    .label = "混合强度|STRENGTH", .u.num = { &g_lut_strength, 0, 100, 5, 4, 0, "%", 0 } },
     { .type = S1_UI_INT,    .label = "监看 EV|EV TRIM",   .u.num = { &g_lut_ev, -30, 30, 2, 5, 1, "EV", 0 } },
     { .type = S1_UI_ACTION, .label = "存盘配置|SAVE KV",  .u.action = { "写入 KV|SAVE KV", do_save_cfg, 0 } },

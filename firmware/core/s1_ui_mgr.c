@@ -68,6 +68,9 @@ static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
 static uint16_t         s_core_cursor = 0u;
 static const S1UiItem  *s_confirm_item = 0;
+static const S1UiItem  *s_picker_item = 0;
+static uint16_t         s_picker_cursor = 0u;
+static uint8_t          s_tab_focus = 0u;
 static int32_t          s_loading_slot = -1;
 static char             s_loading_file[16];
 static uint32_t         s_last_tick = 0u;
@@ -218,6 +221,34 @@ static int32_t default_hotkey_to_opt_idx(uint8_t hk) {
     return 0;
 }
 
+uint16_t s1_ui_picker_count(const S1UiItem *it) {
+    if (!it || it->type != S1_UI_PICKER) return 0u;
+    if (it->u.picker.get_count) return it->u.picker.get_count(it->u.picker.ctx);
+    return it->u.picker.count;
+}
+
+void s1_ui_picker_label(const S1UiItem *it, uint16_t idx, char *buf, uint32_t cap) {
+    if (!buf || cap == 0u) return;
+    buf[0] = '\0';
+    if (!it || it->type != S1_UI_PICKER) return;
+    if (it->u.picker.get_label) {
+        it->u.picker.get_label(idx, buf, cap, it->u.picker.ctx);
+        return;
+    }
+    uint16_t cnt = it->u.picker.count;
+    if (it->u.picker.opts && idx < cnt && it->u.picker.opts[idx])
+        ui_str_copy(buf, cap, it->u.picker.opts[idx]);
+}
+
+const S1UiItem *s1_ui_get_active_picker(uint16_t *out_cursor) {
+    if (out_cursor) *out_cursor = s_picker_cursor;
+    return s_picker_item;
+}
+
+int s1_ui_is_tab_focused(void) {
+    return (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_picker_item == 0 && s_tab_focus != 0u) ? 1 : 0;
+}
+
 static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     if (!rec || !rec->in_use || rec->kv < 0 || !rec->desc) return;
     if (rec->desc->float_items && rec->desc->float_count > 0u) {
@@ -238,6 +269,7 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
         int32_t *vp = 0;
         if (it->type == S1_UI_TOGGLE) vp = it->u.toggle.val;
         else if (it->type == S1_UI_ENUM) vp = it->u.enm.val;
+        else if (it->type == S1_UI_PICKER) vp = it->u.picker.val;
         else if (it->type == S1_UI_INT) vp = it->u.num.val;
         if (!vp) continue;
 
@@ -249,6 +281,9 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
                 if (it->type == S1_UI_TOGGLE) v = v ? 1 : 0;
                 else if (it->type == S1_UI_ENUM && it->u.enm.count > 0u) {
                     if (v < 0 || v >= (int32_t)it->u.enm.count) v = 0;
+                } else if (it->type == S1_UI_PICKER) {
+                    uint16_t pcnt = s1_ui_picker_count(it);
+                    if (pcnt > 0u && (v < 0 || v >= (int32_t)pcnt)) v = 0;
                 } else if (it->type == S1_UI_INT) {
                     if (v < it->u.num.min) v = it->u.num.min;
                     if (v > it->u.num.max) v = it->u.num.max;
@@ -411,7 +446,7 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
             it == &s_plugins[s_ui.active_tab].inj_float_en) {
             ui_sync_long_press_bindings();
             if (nv) ui_check_hotkey_conflict(s_ui.active_tab);
-            s1_ui_show_toast(nv ? "快速浮窗已开启" : "快速浮窗已关闭（快捷键透传原厂）", S1_UI_TOAST_INFO);
+            s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
         }
     } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.count > 0u) {
         int32_t n = (int32_t)it->u.enm.count;
@@ -422,6 +457,14 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
             it == &s_plugins[s_ui.active_tab].inj_float_key) {
             ui_sync_long_press_bindings();
             ui_check_hotkey_conflict(s_ui.active_tab);
+        }
+    } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
+        uint16_t pcnt = s1_ui_picker_count(it);
+        if (pcnt > 0u) {
+            int32_t n = (int32_t)pcnt;
+            int32_t nv = (*it->u.picker.val + (dir > 0 ? 1 : -1) + n) % n;
+            *it->u.picker.val = nv;
+            if (it->u.picker.on_change) it->u.picker.on_change(nv);
         }
     } else if (it->type == S1_UI_INT && it->u.num.val) {
         int32_t step = it->u.num.step > 0 ? it->u.num.step : 1;
@@ -444,6 +487,19 @@ static void trigger_item(const S1UiItem *it) {
     if (!it || (it->flags & S1_UI_FLAG_DISABLED)) return;
     if (it->type == S1_UI_TOGGLE || it->type == S1_UI_ENUM) {
         adjust_item(it, 1, 0);
+    } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
+        if (s_ui.mode == S1_UI_MODE_FLOAT) {
+            adjust_item(it, 1, 0);
+        } else {
+            uint16_t pcnt = s1_ui_picker_count(it);
+            if (pcnt > 0u) {
+                int32_t v = *it->u.picker.val;
+                if (v < 0 || v >= (int32_t)pcnt) v = 0;
+                s_picker_item = it;
+                s_picker_cursor = (uint16_t)v;
+                s_ui.dirty = 1u;
+            }
+        }
     } else if (it->type == S1_UI_SUBPAGE && it->u.subpage.page && s_ui.nav_depth < S1_UI_NAV_DEPTH) {
         s_nav[s_ui.nav_depth].page = it->u.subpage.page;
         s_nav[s_ui.nav_depth].cursor = 0u;
@@ -452,7 +508,7 @@ static void trigger_item(const S1UiItem *it) {
     } else if (it->type == S1_UI_ACTION && it->u.action.on_trigger) {
         if ((it->flags & S1_UI_FLAG_CONFIRM) && s_confirm_item != it) {
             s_confirm_item = it;
-            s1_ui_show_toast("再按一次 MENU/SET 确认执行", S1_UI_TOAST_WARN);
+            s1_ui_show_toast("再按一次 MENU/SET 确认|Press MENU/SET again to confirm", S1_UI_TOAST_WARN);
             return;
         }
         s_confirm_item = 0;
@@ -518,17 +574,89 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         return S1_KEY_CONSUME_ALL;
     }
 
-    /* Menu Main Panel Mapping (.docs spec Section 3) */
+    /* Expanded S1_UI_PICKER full-list selector overlay in Menu mode */
+    if (s_ui.mode == S1_UI_MODE_MENU && s_picker_item != 0) {
+        uint16_t pcnt = s1_ui_picker_count(s_picker_item);
+        if (pcnt == 0u) {
+            s_picker_item = 0;
+            s1_ui_invalidate();
+            return S1_KEY_CONSUME_ALL;
+        }
+        if (s_picker_cursor >= pcnt) s_picker_cursor = (uint16_t)(pcnt - 1u);
+
+        if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP ||
+            k == S1_KEY_ID_REAR_DIAL_L || k == S1_KEY_ID_FRONT_DIAL_L) {
+            s_picker_cursor = (uint16_t)((s_picker_cursor + pcnt - 1u) % pcnt);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN ||
+                   k == S1_KEY_ID_REAR_DIAL_R || k == S1_KEY_ID_FRONT_DIAL_R) {
+            s_picker_cursor = (uint16_t)((s_picker_cursor + 1u) % pcnt);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+            if (s_picker_item->u.picker.val) {
+                *s_picker_item->u.picker.val = (int32_t)s_picker_cursor;
+                if (s_picker_item->u.picker.on_change)
+                    s_picker_item->u.picker.on_change((int32_t)s_picker_cursor);
+            }
+            s_picker_item = 0;
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT ||
+                   k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_Q_MENU) {
+            s_picker_item = 0;
+            s_ui.dirty = 1u;
+        }
+        if (s_ui.dirty) s1_ui_invalidate();
+        return S1_KEY_CONSUME_ALL;
+    }
+
+    /* Menu Main Panel Mapping (.docs spec Section 3 + Focusable Top Tab Bar) */
+    if (s_ui.nav_depth == 0u && s_tab_focus) {
+        uint8_t total_tabs = (uint8_t)(s_ui.plugin_count + 1u);
+        if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT ||
+            k == S1_KEY_ID_FRONT_DIAL_L || k == S1_KEY_ID_REAR_DIAL_L) {
+            s_ui.active_tab = (uint8_t)((s_ui.active_tab + total_tabs - 1u) % total_tabs);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT ||
+                   k == S1_KEY_ID_FRONT_DIAL_R || k == S1_KEY_ID_REAR_DIAL_R) {
+            s_ui.active_tab = (uint8_t)((s_ui.active_tab + 1u) % total_tabs);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN ||
+                   k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+            s_tab_focus = 0u;
+            set_active_cursor(0u);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP) {
+            s_tab_focus = 0u;
+            if (cnt > 0u) set_active_cursor((uint16_t)(cnt - 1u));
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
+            s1_ui_close();
+            return S1_KEY_CONSUME_ALL;
+        }
+        if (s_ui.dirty) s1_ui_invalidate();
+        return S1_KEY_CONSUME_ALL;
+    }
+
     if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP) {
-        if (cnt > 0u) set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
+        if (s_ui.nav_depth == 0u && cur == 0u) {
+            s_tab_focus = 1u;
+        } else if (cnt > 0u) {
+            set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
+        }
         s_ui.dirty = 1u;
     } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN) {
-        if (cnt > 0u) set_active_cursor((uint16_t)((cur + 1u) % cnt));
+        if (s_ui.nav_depth == 0u && cnt > 0u && cur + 1u >= cnt) {
+            s_tab_focus = 1u;
+        } else if (cnt > 0u) {
+            set_active_cursor((uint16_t)((cur + 1u) % cnt));
+        }
         s_ui.dirty = 1u;
     } else if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_REAR_DIAL_L) {
-        adjust_item(focused, -1, 0);
+        if (!(focused && focused->type == S1_UI_PICKER && (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT)))
+            adjust_item(focused, -1, 0);
     } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_REAR_DIAL_R) {
-        if ((k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT) && focused && focused->type == S1_UI_SUBPAGE)
+        if ((k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT) && focused &&
+            (focused->type == S1_UI_SUBPAGE || focused->type == S1_UI_PICKER))
             trigger_item(focused);
         else
             adjust_item(focused, 1, 0);
@@ -584,6 +712,9 @@ int s1_ui_init(void) {
     s_ui.vg_err_cnt = 0u;
     s_ui.last_vg_err = 0u;
     s_confirm_item = 0;
+    s_picker_item = 0;
+    s_picker_cursor = 0u;
+    s_tab_focus = 0u;
     s_toast.active = 0u;
     s_core_cursor = 0u;
 
@@ -685,6 +816,8 @@ void s1_ui_open_menu(void) {
     s_ui.disp_peek = 0u;
     s_ui.nav_depth = 0u;
     s_confirm_item = 0;
+    s_picker_item = 0;
+    s_tab_focus = 0u;
     s_ui.open_menu_cnt++;
     s1_ui_invalidate();
 }
@@ -695,6 +828,8 @@ void s1_ui_close(void) {
     s_ui.disp_peek = 0u;
     s_ui.nav_depth = 0u;
     s_confirm_item = 0;
+    s_picker_item = 0;
+    s_tab_focus = 0u;
     ui_flush_all_kv();
     s1_ui_invalidate();
 }
