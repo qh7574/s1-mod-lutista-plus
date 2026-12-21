@@ -258,12 +258,16 @@ def read_telemetry(sess: GPU080LiveSession, syms: dict[str, int]) -> dict:
     }
 
 
-def save_latest_png(sess: GPU080LiveSession, dest: Path) -> str:
+def save_latest_png(sess: GPU080LiveSession, dest: Path, *, crop_lcd: bool = False) -> str:
     with sess.frame_lock:
         data = sess.png_bytes
         sha = sess.last_frame.get("sha256", "")
     assert data is not None, f"No GPU frame available for {dest}"
     dest.write_bytes(data)
+    if crop_lcd:
+        from PIL import Image
+        im = Image.open(dest)
+        im.crop((0, 0, 1024, 682)).save(dest.with_name(dest.stem + "_lcd.png"))
     return sha
 
 
@@ -444,7 +448,8 @@ def main() -> None:
             # Scroll down to bottom of Others 1 (where Online Manual sits right after Version Display)
             # Wait: check items from bottom-up by stepping down 7 times first!
             for _ in range(6):
-                menu_step("down")
+                if not menu_step("down"):
+                    menu_step("down", hold=480)
             save_latest_png(sess, OUT_DIR / "qemu_setup_others_bottom.png")
             opened_menu = False
             for probe in range(4):
@@ -470,36 +475,38 @@ def main() -> None:
                                 break
                             time.sleep(0.15)
 
-                    # Test Top Tab Bar focus: UP from row 0 -> Tab Bar -> RIGHT (BACKUP tab) -> capture qemu_tabs.png -> LEFT -> DOWN
-                    menu_step("up")
+                    # Main Menu now opens with Top Tab Bar focused by default! Capture default entry first!
+                    wait_settled()
+                    save_latest_png(sess, OUT_DIR / "qemu_menu_entry.png", crop_lcd=True)
+                    # RIGHT switches directly to BACKUP tab -> capture qemu_tabs.png -> LEFT back to LUT
                     menu_step("right")
                     wait_settled()
-                    save_latest_png(sess, OUT_DIR / "qemu_tabs.png")
+                    save_latest_png(sess, OUT_DIR / "qemu_tabs.png", crop_lcd=True)
                     # Focus row 1 (3D LUT Preset, S1_UI_PICKER) deterministically!
                     menu_step("left")
                     wait_settled(1.2)
-                    menu_step("down", hold=320)  # Enter LUT list row 0
+                    menu_step("down")  # Enter LUT list row 0
                     wait_settled(1.2)
-                    menu_step("down", hold=320)  # Focus row 1: 3D LUT Preset
+                    menu_step("down")  # Focus row 1: 3D LUT Preset
                     wait_settled()
-                    save_latest_png(sess, OUT_DIR / "qemu_menu.png")
+                    save_latest_png(sess, OUT_DIR / "qemu_menu.png", crop_lcd=True)
 
                     # Press ENTER to expand full 8-item S1_UI_PICKER LUT list (if cursor overshot to row 2, step up first!)
                     if "s_picker_item" in syms:
-                        menu_step("enter", hold=320)
+                        menu_step("enter")
                         wait_settled(1.2)
                         if read_u32(sess, syms["s_picker_item"]) == 0:
-                            menu_step("up", hold=320)
+                            menu_step("up")
                             wait_settled(1.2)
-                            menu_step("enter", hold=320)
+                            menu_step("enter")
                             wait_settled(1.2)
                         assert read_u32(sess, syms["s_picker_item"]) != 0, "S1_UI_PICKER did not open!"
-                        menu_step("down", hold=320)
+                        menu_step("down")
                         wait_settled(1.2)
-                        menu_step("down", hold=320)
+                        menu_step("down")
                         wait_settled()
-                        save_latest_png(sess, OUT_DIR / "qemu_picker.png")
-                        menu_step("enter", hold=320)  # Confirm selection -> back to main menu
+                        save_latest_png(sess, OUT_DIR / "qemu_picker.png", crop_lcd=True)
+                        menu_step("enter")  # Confirm selection -> back to main menu
                         wait_settled(1.8)
                         assert read_u32(sess, syms["s_picker_item"]) == 0, "S1_UI_PICKER did not close on SET!"
 

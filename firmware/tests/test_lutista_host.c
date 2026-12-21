@@ -304,15 +304,17 @@ static void test_lutista_ui_e2e(void) {
     const S1UiItem *items[16];
     assert(s1_ui_get_active_items(items, 16u) == 7u);
 
-    /* Top Tab Bar focus: UP from row 0 focuses Tab Bar -> RIGHT switches to ASSIST(1) -> LEFT back to LUT(0) -> DOWN enters row 0! */
-    assert(s1_ui_is_tab_focused() == 0);
-    send_press(0x00000004u, 0u, 58u, S1_KEY_SCOPE_MENU); /* UP from row 0 -> Tab bar */
+    /* Top Tab Bar default focus on entry: opens on Tab Bar -> RIGHT switches to ASSIST(1) -> LEFT back to LUT(0) -> DOWN enters row 0 -> UP returns to Tab Bar -> DOWN back to row 0! */
     assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
     send_press(0x00000002u, 0u, 58u, S1_KEY_SCOPE_MENU); /* RIGHT -> ASSIST tab (1) */
     assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 1u);
     send_press(0x00000001u, 0u, 59u, S1_KEY_SCOPE_MENU); /* LEFT -> back to LUT tab (0) */
     assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
-    send_press(0x00000008u, 0u, 59u, S1_KEY_SCOPE_MENU); /* DOWN -> back to row 0 */
+    send_press(0x00000008u, 0u, 59u, S1_KEY_SCOPE_MENU); /* DOWN -> enter row 0 */
+    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 0u);
+    send_press(0x00000004u, 0u, 59u, S1_KEY_SCOPE_MENU); /* UP from row 0 -> back to Tab Bar */
+    assert(s1_ui_is_tab_focused() == 1);
+    send_press(0x00000008u, 0u, 59u, S1_KEY_SCOPE_MENU); /* DOWN -> row 0 */
     assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 0u);
 
     /* Navigate to PICKER (index 1): SET expands full list, DOWN+BACK cancels, SET+DOWN+SET applies ETERNA(2)! */

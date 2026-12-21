@@ -817,7 +817,7 @@ void s1_ui_open_menu(void) {
     s_ui.nav_depth = 0u;
     s_confirm_item = 0;
     s_picker_item = 0;
-    s_tab_focus = 0u;
+    s_tab_focus = 1u; /* Default focus on Top Tab Bar on entry! */
     s_ui.open_menu_cnt++;
     s1_ui_invalidate();
 }
