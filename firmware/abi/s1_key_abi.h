@@ -19,8 +19,8 @@
 typedef int32_t S1KeyHandle;
 #define S1_KEY_INVALID_HANDLE        (-1)
 #define S1_KEY_MAX_HOOKS             24u
-#define S1_KEY_DEFAULT_LONG_PRESS_MS 500u
-#define S1_KEY_TICK_NOMINAL_MS       1u   /* Verified 0x026D6E2C = exact 1000 Hz RTOS_SYSTIM_MS (0x00298D78) */
+#define S1_KEY_DEFAULT_LONG_PRESS_MS 520u /* 40 ticks * 13 ms (~0.52s on 77.16 Hz hardware UI timer) */
+#define S1_KEY_TICK_NOMINAL_MS       13u  /* Verified 0x026D6E2C = 77.16 Hz (~12.96 ms/tick, 0x00298D78) */
 
 /* Callback return values */
 #define S1_KEY_PASS                  0

@@ -23,11 +23,11 @@
 #include "s1_hook.h"
 
 #define S1_CDU_PREV_SLOTS           8u
-#define S1_CDU_MAX_STRIDE           65408u
+#define S1_CDU_MAX_STRIDE           262144u
 #define S1_DAG_MAX_STAGES           32u
 #define S1_CDU_REGULAR_MAX_W        8192u
 #define S1_CDU_REGULAR_MAX_H        6144u
-#define S1_CDU_REGULAR_PLANE_BYTES  (64u * 1024u * 1024u)
+#define S1_CDU_REGULAR_PLANE_BYTES  (256u * 1024u * 1024u)
 #define S1_CDU_HIGHRES_EST_STEP     3u
 
 typedef uint32_t (*s1_cdu_enc_fn)(void *param);
@@ -438,7 +438,8 @@ static void cdu_decode_raw(const void *param, S1CduRawInfo *out, int allow_highr
         uint32_t step = out->hw_is_est ? S1_CDU_HIGHRES_EST_STEP : 1u;
         for (uint32_t i = 0u; i < sizeof(s_highres_layouts) / sizeof(s_highres_layouts[0]); ++i) {
             const S1CduHighresLayout *l = &s_highres_layouts[i];
-            if (out->w != l->width || out->y_stride != (uint32_t)l->pitch * step)
+            if (out->w != l->width || out->y_stride < (uint32_t)l->pitch * step ||
+                (out->y_stride % step) != 0u || out->y_stride > S1_CDU_MAX_STRIDE)
                 continue;
             if (out->hw_is_est) {
                 uint32_t est_rows = (uint32_t)l->height / step;
@@ -449,21 +450,43 @@ static void cdu_decode_raw(const void *param, S1CduRawInfo *out, int allow_highr
             }
             out->hires_step   = (uint8_t)step;
             out->hires_height = l->height;
-            out->nat_stride   = l->pitch;
+            out->nat_stride   = out->y_stride / step;
             break;
         }
     }
 
-    out->decimated = (uint8_t)((out->nat_stride > 0u &&
-                                out->y_stride >= 2u * out->nat_stride &&
-                                out->c_stride >= 2u * out->nat_stride) ? 1u : 0u);
-    out->is_est = (uint8_t)((out->hw_is_est || out->decimated) ? 1u : 0u);
-    out->est_k  = 1u;
-    if (out->decimated && (out->y_stride % out->nat_stride) == 0u) {
-        uint32_t q = out->y_stride / out->nat_stride;
-        if (q >= 2u && q <= 8u && out->c_stride == q * out->nat_stride)
-            out->est_k = q;
+    /* Verified 03_program.bin @ 0x0059D0EA & 0x0065D452:
+     *   - Final JPEG bitstream encode ALWAYS has param+0x74 != 0xFFFFFFFF (hw_is_est == 0)
+     *     and is NEVER vertically decimated, even when MC892 DDRC_1 (0x7C181004) bank-pads
+     *     or row-interleaves Main 6000x4000 YUV to y_stride = 12800 or 25600 (>= 2*nat_stride)!
+     *   - Only rate-control estimate passes (hw_is_est != 0) can be vertically decimated. */
+    out->decimated = 0u;
+    out->est_k     = 1u;
+    if (out->hw_is_est) {
+        if (out->hires_step > 1u) {
+            out->decimated = 1u;
+            out->est_k     = out->hires_step;
+        } else if (out->nat_stride > 0u &&
+                   out->y_stride >= 2u * out->nat_stride &&
+                   out->c_stride >= 2u * out->nat_stride) {
+            if ((out->y_stride % out->nat_stride) == 0u) {
+                uint32_t q = out->y_stride / out->nat_stride;
+                if (q >= 2u && q <= 8u && out->c_stride == q * out->nat_stride &&
+                    out->h * q <= S1_CDU_REGULAR_MAX_H + 64u) {
+                    out->decimated = 1u;
+                    out->est_k     = q;
+                }
+            }
+            /* DDRC_1 bank-padded / optical-crop decimated estimate (e.g. 6000x1336 or 6000x1000):
+             * mark decimated with est_k=1 so Pass 1 cleanly SKIP_EST and Pass 2 (hw_is_est==0)
+             * bakes all full-res rows in one contiguous linear pass! */
+            if (!out->decimated && out->w >= 2u * out->h) {
+                out->decimated = 1u;
+                out->est_k     = 1u;
+            }
+        }
     }
+    out->is_est = (uint8_t)((out->hw_is_est || out->decimated) ? 1u : 0u);
 }
 
 static int cdu_validate_and_map(const S1CduRawInfo *raw, uint32_t min_w, uint32_t min_h,
@@ -515,9 +538,24 @@ static int cdu_validate_and_map(const S1CduRawInfo *raw, uint32_t min_w, uint32_
         c_va = s1_cdu_addr_to_cpu_va_limit(raw->c_addr, c_bytes, S1_CDU_REGULAR_PLANE_BYTES, &c_cached);
     }
 
-    /* MCU-8 tight-pack clamp if decimated Pass 1 rounded height UP into adjacent C plane (wrap-safe up to 0xFFFFFFFF!) */
-    if (!hires && y_va != 0u && c_va != 0u && raw->decimated && raw->is_nv16 &&
-        y_va < c_va && (c_va - y_va) < y_bytes && (c_va - y_va) > row_span) {
+    /* Check whether DDRC_1 row-interleaved Y and C inside the same allocation
+     * (03_program.bin @ 0x003E79CC..0x003E7E22: y_stride == c_stride >= 2*row_span,
+     * with Y at [0, row_span) and C at [phase, phase+row_span) modulo y_stride). */
+    int row_interleaved = 0;
+    if (y_va != 0u && c_va != 0u && raw->y_stride == raw->c_stride &&
+        raw->y_stride >= 2u * row_span) {
+        uint32_t delta = (y_va <= c_va) ? (c_va - y_va) : (y_va - c_va);
+        uint32_t phase = delta % raw->y_stride;
+        if (delta < 4u * raw->y_stride &&
+            phase >= row_span && phase <= raw->y_stride - row_span)
+            row_interleaved = 1;
+    }
+
+    /* MCU-8 tight-pack clamp if decimated Pass 1 rounded height UP into adjacent contiguous C plane */
+    if (!hires && !row_interleaved && y_va != 0u && c_va != 0u &&
+        raw->decimated && raw->is_nv16 && bake_h > 16u &&
+        y_va < c_va && (c_va - y_va) < y_bytes &&
+        (c_va - y_va) >= (bake_h - 16u) * raw->y_stride) {
         uint32_t max_rows = ((c_va - y_va - row_span) / raw->y_stride) + 1u;
         if (max_rows < bake_h && max_rows >= min_h && (bake_h - max_rows) <= 16u) {
             bake_h  = max_rows;
@@ -540,7 +578,8 @@ static int cdu_validate_and_map(const S1CduRawInfo *raw, uint32_t min_w, uint32_
     uint32_t y_span = hires ? full_bytes : y_bytes;
     uint32_t c_span = hires ? full_bytes : c_bytes;
     if (y_va == 0u || c_va == 0u ||
-        (y_va <= c_va ? (c_va - y_va) < y_span : (y_va - c_va) < c_span)) {
+        (!row_interleaved &&
+         (y_va <= c_va ? (c_va - y_va) < y_span : (y_va - c_va) < c_span))) {
         return 4; /* ERR_ADDR */
     }
     return 0;

@@ -288,13 +288,13 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
 
     /* Verify batch input lockout callback rejects ALL keys while s_batch_busy == 1 */
     s_batch_busy = 1u;
-    assert(on_batch_key_lockout(0, 0) == S1_KEY_CONSUME_ALL);
+    assert(on_batch_key_hook(0, 0) == S1_KEY_CONSUME_ALL);
     s_batch_busy = 0u;
-    assert(on_batch_key_lockout(0, 0) == S1_KEY_PASS);
+    assert(on_batch_key_hook(0, 0) == S1_KEY_PASS);
 
     /* Run Batch Cache Builder (MI_BUILD_CACHE) -> builds CACHE\*.S1L, unlocks keys, activates VLOG709.CUB! */
     assert(act_build_lut_cache(0) == 0);
-    assert(s_batch_busy == 0u && s_lockout_key_h == S1_KEY_INVALID_HANDLE);
+    assert(s_batch_busy == 0u);
     assert(s1_fs_file_exists(cpath) == 1);
     assert(s_comp_ready == 1u && s_beef_ready == 1u);
     assert(s1_style_get_fw_raw() == 0x0Au);
@@ -582,6 +582,53 @@ static void test_cdu_lru_exact_once_planner(void) {
     s1_photo_test_dispatch_cdu(p);
     assert(pt.call_cnt == 1u);
 
+    /* Regression test for real DC-S1 V2.40 MC892 DDRC_1 (0x7C181004) Main 6000x4000 JPEG:
+     *   1) Bank-padded contiguous planes: y_stride = c_stride = 12800 (0x3200 >= 2*6016!):
+     *      - Decimated Pass 1 (6000x1336, ys=38400, hw_is_est=1) -> SKIP_EST
+     *      - Final Pass 2 (6000x4000, ys=12800, hw_is_est=0) -> MUST BAKE ALL 4000 ROWS!
+     *   2) Bank-padded full-frame Pass 1 (6000x4000, ys=12800, hw_is_est=1) -> BAKE_FULL,
+     *      followed by Final Pass 2 (hw_is_est=0) -> SKIP_DUP (exact-once!)
+     *   3) Bank-padded + row-interleaved Y/C inside single allocation:
+     *      y_stride = c_stride = 25600 (0x6400 -> y_bytes = 102.38 MiB > 64 MiB!),
+     *      c_dma = y_dma + 12800 (disjoint interleaved rows), Pass 1 ys = 102400 (> 65408!) */
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0xA1B2C3D4u;
+    const uint32_t YS_BANK = 12800u;
+    const uint32_t Y_BANK  = 0x20000010u; /* Uncached Pool 0x2C + 16B optical crop_x */
+    const uint32_t C_BANK  = Y_BANK + 4096u * YS_BANK;
+    fill_cdu_param(p, Y_BANK, C_BANK, W, 1336u, YS_BANK * 3u, YS_BANK * 3u, 1u, 0xFFFFFFFFu);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 0u);
+    fill_cdu_param(p, Y_BANK, C_BANK, W, H, YS_BANK, YS_BANK, 1u, 12000000u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < H; ++r) assert(pt.visit[r] == 1u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0xB2C3D4E5u;
+    fill_cdu_param(p, Y_BANK, C_BANK, W, H, YS_BANK, YS_BANK, 1u, 0xFFFFFFFFu);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+    fill_cdu_param(p, Y_BANK, C_BANK, W, H, YS_BANK, YS_BANK, 1u, 12000000u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < H; ++r) assert(pt.visit[r] == 1u);
+
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0xC3D4E5F6u;
+    const uint32_t YS_ILV = 25600u;
+    const uint32_t Y_ILV  = 0x30000008u;
+    const uint32_t C_ILV  = Y_ILV + 12800u; /* Row-interleaved inside same buffer! */
+    fill_cdu_param(p, Y_ILV, C_ILV, W, 1000u, YS_ILV * 4u, YS_ILV * 4u, 1u, 0xFFFFFFFFu);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 0u);
+    fill_cdu_param(p, Y_ILV, C_ILV, W, H, YS_ILV, YS_ILV, 1u, 16000000u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < H; ++r) assert(pt.visit[r] == 1u);
+
     S1PhotoStats pst;
     s1_photo_get_stats(&pst);
     assert(pst.err_addr == 0u && pst.err_geom == 0u);
@@ -799,6 +846,68 @@ static void test_smp_pri_and_avio_pingpong(void) {
     printf("[PASS] test_smp_pri_and_avio_pingpong\n");
 }
 
+static void test_real_sd_lut_batch_all(const char *tmp_root) {
+    struct stat st;
+    if (stat("/home/qh7574/projects/SD-LUT/LIST.TXT", &st) != 0)
+        return;
+
+    /* Map A: to a clean temp copy pointing at all 13 real user SD-LUT files */
+    char work_root[256], cmd[2048];
+    snprintf(work_root, sizeof(work_root), "%s/_real_sd_batch", tmp_root);
+    snprintf(cmd, sizeof(cmd),
+             "rm -rf \"%s\" && mkdir -p \"%s/LUT\" && cp -a /home/qh7574/projects/SD-LUT/*.cube /home/qh7574/projects/SD-LUT/*.S1L /home/qh7574/projects/SD-LUT/LIST.TXT \"%s/LUT/\"",
+             work_root, work_root, work_root);
+    int sys_rc = system(cmd);
+    assert(sys_rc == 0);
+
+    strncpy(g_root_a, work_root, sizeof(g_root_a) - 1u);
+    g_root_a[sizeof(g_root_a) - 1u] = '\0';
+    s1_fs_host_set_roots(g_root_a, 0);
+    s1_heap_init();
+    s_mem = 0;
+    s1_style_host_reset(0x00u);
+
+    S1SdkApi api = build_host_api();
+    s_api = &api;
+    lut_scan_catalog();
+    assert(s_cat_cnt == 13u);
+    assert(strcmp(s_mem->catalog[3].fname, "GR-Negative.cube") == 0);
+
+    /* Select 4th LUT (GR-Negative.cube, STD) + enable master LUT, then run async-path worker */
+    s_work_mode = LUT_WORK_FREE;
+    s_style_link = 1;
+    s_enabled = 1;
+    on_free_l1_chg(2); /* Filmlike-V2.cube -> CNEV (0x08), initially uncached so still STD */
+    assert(s_comp_ready == 0u && s1_style_get_fw_raw() == 0x00u);
+
+    s_reconfig_busy = 1u;
+    s_batch_busy = 1u;
+    assert(lut_batch_worker_body(1) == 0);
+    assert(s_batch_busy == 0u && s_reconfig_busy == 0u);
+    assert(s_comp_ready == 1u && s_beef_ready == 1u && s_deferred_uitsk_sync == 1u);
+    /* Deferred style sync runs on next uiTSK key hook, NOT inside background worker! */
+    assert(s1_style_get_fw_raw() == 0x00u);
+    assert(on_batch_key_hook(0, 0) == S1_KEY_PASS);
+    assert(s_deferred_uitsk_sync == 0u && s1_style_get_fw_raw() == 0x08u);
+
+    /* Verify EVERY ONE of the 13 user LUTs now loads cache-only in O(1) with 0 errors! */
+    for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
+        uint8_t rb = 1u;
+        uint32_t og = 0u;
+        uint32_t cap = 0u;
+        uint8_t *io = get_dfs_io_buf(&cap);
+        assert(lut_load_entry_ex(&api, &s_mem->catalog[i], io, cap,
+                                 s_beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw,
+                                 &og, &rb, 0 /* cache-only */, 0, 0, 0) == 0);
+        assert(rb == 0u && (og == 17u || og == 33u));
+    }
+
+    snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", work_root);
+    sys_rc = system(cmd);
+    assert(sys_rc == 0);
+    printf("[PASS] test_real_sd_lut_batch_all (13/13 real SD LUTs cached & verified)\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_lut_math_and_dual_compose();
@@ -808,6 +917,7 @@ int main(int argc, char **argv) {
     test_jpeg_bake_17_33_nv16_nv12_bayer();
     test_exfat_manifest_list_txt(argv[1]);
     test_smp_pri_and_avio_pingpong();
+    test_real_sd_lut_batch_all(argv[1]);
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;
 }

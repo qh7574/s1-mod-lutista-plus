@@ -17,7 +17,7 @@
 #include "lut_smp_pool.h"
 
 #define S1_LUT_IO_CHUNK   4096u
-#define S1_LUT_BATCH_IO   65536u /* 64 KiB streaming IO during batch cache build (16x fewer dfs IPCs!) */
+#define S1_LUT_BATCH_IO   16384u /* 16 KiB Uncached DRAM streaming IO (zero L1/L2 DCCISW!) */
 #define LUT_ERR_NO_CACHE  (-6)
 #define LUT_ERR_CACHE_WR  (-7)
 
@@ -125,15 +125,39 @@ static inline void lut_make_cache_name(const char *src_fname, uint8_t fmt, char 
     out[p] = '\0';
 }
 
+static inline int lut_ptr_is_cached(const void *p) {
+#ifdef S1_HOST_TEST
+    (void)p;
+    return 0;
+#else
+    /* Entry [1] of 0x00D18358: Cached CPU VA is 0x00000000..0x160FFFFF.
+     * Uncached DRAM VA is 0x16100000..0x6FFFFFFF and 0x80000000..0xFFFFFFFF. */
+    return ((uintptr_t)p < 0x16100000u) ? 1 : 0;
+#endif
+}
+
+static inline void lut_dsb_sy(void) {
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
 static inline int32_t lut_vfs_read_dma(const S1SdkApi *api, void *hnd, uint8_t *io, uint32_t len) {
-    if (api->dcache_clean_inv) api->dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    int cached = lut_ptr_is_cached(io);
+    if (cached && api->dcache_clean_inv) api->dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    else lut_dsb_sy();
     int32_t n = api->vfs_read64(hnd, io, len);
-    if (api->dcache_clean_inv) api->dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    if (cached && api->dcache_clean_inv) api->dcache_clean_inv((uint32_t)(uintptr_t)io, len);
+    else lut_dsb_sy();
     return n;
 }
 
 static inline int32_t lut_vfs_write_dma(const S1SdkApi *api, void *hnd, const uint8_t *io, uint32_t len) {
-    if (api->dcache_clean) api->dcache_clean((uint32_t)(uintptr_t)io, len);
+    if (lut_ptr_is_cached(io)) {
+        if (api->dcache_clean) api->dcache_clean((uint32_t)(uintptr_t)io, len);
+    } else {
+        lut_dsb_sy();
+    }
     return api->vfs_write64(hnd, io, len);
 }
 
@@ -380,7 +404,6 @@ static __attribute__((noinline)) int lut_save_s1l_cache(const S1SdkApi *api, uin
     sc->cdir[1] = ':'; sc->cdir[2] = '\\'; sc->cdir[3] = 'L'; sc->cdir[4] = 'U'; sc->cdir[5] = 'T';
     sc->cdir[6] = '\\'; sc->cdir[7] = 'C'; sc->cdir[8] = 'A'; sc->cdir[9] = 'C'; sc->cdir[10] = 'H';
     sc->cdir[11] = 'E'; sc->cdir[12] = '\0';
-    (void)api->fs_mkdir(sc->cdir);
 
     lut_build_path(sc->cpath, sizeof(sc->cpath), drv, "CACHE", cache_fname);
 
@@ -403,8 +426,11 @@ static __attribute__((noinline)) int lut_save_s1l_cache(const S1SdkApi *api, uin
     }
     hdr->reserved[S1L_HDR_STYLE_IDX] = style_id;
 
-    if (api->vfs_open64(sc->hnd, sc->cpath, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0)
-        return -1;
+    if (api->vfs_open64(sc->hnd, sc->cpath, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0) {
+        (void)api->fs_mkdir(sc->cdir);
+        if (api->vfs_open64(sc->hnd, sc->cpath, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0)
+            return -1;
+    }
 
     /* Coalesce 64B header + 2944B BEEF9 into a single 3008B write (saves 1 dfs IPC) */
     for (uint32_t i = 0u; i < S1L_HEADER_SIZE; ++i) io_buf[i] = ((const uint8_t *)hdr)[i];
@@ -476,6 +502,7 @@ static inline void lut_eval_src_rgb_q15(const uint16_t *rgb, uint32_t n,
 }
 
 typedef struct {
+    const S1SdkApi *api;
     const uint16_t *rgb_cube;
     uint32_t       *out_ycbcr;
     uint32_t        src_grid;
@@ -486,7 +513,6 @@ typedef struct {
 } S1LutBakeCubeJob;
 
 static void lut_bake_cube_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
-    (void)worker_idx;
     const S1LutBakeCubeJob *j = (const S1LutBakeCubeJob *)vctx;
     uint32_t tg = j->target_grid;
     uint32_t sh = j->sh;
@@ -521,6 +547,8 @@ static void lut_bake_cube_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                 j->out_ycbcr[idx++] = oy | (ocb << 8) | (ocr << 16);
             }
         }
+        if (worker_idx == 0u && j->api && j->api->yield_ms && ((cr_i & 7u) == 7u))
+            j->api->yield_ms(1u);
     }
 }
 
@@ -724,6 +752,7 @@ static __attribute__((noinline)) int lut_load_entry_ex(const S1SdkApi *api, cons
     /* Bake RGB Q15 cube -> Direct-YCbCr (17^3 if src_grid <= 17 else 33^3, 3-core SMP!) */
     uint32_t target_grid = (src_grid >= 33u) ? 33u : 17u;
     S1LutBakeCubeJob cjob;
+    cjob.api         = api;
     cjob.rgb_cube    = rgb_cube;
     cjob.out_ycbcr   = out_ycbcr;
     cjob.src_grid    = src_grid;

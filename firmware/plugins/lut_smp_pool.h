@@ -168,6 +168,12 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     }
 
     uint32_t other[2] = { (cur_core + 1u) % 3u, (cur_core + 2u) % 3u };
+    const volatile uint32_t *cur_ptr = (const volatile uint32_t *)(uintptr_t)S1_VA_TX_CUR_PTR;
+    if (cur_ptr[other[0]] < 0x00130000u || cur_ptr[other[0]] >= 0x16100000u) {
+        pool->state = 2u;
+        pool->workers = 0u;
+        return;
+    }
     s1_rtos_set_aff_fn fn_aff = (s1_rtos_set_aff_fn)(uintptr_t)(S1_FW_RTOS_SET_AFF | 1u);
     if (pool->state == 1u) {
         for (uint32_t i = 0u; i < pool->workers; ++i) {
@@ -331,7 +337,8 @@ static inline void s1_smp_pool_run(S1SmpPool *pool, const S1SdkApi *api,
         uint32_t u1 = u0 + chunk_units;
         if (u1 > total_units) u1 = total_units;
         fn(user_ctx, u0, u1, 0u);
-        if (cur_core == 0u && (++strips_since_yield >= 8u) && api && api->yield_ms) {
+        uint32_t yield_lim = (cur_core == 0u) ? 8u : 16u;
+        if ((++strips_since_yield >= yield_lim) && api && api->yield_ms) {
             api->yield_ms(1u);
             strips_since_yield = 0u;
         }

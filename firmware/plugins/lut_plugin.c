@@ -71,17 +71,25 @@ static S1KvHandle      s_kv  = S1_KV_INVALID_HANDLE;
 static S1LutHeapMem   *s_mem = 0;
 
 static uint8_t         s_io_buf[S1_LUT_IO_CHUNK]     __attribute__((aligned(64)));
+#ifdef S1_HOST_TEST
+static uint8_t         s_host_uncached_io[S1_LUT_BATCH_IO] __attribute__((aligned(64)));
+#else
+static uint8_t        *s_uncached_io     = 0;
+static uint32_t        s_uncached_io_cap = 0u;
+static uint8_t         s_uncached_tried  = 0u;
+#endif
 /* Double-buffered ping-pong 9^3 0xBEEF tables: AVIO DMA reads s_beef_buf[s_beef_idx]
  * while lut_apply_all() composes/caches into s_beef_buf[s_beef_idx ^ 1u] (zero tearing!). */
 static uint16_t        s_beef_buf[2][S1L_BEEF9_WORDS] __attribute__((aligned(64)));
 static uint8_t         s_beef_idx = 0u;
-static volatile uint32_t s_reconfig_busy = 0u;
-static volatile uint32_t s_batch_busy    = 0u;
-static S1KeyHandle     s_lockout_key_h   = S1_KEY_INVALID_HANDLE;
+static volatile uint32_t s_reconfig_busy       = 0u;
+static volatile uint32_t s_batch_busy          = 0u;
+static volatile uint32_t s_deferred_uitsk_sync = 0u;
 static char            s_batch_msg[96];
 #ifndef S1_HOST_TEST
 static int32_t         s_batch_tid       = 0;
 static const volatile uint32_t *s_batch_tcb = 0;
+static uint32_t        s_batch_aff       = 0u;
 #endif
 
 static S1LvAvioState   s_lv;
@@ -176,6 +184,52 @@ static int find_catalog_by_fname(const char *fname) {
     return 0;
 }
 
+/* Allocate a persistent 16 KiB Uncached DRAM I/O buffer (Pool 1 @ 0x16100000..0x6FFFFFFF,
+ * identical to stock s1_fw_fs_find_first @ 0x0048F49C) so vfs_read64 / vfs_write64 take the
+ * Uncached dfs fast path (0x005B76EC: dsb sy) and NEVER trigger 0x0026CC8A (SMP-unsafe
+ * full L1+L2 set/way DCCISW with IRQs disabled)! */
+static uint8_t *get_dfs_io_buf(uint32_t *out_cap) {
+#ifdef S1_HOST_TEST
+    if (out_cap) *out_cap = S1_LUT_BATCH_IO;
+    return s_host_uncached_io;
+#else
+    if (!s_uncached_tried) {
+        s_uncached_tried = 1u;
+        typedef uint32_t (*fw_dram_alloc_fn)(uint32_t size, uint32_t tag, uint32_t flags);
+        typedef void     (*fw_dram_free_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dram_get_addr_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dram_get_size_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dma_to_va_fn)(uint32_t dma_addr);
+        fw_dram_alloc_fn    fn_alloc = (fw_dram_alloc_fn)(uintptr_t)(S1_FW_DRAM_ALLOC | 1u);
+        fw_dram_free_fn     fn_free  = (fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u);
+        fw_dram_get_addr_fn fn_addr  = (fw_dram_get_addr_fn)(uintptr_t)(S1_FW_DRAM_GET_ADDR | 1u);
+        fw_dram_get_size_fn fn_size  = (fw_dram_get_size_fn)(uintptr_t)(S1_FW_DRAM_GET_SIZE | 1u);
+        fw_dma_to_va_fn     fn_tova  = (fw_dma_to_va_fn)(uintptr_t)(S1_FW_DMA_TO_CPU_VA | 1u);
+
+        uint32_t h = fn_alloc(S1_LUT_BATCH_IO, 1u, 0x0800u);
+        if (h < 0xFFFF0000u) {
+            uint32_t dma = fn_addr(h);
+            uint32_t va  = fn_tova(dma);
+            uint32_t sz  = fn_size(h);
+            if (((va >= 0x16100000u && va < 0x70000000u) ||
+                 (va >= 0x82000000u && va < 0xF0000000u)) &&
+                sz >= S1_LUT_BATCH_IO && (va & 63u) == 0u) {
+                s_uncached_io     = (uint8_t *)(uintptr_t)va;
+                s_uncached_io_cap = S1_LUT_BATCH_IO;
+            } else {
+                fn_free(h);
+            }
+        }
+    }
+    if (s_uncached_io) {
+        if (out_cap) *out_cap = s_uncached_io_cap;
+        return s_uncached_io;
+    }
+    if (out_cap) *out_cap = S1_LUT_IO_CHUNK;
+    return s_io_buf;
+#endif
+}
+
 static int ensure_heap_mem(void) {
     if (s_mem) return 1;
     if (!s_api || !s_api->heap_alloc) return 0;
@@ -257,15 +311,17 @@ static void __attribute__((noinline)) lut_scan_manifest(uint8_t drv) {
         return;
 
     /* Copy manifest text into scratch area (s_mem->lut1_raw has >=140 KiB, completely idle during scan!) */
+    uint32_t io_cap = 0u;
+    uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
     uint8_t *mbuf = (uint8_t *)s_mem->lut1_raw;
     uint32_t mlen = 0u;
     const uint32_t mcap = 16383u;
     while (mlen < mcap) {
         uint32_t want = mcap - mlen;
-        if (want > S1_LUT_IO_CHUNK) want = S1_LUT_IO_CHUNK;
-        int32_t got = lut_vfs_read_dma(s_api, s_man_hnd, s_io_buf, want);
+        if (want > io_cap) want = io_cap;
+        int32_t got = lut_vfs_read_dma(s_api, s_man_hnd, io_ptr, want);
         if (got <= 0) break;
-        for (int32_t i = 0; i < got; ++i) mbuf[mlen++] = s_io_buf[i];
+        for (int32_t i = 0; i < got; ++i) mbuf[mlen++] = io_ptr[i];
         if ((uint32_t)got < want) break;
     }
     s_api->vfs_close64(s_man_hnd);
@@ -325,7 +381,7 @@ static void __attribute__((noinline)) lut_scan_manifest(uint8_t drv) {
             s_man_tmp.title[ct_len] = '\0';
         }
         /* Verify the listed file actually exists & opens cleanly via vfs_open64 */
-        if (lut_probe_entry_meta(s_api, &s_man_tmp, s_io_buf)) {
+        if (lut_probe_entry_meta(s_api, &s_man_tmp, io_ptr)) {
             s_mem->catalog[s_cat_cnt++] = s_man_tmp;
         }
     }
@@ -363,8 +419,10 @@ static void lut_scan_catalog(void) {
 
     /* Keep manifest entries in user order; sort auto-discovered entries alphabetically */
     sort_catalog_range_alpha(dir_start, s_cat_cnt);
+    uint32_t probe_cap = 0u;
+    uint8_t *probe_io = get_dfs_io_buf(&probe_cap);
     for (uint32_t i = dir_start; i < s_cat_cnt; ++i)
-        (void)lut_probe_entry_meta(s_api, &s_mem->catalog[i], s_io_buf);
+        (void)lut_probe_entry_meta(s_api, &s_mem->catalog[i], probe_io);
 
     /* Re-resolve filename bindings cleanly after scan */
     s_free_l1_idx = find_catalog_by_fname(s_free_l1_name);
@@ -470,9 +528,11 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
         return -1;
     }
     uint8_t rebaked = 0u;
+    uint32_t io_cap = 0u;
+    uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
     uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
-    int rc = lut_load_entry(s_api, &s_mem->catalog[idx - 1], s_io_buf, scratch_beef,
-                            raw_buf, out_grid, &rebaked, 0 /* cache-only! */);
+    int rc = lut_load_entry_ex(s_api, &s_mem->catalog[idx - 1], io_ptr, io_cap, scratch_beef,
+                               raw_buf, out_grid, &rebaked, 0 /* cache-only! */, 0, 0, 0);
     if (rc != 0) {
         loaded_name[0] = '\0';
         *out_grid = 0u;
@@ -1003,9 +1063,89 @@ static int act_delete_preset(void *ctx) {
 
 #define S1_BATCH_WORKER_PRI 212u /* Unused band 210..213: below all camera/UI/SD tasks, above SMP(213) & Idle(217..219) */
 
-static int on_batch_key_lockout(const S1KeyEventInfo *ev, void *ctx) {
+static int on_batch_key_hook(const S1KeyEventInfo *ev, void *ctx) {
     (void)ev; (void)ctx;
-    return s_batch_busy ? S1_KEY_CONSUME_ALL : S1_KEY_PASS;
+    if (s_batch_busy)
+        return S1_KEY_CONSUME_ALL;
+    if (s_deferred_uitsk_sync) {
+        s_deferred_uitsk_sync = 0u;
+        lut_apply_style_linkage();
+        s1_lv_avio_sync(&s_lv, lv_want_enable());
+    }
+    return S1_KEY_PASS;
+}
+
+/* Pure RAM/SD active-LUT composition safe to invoke from background worker (zero UI/AVIO/Style FW calls!) */
+static void lut_prepare_active_from_worker(void) {
+    sync_edit_and_float_mirrors();
+    sync_ui_visibility();
+    if (!s_enabled || !has_active_lut_recipe() || !s_mem)
+        return;
+
+    const char *l1, *l2;
+    int32_t s1, s2;
+    uint8_t st;
+    get_active_recipe(&l1, &s1, &l2, &s2, &st);
+
+    uint32_t io_cap = 0u;
+    uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
+    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
+
+    if (l1[0] != '\0' && s1 > 0) {
+        int idx = find_catalog_by_fname(l1);
+        uint8_t rb = 0u;
+        if (idx > 0 && lut_load_entry_ex(s_api, &s_mem->catalog[idx - 1], io_ptr, io_cap,
+                                         scratch_beef, s_mem->lut1_raw, &s_lut1_grid, &rb, 0, 0, 0, 0) == 0)
+            lut_str_copy(s_loaded_l1, sizeof(s_loaded_l1), l1);
+        else { s_loaded_l1[0] = '\0'; s_lut1_grid = 0u; return; }
+    } else {
+        s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+    }
+
+    if (l2[0] != '\0' && s2 > 0) {
+        int idx = find_catalog_by_fname(l2);
+        uint8_t rb = 0u;
+        if (idx > 0 && lut_load_entry_ex(s_api, &s_mem->catalog[idx - 1], io_ptr, io_cap,
+                                         scratch_beef, s_mem->lut2_raw, &s_lut2_grid, &rb, 0, 0, 0, 0) == 0)
+            lut_str_copy(s_loaded_l2, sizeof(s_loaded_l2), l2);
+        else { s_loaded_l2[0] = '\0'; s_lut2_grid = 0u; return; }
+    } else {
+        s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
+    }
+
+    const uint32_t *p1 = (s_lut1_grid != 0u && s1 > 0) ? s_mem->lut1_raw : 0;
+    const uint32_t *p2 = (s_lut2_grid != 0u && s2 > 0) ? s_mem->lut2_raw : 0;
+    if (!p1 && !p2) return;
+
+    uint8_t next_idx = (uint8_t)(s_beef_idx ^ 1u);
+    uint16_t *next_beef = s_beef_buf[next_idx];
+    s_comp_grid = s1_lut_compose_dual(
+        p1, s_lut1_grid, s1,
+        p2, s_lut2_grid, s2,
+        s_mem->comp_ycbcr, s_mem->y17_hot,
+        next_beef, &s_comp_is_mono
+    );
+
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    if (s_api && s_api->dcache_clean)
+        s_api->dcache_clean((uint32_t)(uintptr_t)next_beef, S1L_BEEF9_BYTES);
+
+    s_beef_idx = next_idx;
+    s1_lv_avio_set_buf(&s_lv, next_beef);
+    s1_lv_bind_slot1(&s_lv);
+    s_lv.pending_disable = 0u;
+    s_lv.applied         = 1u;
+    s_lv.pending_dirty   = 1u;
+    s1_lv_mark_force_dirty(&s_lv);
+    s_comp_ready = 1u;
+    s_beef_ready = 1u;
+
+    if (s_api && s_api->photo_bump_cfg_gen)
+        s_api->photo_bump_cfg_gen();
+    sync_photo_active(1);
+    s_deferred_uitsk_sync = 1u;
 }
 
 typedef struct {
@@ -1023,25 +1163,13 @@ static void batch_on_file_prog(uint32_t phase_pct, void *vctx) {
     if (overall > 99u) overall = 99u;
     s_api->ui_set_progress(1, (uint16_t)(bc->idx + 1u), (uint16_t)bc->total, (uint8_t)overall,
                            k_batch_title, bc->label);
-    if (s_api->yield_ms)
-        s_api->yield_ms(2u);
 }
 
-static int lut_batch_worker_body(void) {
+static int lut_batch_worker_body(int is_async) {
     if (!s_api || !s_mem) return -1;
 
-    /* Pause Live View & drain CDU before using s_mem->lut1_raw as batch scratch */
-    s_comp_ready = 0u;
-    s_beef_ready = 0u;
-    sync_photo_active(0);
-    s1_lv_avio_sync(&s_lv, 0);
-    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
-    s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
-
-    /* Allocate temporary 64 KiB DMA-aligned streaming IO buffer (16x fewer dfs IPC round-trips!) */
-    uint8_t *big_io = s_api->heap_alloc ? (uint8_t *)s_api->heap_alloc(S1_LUT_BATCH_IO, 64u) : 0;
-    uint8_t *io_ptr = big_io ? big_io : s_io_buf;
-    uint32_t io_cap = big_io ? S1_LUT_BATCH_IO : S1_LUT_IO_CHUNK;
+    uint32_t io_cap = 0u;
+    uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
 
     uint32_t built_cnt = 0u, already_cnt = 0u, fail_cnt = 0u;
     uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
@@ -1063,9 +1191,12 @@ static int lut_batch_worker_body(void) {
             S1BatchProgCtx bpc = { i, s_cat_cnt, lbl };
             uint32_t tmp_grid = 0u;
             uint8_t rebaked = 0u;
+            /* Run single-core inside pinned s_batch_tid (smp = 0) to eliminate nested
+             * 3-core SMP task re-pinning / TCB state races (~4 ms per 33^3 cube)! */
             int rc = lut_load_entry_ex(s_api, e, io_ptr, io_cap, scratch_beef,
                                        s_mem->lut1_raw, &tmp_grid, &rebaked,
-                                       1 /* allow_bake */, &s_smp, batch_on_file_prog, &bpc);
+                                       1 /* allow_bake */, 0 /* single-core */,
+                                       batch_on_file_prog, &bpc);
             if (rc == 0) {
                 if (rebaked) built_cnt++;
                 else         already_cnt++;
@@ -1079,22 +1210,28 @@ static int lut_batch_worker_body(void) {
             s_api->ui_set_progress(1, (uint16_t)(i + 1u), (uint16_t)s_cat_cnt, pct1,
                                    k_batch_title, lbl);
         }
+        /* Yield between files so Linux sub-CPU dfs daemon flushes exFAT metadata cleanly */
         if (s_api->yield_ms)
-            s_api->yield_ms(2u);
+            s_api->yield_ms(4u);
     }
 
-    if (big_io && s_api->heap_free)
-        s_api->heap_free(big_io);
-
     s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
-#ifndef S1_HOST_TEST
-    __sync_lock_release(&s_reconfig_busy);
-#else
-    s_reconfig_busy = 0u;
-#endif
 
-    /* Re-apply active LUT (including style linkage) BEFORE dismissing modal & unlocking keys! */
-    lut_apply_all(1);
+    if (is_async) {
+        lut_prepare_active_from_worker();
+#ifndef S1_HOST_TEST
+        __sync_lock_release(&s_reconfig_busy);
+#else
+        s_reconfig_busy = 0u;
+#endif
+    } else {
+#ifndef S1_HOST_TEST
+        __sync_lock_release(&s_reconfig_busy);
+#else
+        s_reconfig_busy = 0u;
+#endif
+        lut_apply_all(1);
+    }
 
     if (s_api->ui_show_toast) {
         uint32_t p = 0u;
@@ -1128,21 +1265,31 @@ static int lut_batch_worker_body(void) {
 
     if (s_api->ui_set_progress)
         s_api->ui_set_progress(0, 0u, 0u, 0u, 0, 0);
-    if (s_lockout_key_h != S1_KEY_INVALID_HANDLE && s_api->key_unregister) {
-        (void)s_api->key_unregister(s_lockout_key_h);
-        s_lockout_key_h = S1_KEY_INVALID_HANDLE;
-    }
 #ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
 #endif
     s_batch_busy = 0u;
+#ifndef S1_HOST_TEST
+    /* One-shot post-expiry Menu dirty poke once UI timer advances >= 82 ticks (~1.06s > 77)
+     * so the 1-second completion Toast auto-clears from static Menu even with no key input! */
+    if (is_async && s_api->yield_ms) {
+        uint32_t t0 = *(const volatile uint32_t *)(uintptr_t)0x026D6E2Cu;
+        for (uint32_t w = 0u; w < 40u && !s_batch_busy; ++w) {
+            if ((int32_t)(*(const volatile uint32_t *)(uintptr_t)0x026D6E2Cu - t0) >= 82)
+                break;
+            s_api->yield_ms(50u);
+        }
+        if (!s_batch_busy)
+            *(volatile uint32_t *)(uintptr_t)0x026D22D8u = 1u;
+    }
+#endif
     return (fail_cnt == 0u) ? 0 : -1;
 }
 
 #ifndef S1_HOST_TEST
 static void lut_batch_worker_entry(uint32_t arg) {
     (void)arg;
-    (void)lut_batch_worker_body();
+    (void)lut_batch_worker_body(1);
 }
 
 /* Spawn batch cache builder on a dedicated background uITRON task (pri 212) so uiTSK
@@ -1156,6 +1303,7 @@ static int lut_batch_launch_async(void) {
     uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_MAX_TID;
     void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)S1_VA_RTOS_TCB_TBL;
     s1_rtos_cre_tsk_fn fn_cre = (s1_rtos_cre_tsk_fn)(uintptr_t)(S1_FW_RTOS_CRE_TSK | 1u);
+    s1_rtos_set_aff_fn fn_aff = (s1_rtos_set_aff_fn)(uintptr_t)(S1_FW_RTOS_SET_AFF | 1u);
     s1_rtos_sta_tsk_fn fn_sta = (s1_rtos_sta_tsk_fn)(uintptr_t)(S1_FW_RTOS_STA_TSK | 1u);
 
     uint32_t my_entry = (uint32_t)(uintptr_t)&lut_batch_worker_entry;
@@ -1201,6 +1349,13 @@ static int lut_batch_launch_async(void) {
 
     if (!s1_smp_tcb_is_dormant(s_batch_tcb, 1))
         return 0;
+    const volatile uint32_t *cur_ptr = (const volatile uint32_t *)(uintptr_t)S1_VA_TX_CUR_PTR;
+    uint32_t sib = (cur_core + 1u) % 3u;
+    if (cur_ptr[sib] >= 0x00130000u && cur_ptr[sib] < 0x16100000u) {
+        uint32_t want_aff = 1u << sib;
+        if (s_batch_aff != want_aff && fn_aff(s_batch_tid, want_aff) == 0)
+            s_batch_aff = want_aff;
+    }
     return (fn_sta(s_batch_tid, 1u) == 0) ? 1 : 0;
 }
 #endif
@@ -1217,21 +1372,8 @@ static int act_build_lut_cache(void *ctx) {
     s_reconfig_busy = 1u;
 #endif
 
-    /* Reject ALL physical keys, dials & buttons during batch cache generation! */
+    /* Reject user buttons/dials during batch cache generation (preserving hardware power switch!) */
     s_batch_busy = 1u;
-    if (s_api->key_register) {
-        S1KeyHookSpec lk = {
-            .key_id        = S1_KEY_ID_ANY,
-            .events        = S1_KEY_EV_PRESS | S1_KEY_EV_REPEAT | S1_KEY_EV_RELEASE | S1_KEY_EV_LONG_PRESS,
-            .scope         = S1_KEY_SCOPE_ALL,
-            .long_press_ms = 0u,
-            .priority      = 255u,
-            .reserved      = 0u,
-            .cb            = on_batch_key_lockout,
-            .ctx           = 0,
-        };
-        s_lockout_key_h = s_api->key_register(&lk);
-    }
 
     /* Rescan catalog if empty so newly inserted card LUTs are picked up automatically */
     if (s_cat_cnt == 0u)
@@ -1239,10 +1381,6 @@ static int act_build_lut_cache(void *ctx) {
 
     if (!s_mem || s_cat_cnt == 0u) {
         s_batch_busy = 0u;
-        if (s_lockout_key_h != S1_KEY_INVALID_HANDLE && s_api->key_unregister) {
-            (void)s_api->key_unregister(s_lockout_key_h);
-            s_lockout_key_h = S1_KEY_INVALID_HANDLE;
-        }
 #ifndef S1_HOST_TEST
         __sync_lock_release(&s_reconfig_busy);
 #else
@@ -1253,18 +1391,31 @@ static int act_build_lut_cache(void *ctx) {
         return 0;
     }
 
+    /* Pause Live View & drain CDU ON uiTSK BEFORE spawning s_batch_tid! */
+    s_comp_ready = 0u;
+    s_beef_ready = 0u;
+    sync_photo_active(0);
+    s1_lv_avio_sync(&s_lv, 0);
+    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+    s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
+
+    /* Pre-allocate Uncached 16 KiB dfs IO buffer on uiTSK before worker starts */
+    (void)get_dfs_io_buf(0);
+
     /* Show initial 0% Progress Bar Modal BEFORE returning to uiTSK! */
     const char *first_lbl = s_mem->catalog[0].title[0] ? s_mem->catalog[0].title : s_mem->catalog[0].fname;
     if (s_api->ui_set_progress) {
         s_api->ui_set_progress(1, 1u, (uint16_t)s_cat_cnt, 0u,
                                k_batch_title, first_lbl);
     }
+    if (s_api->ui_invalidate)
+        s_api->ui_invalidate();
 
 #ifndef S1_HOST_TEST
     if (lut_batch_launch_async())
         return 0; /* uiTSK returns immediately -> PB1 repaints live Progress Bar Modal! */
 #endif
-    return lut_batch_worker_body();
+    return lut_batch_worker_body(0);
 }
 
 static int act_rescan_luts(void *ctx) {
@@ -1619,6 +1770,23 @@ int plugin_init(const S1SdkApi *api) {
                            &s_hid_style_gate, (void **)&s_next_style_gate);
         (void)api->hook_bl(S1_SITE_LV_LUT_APPLY, (void *)hook_lv_lut_apply,
                            &s_hid_lv_apply, (void **)&s_next_lv_apply);
+    }
+
+    /* Register permanent batch key-lockout & uiTSK deferred sync hook (zero cross-thread register/unregister!).
+     * IMPORTANT: Do NOT include S1_KEY_EV_LONG_PRESS on S1_KEY_ID_ANY, otherwise s1_key would
+     * defer rising edges on every button across all screens! */
+    if (api->key_register) {
+        S1KeyHookSpec lk = {
+            .key_id        = S1_KEY_ID_ANY,
+            .events        = S1_KEY_EV_PRESS | S1_KEY_EV_REPEAT | S1_KEY_EV_RELEASE,
+            .scope         = S1_KEY_SCOPE_ALL,
+            .long_press_ms = 0u,
+            .priority      = 255u,
+            .reserved      = 0u,
+            .cb            = on_batch_key_hook,
+            .ctx           = 0,
+        };
+        (void)api->key_register(&lk);
     }
 
     /* Register SOOC JPEG Direct-YCbCr baker with Core Photo Pipeline Service */

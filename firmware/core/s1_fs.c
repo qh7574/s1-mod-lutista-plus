@@ -4,7 +4,7 @@
  *   - s1_fw_fs_parse_path (0x00558F22)
  *   - s1_fw_fs_find_first (0x0048F460) + s1_fw_fs_find_close (0x0048F54E)
  *   - s1_fw_fs_mkdir      (0x0055901C)
- *   - s1_fw_fs_file_exists(0x00558F88) / s1_fw_fs_dir_exists (0x00559066)
+ *   - s1_fw_fs_file_exists(0x00558F88) (note: stock 0x00559066 leaks extra=0; implemented safely here)
  *   - s1_fw_fs_unlink     (0x00558FF2)
  *   - s1_fw_vfs_seek64    (0x00554278) / s1_fw_vfs_size64 (0x005542FC)
  */
@@ -145,7 +145,6 @@ typedef int64_t  (*fw_vfs_size64_fn)(void *handle_28b);
 
 #define FW_FS_PARSE_PATH     ((fw_fs_parse_path_fn)(uintptr_t)(S1_FW_FS_PARSE_PATH | 1u))
 #define FW_FS_FILE_EXISTS    ((fw_fs_path_fn)(uintptr_t)(S1_FW_FS_FILE_EXISTS | 1u))
-#define FW_FS_DIR_EXISTS     ((fw_fs_path_fn)(uintptr_t)(S1_FW_FS_DIR_EXISTS | 1u))
 #define FW_FS_MKDIR          ((fw_fs_path_fn)(uintptr_t)(S1_FW_FS_MKDIR | 1u))
 #define FW_FS_UNLINK         ((fw_fs_path_fn)(uintptr_t)(S1_FW_FS_UNLINK | 1u))
 #define FW_FS_FIND_FIRST     ((fw_fs_find_first_fn)(uintptr_t)(S1_FW_FS_FIND_FIRST | 1u))
@@ -169,6 +168,7 @@ typedef struct {
 } S1DirBridge;
 
 static volatile uint32_t s_dir_busy = 0u;
+static uint8_t s_stat_raw128[128] __attribute__((aligned(8)));
 
 static uint32_t fs_rd32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
@@ -275,20 +275,59 @@ int s1_fs_dir_list(const char *dir_path, s1_dir_cb_fn cb, void *ctx) {
     return br.count;
 }
 
+int s1_fs_dir_exists(const char *dir_path) {
+    /* NOTE: NEVER call stock 0x00559066! Disassembly proves 0x00559066 passes
+     * out_extra=NULL to 0x0048F460 and extra=0 to 0x0048F54E, leaking a dfs/FAT
+     * find handle & drive semaphore every time the directory exists (deadlocking
+     * the camera after ~3-4 calls)! Passing &extra -> extra closes cleanly. */
+    if (!dir_path) return 0;
+    char clean[64];
+    uint32_t n = 0u;
+    while (dir_path[n] && n + 1u < sizeof(clean)) {
+        clean[n] = dir_path[n];
+        n++;
+    }
+    if (dir_path[n] != '\0') return 0;
+    while (n > 3u && (clean[n - 1u] == '\\' || clean[n - 1u] == '/')) n--;
+    clean[n] = '\0';
+    if (n == 3u && clean[1] == ':' && clean[2] == '\\') return 1;
+
+    if (__sync_lock_test_and_set(&s_dir_busy, 1u) != 0u)
+        return 0;
+
+    uint32_t drv = 0u, hnd = 0u, found = 0u, extra = 0u;
+    const char *rel = 0;
+    if (FW_FS_PARSE_PATH(clean, &drv, &rel) < 0) {
+        __sync_lock_release(&s_dir_busy);
+        return 0;
+    }
+
+    for (uint32_t i = 0u; i < sizeof(s_stat_raw128); ++i) s_stat_raw128[i] = 0u;
+    S1FwFindSpec spec;
+    spec.pattern   = rel;
+    spec.flags     = 3u;
+    spec.max_count = 1u;
+    spec.reserved  = 0u;
+    spec.cb        = 0;
+    spec.cb_ctx    = 0;
+
+    uint32_t rc = FW_FS_FIND_FIRST(drv, &spec, &hnd, s_stat_raw128, &found, 0, &extra);
+    (void)FW_FS_FIND_CLOSE(hnd, extra);
+    int is_dir = ((rc == 0u || rc == 0xA508u) && found != 0u &&
+                  (fs_rd32(s_stat_raw128 + 0x58u) & S1_FS_ATTR_DIR) != 0u) ? 1 : 0;
+    __sync_lock_release(&s_dir_busy);
+    return is_dir;
+}
+
 int s1_fs_mkdir(const char *dir_path) {
     if (!dir_path) return -1;
-    if (FW_FS_DIR_EXISTS(dir_path) != 0) return 0;
-    return (FW_FS_MKDIR(dir_path) == 0) ? 0 : -1;
+    if (FW_FS_MKDIR(dir_path) == 0) return 0;
+    return s1_fs_dir_exists(dir_path) ? 0 : -1;
 }
 
 int s1_fs_file_exists(const char *path) {
     if (!path) return 0;
     return (FW_FS_FILE_EXISTS(path) != 0) ? 1 : 0;
-}
-
-int s1_fs_dir_exists(const char *dir_path) {
-    if (!dir_path) return 0;
-    return (FW_FS_DIR_EXISTS(dir_path) != 0) ? 1 : 0;
 }
 
 int s1_fs_unlink(const char *path) {

@@ -986,10 +986,10 @@ static void render_progress_modal(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
                      "按键已锁定，请等待生成完成|Controls Locked - Please Wait");
 }
 
-static void render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
+static int render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     uint8_t kind = 0u;
     const char *msg = s1_ui_get_toast(&kind);
-    if (!msg || !msg[0]) return;
+    if (!msg || !msg[0]) return 0;
     uint8_t f_sub = (vp_h >= 900) ? 25u : 20u;
     int32_t tw = (vp_w * 4) / 5;
     int32_t th = (vp_h >= 900) ? 58 : 44;
@@ -1000,6 +1000,7 @@ static void render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     draw_rect(surf_h, tx, ty, tw, th, bg, VG_FILL_PATH);
     draw_rect(surf_h, tx, ty, tw, th, bd, VG_STROKE_PATH);
     draw_text_center(surf_h, tx + tw / 2, ty + th / 2, f_sub, COL_WHITE, msg);
+    return 1;
 }
 
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
@@ -1100,7 +1101,7 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     } else {
         if (st->mode == S1_UI_MODE_MENU) render_menu_panel(surf_h, vp_w, vp_h, st);
         else if (st->mode == S1_UI_MODE_FLOAT) render_two_row_float(surf_h, vp_w, vp_h, st);
-        render_toast(surf_h, vp_w, vp_h);
+        (void)render_toast(surf_h, vp_w, vp_h);
     }
     s_render_cnt++;
 

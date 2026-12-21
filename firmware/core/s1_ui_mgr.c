@@ -899,27 +899,46 @@ static uint32_t ui_now_tick_ms(void) {
 #endif
 }
 
+#define S1_RAM_MENU_DIRTY 0x026D22D8u /* Verified 03_program.bin @ 0x00584254 / 0x00584372 */
+
+static void ui_mark_menu_dirty_fast(void) {
+    s_ui.dirty = 1u;
+#ifndef S1_HOST_TEST
+    *(volatile uint32_t *)(uintptr_t)S1_RAM_MENU_DIRTY = 1u;
+#endif
+}
+
 void s1_ui_show_toast(const char *msg, uint8_t kind) {
     if (!msg) return;
-    s_toast.active = 1u;
-    s_toast.kind = kind;
-    /* Verified 0x026D6E2C = exact 1000 Hz RTOS_SYSTIM_MS -> 2500 ticks = 2.5 seconds */
-    s_toast.until_tick = ui_now_tick_ms() + 2500u;
     ui_str_copy(s_toast.msg, sizeof(s_toast.msg), msg);
-    s1_ui_invalidate();
+    s_toast.kind = kind;
+    /* Verified 0x026D6E2C = 77.16 Hz (~12.96 ms/tick) -> 77 ticks = 1.00 second */
+    s_toast.until_tick = ui_now_tick_ms() + 77u;
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    s_toast.active = 1u;
+    if (s_ui.mode == S1_UI_MODE_MENU)
+        ui_mark_menu_dirty_fast();
+    else
+        s1_ui_invalidate();
 }
 
 void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
                         const char *title, const char *detail) {
     if (!active) {
+        uint8_t was_active = s_prog.active;
         s_prog.active = 0u;
 #ifndef S1_HOST_TEST
         __asm__ volatile("dmb sy" ::: "memory");
 #endif
-        s1_ui_invalidate();
+        if (was_active)
+            ui_mark_menu_dirty_fast();
         return;
     }
     if (pct > 100u) pct = 100u;
+    int need_redraw = (!s_prog.active || s_prog.cur != cur || s_prog.total != total ||
+                       pct == 100u || pct >= (uint8_t)(s_prog.pct + 15u) || pct < s_prog.pct);
     s_prog.cur   = cur;
     s_prog.total = total;
     s_prog.pct   = pct;
@@ -929,7 +948,8 @@ void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
     __asm__ volatile("dmb sy" ::: "memory");
 #endif
     s_prog.active = 1u;
-    s1_ui_invalidate();
+    if (need_redraw)
+        ui_mark_menu_dirty_fast();
 }
 
 int s1_ui_get_progress(S1UiProgressState *out) {

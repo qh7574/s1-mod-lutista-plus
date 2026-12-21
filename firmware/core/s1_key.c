@@ -86,10 +86,19 @@ static void clear_key_in_pkt(uint32_t *pkt, uint16_t kid) {
     pkt[base + 3u] &= ~mask; /* rel  */
 }
 
+/* Exact bitmasks of mapped user buttons, dials, and joystick directions.
+ * Unmapped hardware switch bits in pkt[0..11] (ON/OFF power lever, mode dial,
+ * drive dial, AF/MF lever, lock switch, card-door switch) MUST NEVER be cleared! */
+#define S1_KEY_USER_MASK_B0 0x03F86FFFu
+#define S1_KEY_USER_MASK_B1 0x0000400Fu
+#define S1_KEY_USER_MASK_B2 0x0000001Fu
+
 static void clear_all_in_pkt(uint32_t *pkt) {
-    /* Preserve HALF/FULL shutter if caller passed them through; otherwise wipe all banks */
-    for (uint32_t i = 0u; i < 12u; ++i)
-        pkt[i] = 0u;
+    for (uint32_t j = 0u; j < 4u; ++j) {
+        pkt[0u + j] &= ~S1_KEY_USER_MASK_B0;
+        pkt[4u + j] &= ~S1_KEY_USER_MASK_B1;
+        pkt[8u + j] &= ~S1_KEY_USER_MASK_B2;
+    }
     pkt[19] = 0u;
     pkt[20] = 0u;
 }
