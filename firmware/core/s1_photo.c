@@ -1,0 +1,1154 @@
+/* Lutista+ (DC-S1 V2.40) Core Photo Processing Pipeline Service (s1_photo.c).
+ *
+ * 100% statically verified against DC-S1 V2.40 (MC892) 03_program.bin & 02_loader3.bin:
+ *   1. CDU JPEG Encoder inline prologue hook @ 0x005E00E0 (%4==0, 4B stmdb):
+ *      intercepts all 4 callers (Path A 0x59d7fe/822, Path B 0x65e054/07a) atomically.
+ *   2. Still-DAG builder post-hooks @ 0x0025B18C / 0x0025B158 / 0x0025B178 (%4==0 BL):
+ *      serializes Resizer (kind==1) before CDU (kind==4/5) on shared Main YUV
+ *      (stage stride 0x110, +0x0C dep_mask, +0x10 kind, +0xFC src_desc, desc+0x08 y_addr),
+ *      runs stable Kahn topological sort (enforcing single-pass forward-scan bit < i),
+ *      and remaps ONLY verified ctx->cfg stage-index slots 0x1D8..0x1F0 (never 0x1F4!).
+ *   3. Official MC892 MMU table (0x00D18358 & 02_loader3.bin):
+ *      - Bank 0 DMA 0x82000000..0x960FFFFF -> Cached   CPU VA (addr - 0x80000000)
+ *      - Bank 1 DMA 0x96100000..0xEFFFFFFF -> Uncached CPU VA (addr - 0x80000000)
+ *      - Bank 2 DMA 0x02000000..0x7FFFFFFF -> Uncached CPU VA (addr + 0x80000000)
+ *        (excluding 0x70000000..0x7FFFFFFF device MMIO!)
+ *   4. Fair RTOS-yielding ticket lock (dly_tsk @ 0x004CBAB4) + 8-slot cross-channel LRU
+ *      exact-once pass planner (rate-control decimated estimate + remainder + MCU-8 clamp).
+ */
+#include <stdint.h>
+#include "s1_photo_abi.h"
+#include "s1_fw_syms.h"
+#include "s1_hook.h"
+
+#define S1_CDU_PREV_SLOTS           8u
+#define S1_CDU_MAX_STRIDE           65408u
+#define S1_DAG_MAX_STAGES           32u
+#define S1_CDU_REGULAR_MAX_W        8192u
+#define S1_CDU_REGULAR_MAX_H        6144u
+#define S1_CDU_REGULAR_PLANE_BYTES  (64u * 1024u * 1024u)
+#define S1_CDU_HIGHRES_EST_STEP     3u
+
+typedef uint32_t (*s1_cdu_enc_fn)(void *param);
+typedef void     (*s1_dag_build_fn)(void *ctx, uint32_t *out_count);
+typedef int32_t  (*s1_fw_dly_tsk_fn)(uint32_t ms);
+
+static inline void photo_dmb(void) {
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+}
+
+static inline void photo_dsb(void) {
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
+
+static inline void photo_cpu_yield(void) {
+#ifndef S1_HOST_TEST
+    __asm__ volatile("yield" ::: "memory");
+#endif
+}
+
+static inline uint32_t photo_rd_u32le(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static inline uint32_t photo_atomic_fetch_add(volatile uint32_t *p, uint32_t v) {
+#ifndef S1_HOST_TEST
+    return __sync_fetch_and_add(p, v);
+#else
+    uint32_t old = *p;
+    *p = old + v;
+    return old;
+#endif
+}
+
+void s1_photo_yield_ms(uint32_t ms) {
+#ifdef S1_HOST_TEST
+    (void)ms;
+#else
+    if (ms == 0u) {
+        photo_cpu_yield();
+        return;
+    }
+    ((s1_fw_dly_tsk_fn)(uintptr_t)(S1_FW_RTOS_DLY_TSK | 1u))(ms);
+#endif
+}
+
+/* --- Fair RTOS-Yielding Ticket Lock (CH0 / CH1 CDU Tasks) --- */
+typedef struct {
+    volatile uint32_t next;
+    volatile uint32_t now;
+} S1CduLock;
+
+static void cdu_lock_acquire(S1CduLock *lk) {
+    uint32_t my_ticket = photo_atomic_fetch_add(&lk->next, 1u);
+    uint32_t spins = 0u;
+    while (lk->now != my_ticket) {
+        if (++spins < 1024u) {
+            photo_cpu_yield();
+        } else {
+            s1_photo_yield_ms(1u);
+            spins = 0u;
+        }
+    }
+    photo_dmb();
+}
+
+static void cdu_lock_release(S1CduLock *lk) {
+    photo_dmb();
+    lk->now = lk->now + 1u;
+    photo_dsb();
+}
+
+/* --- Still-Pipeline Hardware Stage DAG Serialization (DC-S1 V2.40, 0x110B Stages) --- */
+
+static uint32_t dag_add_edges(uint32_t *dep_arr, const uint8_t *kind_arr,
+                              const uint32_t *y_arr, uint32_t count) {
+    if (!dep_arr || !kind_arr || !y_arr || count < 2u || count > S1_DAG_MAX_STAGES)
+        return 0u;
+
+    uint32_t added = 0u;
+    for (uint32_t e = 0u; e < count; ++e) {
+        if ((kind_arr[e] != 4u && kind_arr[e] != 5u) || y_arr[e] == 0u)
+            continue;
+        for (uint32_t r = 0u; r < count; ++r) {
+            if (r == e || kind_arr[r] != 1u || y_arr[r] != y_arr[e])
+                continue;
+            if ((dep_arr[e] & (1u << r)) != 0u)
+                continue;
+            /* Transitive reachability from r to guarantee cycle-free edge (e <- r) */
+            uint32_t reach = dep_arr[r];
+            for (uint32_t iter = 0u; iter < count; ++iter) {
+                uint32_t prev = reach;
+                for (uint32_t k = 0u; k < count; ++k) {
+                    if ((reach & (1u << k)) != 0u)
+                        reach |= dep_arr[k];
+                }
+                if (reach == prev)
+                    break;
+            }
+            if ((reach & (1u << e)) != 0u)
+                continue;
+            dep_arr[e] |= (1u << r);
+            added++;
+        }
+    }
+    return added;
+}
+
+/* Stable Kahn topological sort enforcing single-pass forward-scan invariant (bit b < i).
+ * Returns: 0 = cyclic/invalid, 1 = reordered, 2 = already strictly ordered. */
+static int dag_topo_order(uint32_t *dep_arr, uint32_t count,
+                          uint8_t out_new_to_old[S1_DAG_MAX_STAGES],
+                          uint8_t out_old_to_new[S1_DAG_MAX_STAGES]) {
+    if (!dep_arr || !out_new_to_old || !out_old_to_new ||
+        count < 1u || count > S1_DAG_MAX_STAGES)
+        return 0;
+
+    int already_ok = 1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        uint32_t allowed = (i == 0u) ? 0u : ((1u << i) - 1u);
+        if ((dep_arr[i] & ~allowed) != 0u) {
+            already_ok = 0;
+            break;
+        }
+    }
+    if (already_ok) {
+        for (uint32_t i = 0u; i < count; ++i) {
+            out_new_to_old[i] = (uint8_t)i;
+            out_old_to_new[i] = (uint8_t)i;
+        }
+        return 2;
+    }
+
+    uint32_t valid_mask = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    uint32_t placed = 0u;
+    for (uint32_t new_i = 0u; new_i < count; ++new_i) {
+        int32_t pick = -1;
+        for (uint32_t u = 0u; u < count; ++u) {
+            if ((placed & (1u << u)) != 0u)
+                continue;
+            if (((dep_arr[u] & valid_mask) & ~placed) == 0u) {
+                pick = (int32_t)u;
+                break;
+            }
+        }
+        if (pick < 0)
+            return 0;
+        out_new_to_old[new_i] = (uint8_t)pick;
+        out_old_to_new[pick]  = (uint8_t)new_i;
+        placed |= (1u << (uint32_t)pick);
+    }
+
+    uint32_t new_dep[S1_DAG_MAX_STAGES];
+    for (uint32_t new_i = 0u; new_i < count; ++new_i) {
+        uint32_t old_m = dep_arr[out_new_to_old[new_i]];
+        uint32_t remapped = old_m & ~valid_mask;
+        for (uint32_t b = 0u; b < count; ++b) {
+            if ((old_m & (1u << b)) != 0u)
+                remapped |= (1u << out_old_to_new[b]);
+        }
+        new_dep[new_i] = remapped;
+    }
+    for (uint32_t i = 0u; i < count; ++i)
+        dep_arr[i] = new_dep[i];
+    return 1;
+}
+
+static uint32_t dag_serialize_cdu(void *ctx, uint32_t *out_count) {
+    if (!ctx || !out_count)
+        return 0u;
+    uint32_t count = *out_count;
+    if (count < 2u || count > S1_DAG_MAX_STAGES)
+        return 0u;
+
+#ifdef S1_HOST_TEST
+    uint8_t *stages = *(uint8_t **)((uint8_t *)ctx + 0x14u);
+    uint8_t *cfg    = *(uint8_t **)((uint8_t *)ctx + 0x24u);
+    if (!stages) return 0u;
+#else
+    uint32_t stages_va = photo_rd_u32le((const uint8_t *)ctx + 0x14u);
+    if (stages_va < 0x00130000u || (stages_va & 3u) != 0u)
+        return 0u;
+    uint8_t *stages = (uint8_t *)(uintptr_t)stages_va;
+    uint32_t cfg_va = photo_rd_u32le((const uint8_t *)ctx + 0x24u);
+    uint8_t *cfg    = (cfg_va >= 0x00130000u && (cfg_va & 3u) == 0u) ? (uint8_t *)(uintptr_t)cfg_va : 0;
+#endif
+
+    uint8_t  kind_arr[S1_DAG_MAX_STAGES];
+    uint32_t y_arr[S1_DAG_MAX_STAGES];
+    uint32_t dep_arr[S1_DAG_MAX_STAGES];
+
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint8_t *st = stages + i * S1_DAG_STAGE_STRIDE;
+        dep_arr[i] = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_DEP);
+        uint32_t k = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_KIND);
+        kind_arr[i] = (k <= 255u) ? (uint8_t)k : 0xFFu;
+        uint32_t y = 0u;
+        if (k == 1u || k == 4u || k == 5u) {
+#ifdef S1_HOST_TEST
+            const uint8_t *desc = *(const uint8_t *const *)(const void *)(st + S1_DAG_OFF_SRC_DESC);
+            if (desc && *(const uint32_t *)(const void *)desc != 0u)
+                y = *(const uint32_t *)(const void *)(desc + 0x08u);
+#else
+            uint32_t desc_va = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_SRC_DESC);
+            if (desc_va >= 0x00130000u && (desc_va & 3u) == 0u) {
+                if (*(const uint32_t *)(uintptr_t)desc_va != 0u)
+                    y = *(const uint32_t *)(uintptr_t)(desc_va + 0x08u);
+            }
+#endif
+        }
+        y_arr[i] = y;
+    }
+
+    uint32_t added = dag_add_edges(dep_arr, kind_arr, y_arr, count);
+    if (added == 0u)
+        return 0u;
+
+    uint8_t new_to_old[S1_DAG_MAX_STAGES];
+    uint8_t old_to_new[S1_DAG_MAX_STAGES];
+    int ord = dag_topo_order(dep_arr, count, new_to_old, old_to_new);
+    if (ord == 0)
+        return 0u;
+
+    if (ord == 2) {
+        for (uint32_t e = 0u; e < count; ++e) {
+            if (kind_arr[e] == 4u || kind_arr[e] == 5u)
+                *(uint32_t *)(void *)(stages + e * S1_DAG_STAGE_STRIDE + S1_DAG_OFF_DEP) = dep_arr[e];
+        }
+        return added;
+    }
+
+    /* Zero-extra-stack in-place word-wise cycle permutation of 0x110-byte stages */
+    uint32_t visited = 0u;
+    for (uint32_t start = 0u; start < count; ++start) {
+        if ((visited & (1u << start)) != 0u) continue;
+        if ((uint32_t)new_to_old[start] == start) {
+            visited |= (1u << start);
+            continue;
+        }
+        for (uint32_t w = 0u; w < (S1_DAG_STAGE_STRIDE / 4u); ++w) {
+            uint32_t cur = start;
+            uint32_t saved = ((uint32_t *)(void *)(stages + cur * S1_DAG_STAGE_STRIDE))[w];
+            for (;;) {
+                uint32_t src = (uint32_t)new_to_old[cur];
+                if (src == start) {
+                    ((uint32_t *)(void *)(stages + cur * S1_DAG_STAGE_STRIDE))[w] = saved;
+                    break;
+                }
+                ((uint32_t *)(void *)(stages + cur * S1_DAG_STAGE_STRIDE))[w] =
+                    ((uint32_t *)(void *)(stages + src * S1_DAG_STAGE_STRIDE))[w];
+                cur = src;
+            }
+        }
+        uint32_t cur = start;
+        do {
+            visited |= (1u << cur);
+            cur = (uint32_t)new_to_old[cur];
+        } while (cur != start);
+    }
+
+    for (uint32_t i = 0u; i < count; ++i)
+        *(uint32_t *)(void *)(stages + i * S1_DAG_STAGE_STRIDE + S1_DAG_OFF_DEP) = dep_arr[i];
+
+    /* Remap ONLY verified DC-S1 V2.40 ctx->cfg stage-index slots 0x1D8..0x1F0 (never 0x1F4 flags!) */
+    if (cfg) {
+        for (uint32_t off = S1_DAG_CFG_IDX_LO; off <= S1_DAG_CFG_IDX_HI; off += 4u) {
+            uint32_t old_idx = *(const uint32_t *)(const void *)(cfg + off);
+            if (old_idx < count && (uint32_t)old_to_new[old_idx] != old_idx)
+                *(uint32_t *)(void *)(cfg + off) = (uint32_t)old_to_new[old_idx];
+        }
+    }
+    return added;
+}
+
+/* --- Verified DC-S1 V2.40 MC892 MMU DMA Address -> CPU VA Translation (0x00D18358) --- */
+
+static uint32_t s1_cdu_addr_to_cpu_va_limit(uint32_t dma_addr, uint32_t bytes,
+                                            uint32_t max_bytes, int *out_cached) {
+    if (out_cached) *out_cached = 0;
+    if (bytes == 0u || bytes > max_bytes || (dma_addr & 31u) != 0u)
+        return 0u;
+
+    /* Entry [1] of 0x00D18358: DMA 0x80000000..0x960FFFFF -> Cached CPU VA 0x00000000..0x160FFFFF.
+     * Exclude low OS/firmware/postboot region < 0x82000000 (CPU VA < 0x02000000). */
+    if (dma_addr >= 0x82000000u && dma_addr < 0x96100000u &&
+        dma_addr <= 0x96100000u - bytes) {
+        if (out_cached) *out_cached = 1;
+        return dma_addr - 0x80000000u;
+    }
+
+    /* Entry [2] of 0x00D18358: DMA 0x96100000..0xEFFFFFFF -> Uncached CPU VA 0x16100000..0x6FFFFFFF */
+    if (dma_addr >= 0x96100000u && dma_addr < 0xF0000000u &&
+        dma_addr <= 0xF0000000u - bytes) {
+        if (out_cached) *out_cached = 0;
+        return dma_addr - 0x80000000u;
+    }
+
+    /* Entry [0] of 0x00D18358: DMA 0x00000000..0x7FFFFFFF -> Uncached CPU VA 0x80000000..0xFFFFFFFF.
+     * Exclude < 0x02000000 (low OS) and 0x70000000..0x7FFFFFFF (SoC device MMIO). */
+    if (dma_addr >= 0x02000000u && dma_addr < 0x70000000u &&
+        dma_addr <= 0x70000000u - bytes) {
+        if (out_cached) *out_cached = 0;
+        return dma_addr + 0x80000000u;
+    }
+    return 0u;
+}
+
+/* --- CDU Raw Parameter Decoding, High-Res Match & MCU-8 Tight-Pack Clamp --- */
+
+typedef struct {
+    uint32_t ch;
+    uint32_t y_addr;
+    uint32_t c_addr;
+    uint32_t w;
+    uint32_t h;
+    uint32_t y_stride;
+    uint32_t c_stride;
+    uint32_t packed;
+    uint32_t fmt_44;
+    uint32_t fmt_48;
+    uint32_t dual_4c;
+    uint32_t size_limit;
+    uint32_t max_bytes;
+    uint32_t nat_stride;
+    uint32_t est_k;
+    uint8_t  hw_is_est;
+    uint8_t  decimated;
+    uint8_t  is_est;
+    uint8_t  is_nv16;
+    uint8_t  hires_step;
+    uint16_t hires_height;
+} S1CduRawInfo;
+
+typedef struct {
+    S1CduRawInfo raw;
+    uint32_t y_va;
+    uint32_t c_va;
+    uint32_t bake_h;
+    uint32_t c_h;
+    uint32_t row_span;
+    uint32_t y_bytes;
+    uint32_t c_bytes;
+    int      y_cached;
+    int      c_cached;
+} S1CduFrame;
+
+typedef struct {
+    uint16_t width;
+    uint16_t height;
+    uint16_t pitch;
+} S1CduHighresLayout;
+
+static const S1CduHighresLayout s_highres_layouts[] = {
+    { 12000u, 8000u, 14592u }, /* 3:2 XL 96MP */
+    {  8000u, 8000u, 10496u }, /* 1:1 XL */
+    { 10656u, 8000u, 14592u }, /* 4:3 XL */
+    { 12000u, 6736u, 14592u }, /* 16:9 XL */
+    {  7552u, 5662u, 10496u }, /* 4:3 LL */
+    {  7552u, 5664u, 10496u }, /* 4:3 LL nominal */
+    {  8496u, 4784u, 10496u }, /* 16:9 LL */
+    {  5664u, 5664u,  6400u }, /* 1:1 LL */
+};
+
+static void cdu_decode_raw(const void *param, S1CduRawInfo *out, int allow_highres) {
+    const uint8_t *p = (const uint8_t *)param;
+    out->ch         = photo_rd_u32le(p + 0x00u);
+    out->y_addr     = photo_rd_u32le(p + 0x04u);
+    out->c_addr     = photo_rd_u32le(p + 0x08u);
+    out->w          = photo_rd_u32le(p + 0x20u);
+    out->h          = photo_rd_u32le(p + 0x24u);
+    out->y_stride   = (photo_rd_u32le(p + 0x28u) + 127u) & ~127u;
+    out->c_stride   = (photo_rd_u32le(p + 0x2Cu) + 127u) & ~127u;
+    out->packed     = photo_rd_u32le(p + 0x3Cu);
+    out->fmt_44     = photo_rd_u32le(p + 0x44u);
+    out->fmt_48     = photo_rd_u32le(p + 0x48u);
+    out->dual_4c    = photo_rd_u32le(p + 0x4Cu);
+    out->size_limit = photo_rd_u32le(p + 0x58u);
+    out->max_bytes  = photo_rd_u32le(p + 0x74u);
+
+    /* Verified 03_program.bin @ 0x0059D0EA: ONLY param+0x74 == 0xFFFFFFFF marks HW estimate */
+    out->hw_is_est    = (uint8_t)(out->max_bytes == 0xFFFFFFFFu ? 1u : 0u);
+    out->is_nv16      = (uint8_t)(out->fmt_48 != 0u ? 1u : 0u);
+    out->hires_step   = 0u;
+    out->hires_height = 0u;
+    out->nat_stride   = (out->w + 127u) & ~127u;
+
+    if (allow_highres && out->ch <= 1u && out->packed == 0u &&
+        out->fmt_44 == 1u && out->fmt_48 == 1u && out->dual_4c == 0u &&
+        out->y_stride == out->c_stride) {
+        uint32_t step = out->hw_is_est ? S1_CDU_HIGHRES_EST_STEP : 1u;
+        for (uint32_t i = 0u; i < sizeof(s_highres_layouts) / sizeof(s_highres_layouts[0]); ++i) {
+            const S1CduHighresLayout *l = &s_highres_layouts[i];
+            if (out->w != l->width || out->y_stride != (uint32_t)l->pitch * step)
+                continue;
+            if (out->hw_is_est) {
+                uint32_t est_rows = (uint32_t)l->height / step;
+                if (out->h != ((est_rows + 7u) & ~7u) && out->h != (est_rows & ~7u))
+                    continue;
+            } else if (out->h != l->height) {
+                continue;
+            }
+            out->hires_step   = (uint8_t)step;
+            out->hires_height = l->height;
+            out->nat_stride   = l->pitch;
+            break;
+        }
+    }
+
+    out->decimated = (uint8_t)((out->nat_stride > 0u &&
+                                out->y_stride >= 2u * out->nat_stride &&
+                                out->c_stride >= 2u * out->nat_stride) ? 1u : 0u);
+    out->is_est = (uint8_t)((out->hw_is_est || out->decimated) ? 1u : 0u);
+    out->est_k  = 1u;
+    if (out->decimated && (out->y_stride % out->nat_stride) == 0u) {
+        uint32_t q = out->y_stride / out->nat_stride;
+        if (q >= 2u && q <= 8u && out->c_stride == q * out->nat_stride)
+            out->est_k = q;
+    }
+}
+
+static int cdu_validate_and_map(const S1CduRawInfo *raw, uint32_t min_w, uint32_t min_h,
+                                int allow_highres, S1CduFrame *out) {
+    uint8_t *od = (uint8_t *)&out->raw;
+    const uint8_t *os = (const uint8_t *)raw;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(out->raw); ++i) od[i] = os[i];
+    out->y_va     = 0u;
+    out->c_va     = 0u;
+    out->bake_h   = 0u;
+    out->c_h      = 0u;
+    out->row_span = 0u;
+    out->y_bytes  = 0u;
+    out->c_bytes  = 0u;
+    out->y_cached = 0;
+    out->c_cached = 0;
+
+    int hires = allow_highres && raw->hires_step != 0u;
+    uint32_t max_regular_h = S1_CDU_REGULAR_MAX_H;
+    if (!hires && raw->decimated && raw->est_k > 1u)
+        max_regular_h = ((max_regular_h / raw->est_k) + 7u) & ~7u;
+    if (raw->packed != 0u || raw->w < min_w || (raw->w & 1u) || raw->h < min_h ||
+        (!hires && (raw->w > S1_CDU_REGULAR_MAX_W || raw->h > max_regular_h)) ||
+        (!raw->is_nv16 && (raw->h & 1u)) ||
+        raw->y_stride < raw->w || raw->y_stride > S1_CDU_MAX_STRIDE ||
+        raw->c_stride < raw->w || raw->c_stride > S1_CDU_MAX_STRIDE) {
+        return 3; /* ERR_GEOM */
+    }
+
+    uint32_t bake_h = raw->h;
+    if (hires && raw->decimated) {
+        uint32_t rows = ((uint32_t)raw->hires_height + raw->hires_step - 1u) / raw->hires_step;
+        if (bake_h > rows) bake_h = rows;
+    }
+    uint32_t c_h      = raw->is_nv16 ? bake_h : (bake_h >> 1);
+    uint32_t row_span = (raw->w + 31u) & ~31u;
+    uint32_t y_bytes  = (bake_h - 1u) * raw->y_stride + row_span;
+    uint32_t c_bytes  = (c_h - 1u) * raw->c_stride + row_span;
+
+    int y_cached = 0, c_cached = 0;
+    uint32_t y_va, c_va;
+    uint32_t full_bytes = 0u;
+    if (hires) {
+        full_bytes = ((uint32_t)raw->hires_height - 1u) * raw->nat_stride + row_span;
+        y_va = s1_cdu_addr_to_cpu_va_limit(raw->y_addr, full_bytes, full_bytes, &y_cached);
+        c_va = s1_cdu_addr_to_cpu_va_limit(raw->c_addr, full_bytes, full_bytes, &c_cached);
+    } else {
+        y_va = s1_cdu_addr_to_cpu_va_limit(raw->y_addr, y_bytes, S1_CDU_REGULAR_PLANE_BYTES, &y_cached);
+        c_va = s1_cdu_addr_to_cpu_va_limit(raw->c_addr, c_bytes, S1_CDU_REGULAR_PLANE_BYTES, &c_cached);
+    }
+
+    /* MCU-8 tight-pack clamp if decimated Pass 1 rounded height UP into adjacent C plane */
+    if (!hires && y_va != 0u && c_va != 0u && raw->decimated && raw->is_nv16 &&
+        y_va < c_va && y_va + y_bytes > c_va && c_va > y_va + row_span) {
+        uint32_t max_rows = ((c_va - y_va - row_span) / raw->y_stride) + 1u;
+        if (max_rows < bake_h && max_rows >= min_h && (bake_h - max_rows) <= 16u) {
+            bake_h  = max_rows;
+            c_h     = bake_h;
+            y_bytes = (bake_h - 1u) * raw->y_stride + row_span;
+            c_bytes = (c_h - 1u) * raw->c_stride + row_span;
+        }
+    }
+
+    out->y_va     = y_va;
+    out->c_va     = c_va;
+    out->bake_h   = bake_h;
+    out->c_h      = c_h;
+    out->row_span = row_span;
+    out->y_bytes  = y_bytes;
+    out->c_bytes  = c_bytes;
+    out->y_cached = y_cached;
+    out->c_cached = c_cached;
+
+    uint32_t y_span = hires ? full_bytes : y_bytes;
+    uint32_t c_span = hires ? full_bytes : c_bytes;
+    if (y_va == 0u || c_va == 0u ||
+        (y_va <= c_va ? (c_va - y_va) < y_span : (y_va - c_va) < c_span)) {
+        return 4; /* ERR_ADDR */
+    }
+    return 0;
+}
+
+/* --- 8-Slot Cross-Channel LRU Exact-Once Pass Planner --- */
+
+static uint32_t cdu_decimation_step(uint32_t coarse_ys, uint32_t coarse_cs, uint32_t coarse_h,
+                                    uint32_t fine_ys, uint32_t fine_cs, uint32_t fine_h) {
+    if (fine_ys == 0u || fine_cs == 0u || (coarse_ys % fine_ys) != 0u)
+        return 0u;
+    uint32_t k = coarse_ys / fine_ys;
+    if (k < 2u || k > 8u || coarse_cs != k * fine_cs)
+        return 0u;
+    uint32_t base_h = fine_h / k;
+    uint32_t lo_h   = (base_h > 16u) ? (base_h - 16u) : 1u;
+    uint32_t hi_h   = ((fine_h + k - 1u) / k) + 16u;
+    if (coarse_h < lo_h || coarse_h > hi_h)
+        return 0u;
+    return k;
+}
+
+#ifndef S1_HOST_TEST
+static inline void photo_dcache_clean_inv_line(uint32_t va) {
+    __asm__ volatile("mcr p15, 0, %0, c7, c14, 1" :: "r"(va & ~63u) : "memory");
+}
+
+static uint32_t cdu_sample_row0_fp(const S1CduFrame *fr, int do_inv) {
+    uint32_t max_off = (fr->raw.w >= 4u) ? ((fr->raw.w - 4u) & ~3u) : 0u;
+    if (do_inv && (fr->y_cached || fr->c_cached)) {
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t off = ((max_off * i) / 3u) & ~3u;
+            if (fr->y_cached) photo_dcache_clean_inv_line(fr->y_va + off);
+            if (fr->c_cached) photo_dcache_clean_inv_line(fr->c_va + off);
+        }
+        photo_dsb();
+    }
+    uint32_t h = 0x811C9DC5u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint32_t off = ((max_off * i) / 3u) & ~3u;
+        h = (h ^ *(const volatile uint32_t *)(uintptr_t)(fr->y_va + off)) * 0x01000193u;
+        h = (h ^ *(const volatile uint32_t *)(uintptr_t)(fr->c_va + off)) * 0x01000193u;
+    }
+    return h;
+}
+#endif
+
+typedef struct {
+    uint32_t y_va;
+    uint32_t c_va;
+    uint32_t w;
+    uint32_t h;
+    uint32_t baked_h;
+    uint32_t ys;
+    uint32_t cs;
+    uint32_t row0_fp;
+    uint32_t cfg_gen;
+    uint32_t seq;
+    uint8_t  is_est;
+    uint8_t  baked_step;
+    uint8_t  pad[2];
+} S1CduPrevState;
+
+typedef struct {
+    S1CduPrevState slots[S1_CDU_PREV_SLOTS];
+    uint32_t       seq;
+} S1CduTracker;
+
+typedef enum {
+    S1_CDU_ACT_SKIP_DUP       = 0,
+    S1_CDU_ACT_SKIP_EST       = 1,
+    S1_CDU_ACT_BAKE_FULL      = 2,
+    S1_CDU_ACT_BAKE_EST       = 3,
+    S1_CDU_ACT_BAKE_REMAINDER = 4,
+} S1CduAction;
+
+typedef struct {
+    S1CduAction  action;
+    int32_t      matched_slot;
+    uint32_t     skip_step;
+    uint32_t     est_k;
+    uint32_t     phys_h;
+    uint32_t     slice_count;
+    S1PhotoSlice slices[S1_PHOTO_MAX_SLICES];
+} S1CduPlan;
+
+static S1CduPrevState *cdu_alloc_slot(S1CduTracker *tr, uint32_t y_va, uint32_t c_va) {
+    S1CduPrevState *empty  = 0;
+    S1CduPrevState *oldest = &tr->slots[0];
+    for (uint32_t i = 0u; i < S1_CDU_PREV_SLOTS; ++i) {
+        S1CduPrevState *ps = &tr->slots[i];
+        if (ps->y_va == y_va && ps->c_va == c_va) return ps;
+        if (ps->y_va == 0u && !empty) empty = ps;
+        if (ps->y_va != 0u && (int32_t)(ps->seq - oldest->seq) < 0) oldest = ps;
+    }
+    return empty ? empty : oldest;
+}
+
+#ifdef S1_HOST_TEST
+static s1_photo_host_fp_fn s_host_fp_cb  = 0;
+static void               *s_host_fp_ctx = 0;
+#endif
+
+static uint32_t get_row0_fp(const S1CduFrame *fr, int do_inv) {
+#ifdef S1_HOST_TEST
+    if (s_host_fp_cb) return s_host_fp_cb(s_host_fp_ctx, do_inv);
+    (void)fr; (void)do_inv;
+    return 0u;
+#else
+    return cdu_sample_row0_fp(fr, do_inv);
+#endif
+}
+
+static void cdu_plan_pass(S1CduTracker *tr, const S1CduFrame *fr, uint32_t cfg_gen,
+                          int allow_decimated_nv16, S1CduPlan *plan) {
+    plan->action       = S1_CDU_ACT_BAKE_FULL;
+    plan->matched_slot = -1;
+    plan->skip_step    = 0u;
+    plan->est_k        = fr->raw.est_k;
+    plan->phys_h       = fr->raw.h;
+    plan->slice_count  = 0u;
+
+    uint32_t skip_step    = 0u;
+    uint32_t prev_baked_h = 0u;
+    int32_t  matched_slot = -1;
+
+    for (uint32_t m = 0u; m < S1_CDU_PREV_SLOTS; ++m) {
+        S1CduPrevState *ps = &tr->slots[m];
+        if (ps->y_va == 0u || fr->y_va != ps->y_va || fr->c_va != ps->c_va || fr->raw.w != ps->w)
+            continue;
+        if (fr->raw.hw_is_est && !ps->is_est) {
+            ps->y_va = 0u;
+            break;
+        }
+        if (ps->cfg_gen != cfg_gen) {
+            ps->y_va = 0u;
+            break;
+        }
+        if (get_row0_fp(fr, 1) != ps->row0_fp) {
+            ps->y_va = 0u;
+            break;
+        }
+        if (fr->raw.h == ps->h && fr->raw.y_stride == ps->ys && fr->raw.c_stride == ps->cs) {
+            if (!fr->raw.is_est) {
+                ps->is_est = 0u;
+                if (!fr->raw.decimated) ps->baked_step = 1u;
+            }
+            ps->seq = ++tr->seq;
+            plan->action = S1_CDU_ACT_SKIP_DUP;
+            return;
+        }
+        if (!fr->raw.hw_is_est && ps->baked_step == 1u && !ps->is_est &&
+            cdu_decimation_step(fr->raw.y_stride, fr->raw.c_stride, fr->raw.h,
+                                ps->ys, ps->cs, ps->h) != 0u) {
+            ps->seq = ++tr->seq;
+            plan->action = S1_CDU_ACT_SKIP_DUP;
+            return;
+        }
+        if (fr->raw.is_nv16 && !fr->raw.decimated && ps->baked_step > 1u) {
+            uint32_t k = cdu_decimation_step(ps->ys, ps->cs, ps->h,
+                                             fr->raw.y_stride, fr->raw.c_stride, fr->raw.h);
+            if (k > 1u) {
+                skip_step    = k;
+                prev_baked_h = ps->baked_h;
+                matched_slot = (int32_t)m;
+                break;
+            }
+        }
+        if (fr->raw.decimated && ps->baked_step > 1u) {
+            ps->seq = ++tr->seq;
+            plan->action = S1_CDU_ACT_SKIP_EST;
+            return;
+        }
+        break;
+    }
+
+    if (fr->raw.decimated && (!fr->raw.is_nv16 || !allow_decimated_nv16 || fr->raw.est_k < 2u)) {
+        plan->action = S1_CDU_ACT_SKIP_EST;
+        return;
+    }
+
+    if (fr->raw.is_nv16 && skip_step > 1u) {
+        plan->action       = S1_CDU_ACT_BAKE_REMAINDER;
+        plan->matched_slot = matched_slot;
+        plan->skip_step    = skip_step;
+        plan->phys_h       = fr->bake_h;
+        uint32_t sc = 0u;
+
+        for (uint32_t ph = 1u; ph < skip_step && ph < fr->bake_h && sc < S1_PHOTO_MAX_SLICES; ++ph) {
+            S1PhotoSlice *sl = &plan->slices[sc++];
+            sl->y_va      = fr->y_va + ph * fr->raw.y_stride;
+            sl->c_va      = fr->c_va + ph * fr->raw.c_stride;
+            sl->h         = (fr->bake_h - ph + skip_step - 1u) / skip_step;
+            sl->ys        = fr->raw.y_stride * skip_step;
+            sl->cs        = fr->raw.c_stride * skip_step;
+            sl->dith_mul  = skip_step & 1u;
+            sl->dith_add  = ph & 1u;
+            sl->phys_row0 = ph;
+            sl->phys_step = skip_step;
+        }
+
+        uint32_t ph0_total = (fr->bake_h + skip_step - 1u) / skip_step;
+        if (prev_baked_h < ph0_total && sc < S1_PHOTO_MAX_SLICES) {
+            uint32_t r_phys0 = prev_baked_h * skip_step;
+            S1PhotoSlice *sl = &plan->slices[sc++];
+            sl->y_va      = fr->y_va + r_phys0 * fr->raw.y_stride;
+            sl->c_va      = fr->c_va + r_phys0 * fr->raw.c_stride;
+            sl->h         = ph0_total - prev_baked_h;
+            sl->ys        = fr->raw.y_stride * skip_step;
+            sl->cs        = fr->raw.c_stride * skip_step;
+            sl->dith_mul  = skip_step & 1u;
+            sl->dith_add  = r_phys0 & 1u;
+            sl->phys_row0 = r_phys0;
+            sl->phys_step = skip_step;
+        }
+        plan->slice_count = sc;
+        return;
+    }
+
+    plan->action      = fr->raw.decimated ? S1_CDU_ACT_BAKE_EST : S1_CDU_ACT_BAKE_FULL;
+    plan->slice_count = 1u;
+    S1PhotoSlice *sl  = &plan->slices[0];
+    sl->y_va          = fr->y_va;
+    sl->c_va          = fr->c_va;
+    sl->h             = fr->bake_h;
+    sl->ys            = fr->raw.y_stride;
+    sl->cs            = fr->raw.c_stride;
+    if (fr->raw.decimated) {
+        uint32_t k    = fr->raw.est_k;
+        sl->dith_mul  = k & 1u;
+        sl->dith_add  = 0u;
+        sl->phys_row0 = 0u;
+        sl->phys_step = k;
+        plan->phys_h  = fr->raw.hires_step ? (uint32_t)fr->raw.hires_height : (fr->bake_h * k);
+    } else {
+        sl->dith_mul  = 1u;
+        sl->dith_add  = 0u;
+        sl->phys_row0 = 0u;
+        sl->phys_step = 1u;
+        plan->phys_h  = fr->bake_h;
+    }
+}
+
+static void cdu_commit_pass(S1CduTracker *tr, const S1CduFrame *fr,
+                            const S1CduPlan *plan, uint32_t cfg_gen, uint32_t post_fp) {
+    S1CduPrevState *ps = (plan->matched_slot >= 0 && (uint32_t)plan->matched_slot < S1_CDU_PREV_SLOTS)
+                         ? &tr->slots[plan->matched_slot]
+                         : cdu_alloc_slot(tr, fr->y_va, fr->c_va);
+    ps->y_va       = fr->y_va;
+    ps->c_va       = fr->c_va;
+    ps->w          = fr->raw.w;
+    ps->h          = fr->raw.h;
+    ps->baked_h    = fr->bake_h;
+    ps->ys         = fr->raw.y_stride;
+    ps->cs         = fr->raw.c_stride;
+    ps->row0_fp    = post_fp;
+    ps->cfg_gen    = cfg_gen;
+    ps->seq        = ++tr->seq;
+    ps->is_est     = fr->raw.is_est;
+    ps->baked_step = (uint8_t)(fr->raw.decimated ? fr->raw.est_k : 1u);
+}
+
+/* --- Core Photo Pipeline Service State (.bss under s_cdu_lock -> tiny RTOS stack!) --- */
+
+typedef struct {
+    uint8_t           used;
+    uint8_t           active;
+    int8_t            owner_slot;
+    uint8_t           pad;
+    S1PhotoEffectSpec spec;
+} S1PhotoSlot;
+
+static S1PhotoSlot       s_slots[S1_PHOTO_MAX_EFFECTS];
+static volatile uint32_t s_active_count   = 0u;
+static volatile uint32_t s_dag_refcount   = 0u;
+static volatile uint32_t s_cdu_calls      = 0u;
+static volatile uint32_t s_bakes_run      = 0u;
+static volatile uint32_t s_dag_ser_hits   = 0u;
+static volatile uint32_t s_cfg_gen        = 1u;
+static int32_t           s_loading_owner  = -1;
+static uint8_t           s_hooks_installed = 0u;
+
+#ifndef S1_HOST_TEST
+static S1HookId          s_hk_cdu         = S1_HOOK_INVALID_ID;
+static S1HookId          s_hk_dag_norm    = S1_HOOK_INVALID_ID;
+static S1HookId          s_hk_dag_alt1    = S1_HOOK_INVALID_ID;
+static S1HookId          s_hk_dag_alt2    = S1_HOOK_INVALID_ID;
+static s1_cdu_enc_fn     s_next_cdu       = 0;
+static s1_dag_build_fn   s_next_dag_norm  = 0;
+static s1_dag_build_fn   s_next_dag_alt1  = 0;
+static s1_dag_build_fn   s_next_dag_alt2  = 0;
+#endif
+
+static S1CduLock         s_cdu_lock;
+static S1CduTracker      s_cdu_tracker;
+static S1CduRawInfo      s_cdu_raw;
+static S1CduFrame        s_cdu_fr;
+static S1CduPlan         s_cdu_plan;
+static S1PhotoPass       s_pass;
+
+static void recalc_counts_locked(void) {
+    uint32_t act = 0u, dag = 0u;
+    for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
+        if (!s_slots[i].used || !s_slots[i].active || !s_slots[i].spec.process)
+            continue;
+        act++;
+        if ((s_slots[i].spec.flags & S1_PHOTO_FLAG_NO_DAG_SERIAL) == 0u)
+            dag++;
+    }
+    s_active_count = act;
+    s_dag_refcount = dag;
+    photo_dmb();
+}
+
+static void photo_dispatch_cdu(void *param) {
+    s_cdu_calls++;
+    if (!param || s_active_count == 0u)
+        return;
+
+    cdu_lock_acquire(&s_cdu_lock);
+
+    uint32_t eff_min_w = 0xFFFFu;
+    uint32_t eff_min_h = 0xFFFFu;
+    int any_dec16 = 0, any_nv12 = 0, any_hires = 0, any_active = 0;
+
+    for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
+        const S1PhotoSlot *sl = &s_slots[i];
+        if (!sl->used || !sl->active || !sl->spec.process) continue;
+        any_active = 1;
+        uint32_t mw = sl->spec.min_w ? (uint32_t)sl->spec.min_w : 1024u;
+        uint32_t mh = sl->spec.min_h ? (uint32_t)sl->spec.min_h : 512u;
+        if (mw < eff_min_w) eff_min_w = mw;
+        if (mh < eff_min_h) eff_min_h = mh;
+        if ((sl->spec.flags & S1_PHOTO_FLAG_DECIMATED_NV16) != 0u) any_dec16 = 1;
+        if ((sl->spec.flags & S1_PHOTO_FLAG_NV12) != 0u)           any_nv12  = 1;
+        if ((sl->spec.flags & S1_PHOTO_FLAG_HIGHRES_JPEG) != 0u)   any_hires = 1;
+    }
+    if (!any_active) {
+        cdu_lock_release(&s_cdu_lock);
+        return;
+    }
+
+    cdu_decode_raw(param, &s_cdu_raw, any_hires);
+    if (!s_cdu_raw.is_nv16 && !any_nv12) {
+        cdu_lock_release(&s_cdu_lock);
+        return;
+    }
+    if (cdu_validate_and_map(&s_cdu_raw, eff_min_w, eff_min_h, any_hires, &s_cdu_fr) != 0) {
+        /* Never wipe LRU history on 160x120 EXIF thumbnails or non-still geometry! */
+        cdu_lock_release(&s_cdu_lock);
+        return;
+    }
+
+    uint32_t gen = s_cfg_gen;
+    cdu_plan_pass(&s_cdu_tracker, &s_cdu_fr, gen, any_dec16, &s_cdu_plan);
+    if (s_cdu_plan.action == S1_CDU_ACT_SKIP_DUP ||
+        s_cdu_plan.action == S1_CDU_ACT_SKIP_EST ||
+        s_cdu_plan.slice_count == 0u) {
+        cdu_lock_release(&s_cdu_lock);
+        return;
+    }
+
+    s_pass.w               = s_cdu_fr.raw.w;
+    s_pass.h               = s_cdu_fr.raw.h;
+    s_pass.bake_h          = s_cdu_fr.bake_h;
+    s_pass.phys_h          = s_cdu_plan.phys_h;
+    s_pass.row_span        = s_cdu_fr.row_span;
+    s_pass.y_va            = s_cdu_fr.y_va;
+    s_pass.c_va            = s_cdu_fr.c_va;
+    s_pass.y_stride        = s_cdu_fr.raw.y_stride;
+    s_pass.c_stride        = s_cdu_fr.raw.c_stride;
+    s_pass.y_cached        = s_cdu_fr.y_cached;
+    s_pass.c_cached        = s_cdu_fr.c_cached;
+    s_pass.is_nv16         = s_cdu_fr.raw.is_nv16;
+    s_pass.is_est          = s_cdu_fr.raw.is_est;
+    s_pass.decimated       = s_cdu_fr.raw.decimated;
+    s_pass.ch              = (uint8_t)s_cdu_fr.raw.ch;
+    s_pass.est_k           = s_cdu_plan.est_k;
+    s_pass.skip_step       = s_cdu_plan.skip_step;
+#ifdef S1_HOST_TEST
+    s_pass.photo_style_raw = 0u;
+#else
+    s_pass.photo_style_raw = *(const volatile uint8_t *)(uintptr_t)S1_RAM_PHOTO_STYLE;
+#endif
+    s_pass.modified        = 0u;
+    s_pass.touched_partial = 0u;
+    s_pass.slice_count     = s_cdu_plan.slice_count;
+    for (uint32_t i = 0u; i < s_cdu_plan.slice_count; ++i) {
+        s_pass.slices[i].y_va      = s_cdu_plan.slices[i].y_va;
+        s_pass.slices[i].c_va      = s_cdu_plan.slices[i].c_va;
+        s_pass.slices[i].h         = s_cdu_plan.slices[i].h;
+        s_pass.slices[i].ys        = s_cdu_plan.slices[i].ys;
+        s_pass.slices[i].cs        = s_cdu_plan.slices[i].cs;
+        s_pass.slices[i].dith_mul  = s_cdu_plan.slices[i].dith_mul;
+        s_pass.slices[i].dith_add  = s_cdu_plan.slices[i].dith_add;
+        s_pass.slices[i].phys_row0 = s_cdu_plan.slices[i].phys_row0;
+        s_pass.slices[i].phys_step = s_cdu_plan.slices[i].phys_step;
+    }
+
+    int any_mod = 0;
+    int any_full_row0 = 0;
+    for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
+        const S1PhotoSlot *sl = &s_slots[i];
+        if (!sl->used || !sl->active || !sl->spec.process) continue;
+        uint32_t mw = sl->spec.min_w ? (uint32_t)sl->spec.min_w : 1024u;
+        uint32_t mh = sl->spec.min_h ? (uint32_t)sl->spec.min_h : 512u;
+        if (s_pass.w < mw || s_pass.bake_h < mh) continue;
+        if (!s_pass.is_nv16 && (sl->spec.flags & S1_PHOTO_FLAG_NV12) == 0u) continue;
+        if (s_pass.decimated && (sl->spec.flags & S1_PHOTO_FLAG_DECIMATED_NV16) == 0u) continue;
+        if (s_cdu_fr.raw.hires_step != 0u && (sl->spec.flags & S1_PHOTO_FLAG_HIGHRES_JPEG) == 0u) continue;
+
+        s_pass.modified        = 0u;
+        s_pass.touched_partial = 0u;
+        sl->spec.process(sl->spec.ctx, &s_pass);
+        if (s_pass.modified) {
+            any_mod = 1;
+            if (!s_pass.touched_partial) any_full_row0 = 1;
+        }
+    }
+
+    if (any_mod) {
+        photo_dsb();
+        int need_inv = (!any_full_row0 || s_cdu_plan.skip_step > 1u) ? 1 : 0;
+        uint32_t post_fp = get_row0_fp(&s_cdu_fr, need_inv);
+        cdu_commit_pass(&s_cdu_tracker, &s_cdu_fr, &s_cdu_plan, gen, post_fp);
+        s_bakes_run++;
+    }
+
+    cdu_lock_release(&s_cdu_lock);
+}
+
+#ifndef S1_HOST_TEST
+static uint32_t hook_cdu_jpeg_enc(void *param) {
+    if (s_active_count != 0u)
+        photo_dispatch_cdu(param);
+    return s_next_cdu ? s_next_cdu(param) : 0x12Fu;
+}
+
+static void hook_dag_norm(void *ctx, uint32_t *out_count) {
+    if (s_next_dag_norm) s_next_dag_norm(ctx, out_count);
+    if (s_dag_refcount != 0u) s_dag_ser_hits += dag_serialize_cdu(ctx, out_count);
+}
+
+static void hook_dag_alt1(void *ctx, uint32_t *out_count) {
+    if (s_next_dag_alt1) s_next_dag_alt1(ctx, out_count);
+    if (s_dag_refcount != 0u) s_dag_ser_hits += dag_serialize_cdu(ctx, out_count);
+}
+
+static void hook_dag_alt2(void *ctx, uint32_t *out_count) {
+    if (s_next_dag_alt2) s_next_dag_alt2(ctx, out_count);
+    if (s_dag_refcount != 0u) s_dag_ser_hits += dag_serialize_cdu(ctx, out_count);
+}
+#endif
+
+static int photo_ensure_hooks_installed(void) {
+    if (s_hooks_installed)
+        return 0;
+#ifdef S1_HOST_TEST
+    s_hooks_installed = 1u;
+    return 0;
+#else
+    /* Core owns these shared hooks (-1) so plugin unload never orphans DAG/CDU */
+    s1_hook_set_loading_owner(-1);
+    int rc = s1_hook_inline(S1_FW_CDU_JPEG_ENC, (void *)hook_cdu_jpeg_enc,
+                            &s_hk_cdu, (void **)&s_next_cdu);
+    if (rc != S1_HOOK_OK) {
+        s1_hook_set_loading_owner(s_loading_owner);
+        return rc;
+    }
+
+    (void)s1_hook_bl(S1_SITE_DAG_BUILD_NORMAL, (void *)hook_dag_norm,
+                     &s_hk_dag_norm, (void **)&s_next_dag_norm);
+    (void)s1_hook_bl(S1_SITE_DAG_BUILD_ALT1, (void *)hook_dag_alt1,
+                     &s_hk_dag_alt1, (void **)&s_next_dag_alt1);
+    (void)s1_hook_bl(S1_SITE_DAG_BUILD_ALT2, (void *)hook_dag_alt2,
+                     &s_hk_dag_alt2, (void **)&s_next_dag_alt2);
+
+    s1_hook_set_loading_owner(s_loading_owner);
+    s_hooks_installed = 1u;
+    return 0;
+#endif
+}
+
+int s1_photo_init(void) {
+    for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
+        s_slots[i].used = 0u;
+        s_slots[i].active = 0u;
+        s_slots[i].owner_slot = -1;
+    }
+    for (uint32_t i = 0u; i < S1_CDU_PREV_SLOTS; ++i)
+        s_cdu_tracker.slots[i].y_va = 0u;
+    s_cdu_tracker.seq = 0u;
+    s_cdu_lock.next = 0u;
+    s_cdu_lock.now  = 0u;
+    s_active_count  = 0u;
+    s_dag_refcount  = 0u;
+    s_cdu_calls     = 0u;
+    s_bakes_run     = 0u;
+    s_dag_ser_hits  = 0u;
+    s_cfg_gen       = 1u;
+    s_loading_owner = -1;
+    s_hooks_installed = 0u;
+    return 0;
+}
+
+void s1_photo_set_loading_owner(int32_t owner_slot) {
+    s_loading_owner = owner_slot;
+}
+
+void s1_photo_remove_owner(int32_t owner_slot) {
+    cdu_lock_acquire(&s_cdu_lock);
+    for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
+        if (s_slots[i].used && s_slots[i].owner_slot == (int8_t)owner_slot) {
+            s_slots[i].used = 0u;
+            s_slots[i].active = 0u;
+            s_slots[i].owner_slot = -1;
+        }
+    }
+    recalc_counts_locked();
+    cdu_lock_release(&s_cdu_lock);
+}
+
+S1PhotoHandle s1_photo_register(const S1PhotoEffectSpec *spec) {
+    if (!spec || !spec->process)
+        return S1_PHOTO_INVALID_HANDLE;
+    if (photo_ensure_hooks_installed() != 0)
+        return S1_PHOTO_INVALID_HANDLE;
+
+    cdu_lock_acquire(&s_cdu_lock);
+    S1PhotoHandle h = S1_PHOTO_INVALID_HANDLE;
+    for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
+        if (!s_slots[i].used) {
+            s_slots[i].used               = 1u;
+            s_slots[i].active             = 0u;
+            s_slots[i].owner_slot         = (int8_t)s_loading_owner;
+            s_slots[i].spec.plugin_fourcc = spec->plugin_fourcc;
+            s_slots[i].spec.flags         = spec->flags;
+            s_slots[i].spec.min_w         = spec->min_w;
+            s_slots[i].spec.min_h         = spec->min_h;
+            s_slots[i].spec.ctx           = spec->ctx;
+            s_slots[i].spec.process       = spec->process;
+            h = (S1PhotoHandle)i;
+            break;
+        }
+    }
+    recalc_counts_locked();
+    cdu_lock_release(&s_cdu_lock);
+    return h;
+}
+
+int s1_photo_unregister(S1PhotoHandle h) {
+    if (h < 0 || (uint32_t)h >= S1_PHOTO_MAX_EFFECTS)
+        return -1;
+    cdu_lock_acquire(&s_cdu_lock);
+    s_slots[h].used = 0u;
+    s_slots[h].active = 0u;
+    s_slots[h].owner_slot = -1;
+    recalc_counts_locked();
+    cdu_lock_release(&s_cdu_lock);
+    return 0;
+}
+
+int s1_photo_set_active(S1PhotoHandle h, int active) {
+    if (h < 0 || (uint32_t)h >= S1_PHOTO_MAX_EFFECTS)
+        return -1;
+    cdu_lock_acquire(&s_cdu_lock);
+    if (!s_slots[h].used) {
+        cdu_lock_release(&s_cdu_lock);
+        return -1;
+    }
+    s_slots[h].active = active ? 1u : 0u;
+    recalc_counts_locked();
+    cdu_lock_release(&s_cdu_lock);
+    return 0;
+}
+
+void s1_photo_bump_cfg_gen(void) {
+    (void)photo_atomic_fetch_add(&s_cfg_gen, 1u);
+}
+
+void s1_photo_get_stats(S1PhotoStats *out) {
+    if (!out) return;
+    out->cdu_calls       = s_cdu_calls;
+    out->bakes_run       = s_bakes_run;
+    out->dag_ser_hits    = s_dag_ser_hits;
+    out->active_count    = s_active_count;
+    out->dag_refcount    = s_dag_refcount;
+    out->hooks_installed = s_hooks_installed;
+    out->pad[0] = out->pad[1] = out->pad[2] = 0u;
+}
+
+#ifdef S1_HOST_TEST
+void s1_photo_test_reset(void) {
+    (void)s1_photo_init();
+    s_host_fp_cb  = 0;
+    s_host_fp_ctx = 0;
+}
+
+void s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx) {
+    s_host_fp_cb  = cb;
+    s_host_fp_ctx = ctx;
+}
+
+void s1_photo_test_dispatch_cdu(void *param) {
+    photo_dispatch_cdu(param);
+}
+
+uint32_t s1_photo_test_dag_add_edges(uint32_t *dep_arr, const uint8_t *kind_arr,
+                                     const uint32_t *y_arr, uint32_t count) {
+    return dag_add_edges(dep_arr, kind_arr, y_arr, count);
+}
+
+int s1_photo_test_dag_topo_order(uint32_t *dep_arr, uint32_t count,
+                                 uint8_t out_new_to_old[32], uint8_t out_old_to_new[32]) {
+    return dag_topo_order(dep_arr, count, out_new_to_old, out_old_to_new);
+}
+
+uint32_t s1_photo_test_dag_serialize(void *ctx, uint32_t *out_count) {
+    return dag_serialize_cdu(ctx, out_count);
+}
+
+uint32_t s1_photo_test_addr_to_va(uint32_t dma_addr, uint32_t bytes, int *out_cached) {
+    return s1_cdu_addr_to_cpu_va_limit(dma_addr, bytes, S1_CDU_REGULAR_PLANE_BYTES, out_cached);
+}
+#endif

@@ -26,9 +26,9 @@
 #define S1_KV_KEY_MAX          24u         /* max 23 chars + NUL */
 #define S1_KV_MAX_MODS         20u         /* 16 plugins + __core__ + headroom */
 #define S1_KV_MAX_ENTRIES      192u        /* total KV entries across all mods */
-#define S1_KV_POOL_BYTES       16384u      /* 16 KiB static value pool */
-#define S1_KV_MOD_QUOTA        2048u       /* 2 KiB per-plugin quota */
-#define S1_KV_MAX_VAL_BYTES    512u        /* max single value length */
+#define S1_KV_POOL_BYTES       20480u      /* 20 KiB static value pool */
+#define S1_KV_MOD_QUOTA        4096u       /* 4 KiB per-plugin quota (fits 16 LUT presets + config) */
+#define S1_KV_MAX_VAL_BYTES    1024u       /* max single value length (wire-compatible u16 len) */
 #define S1_KV_WIRE_BUF_BYTES   24576u      /* 24 KiB 64B-aligned wire/DMA staging buffer */
 
 typedef int32_t S1KvHandle;

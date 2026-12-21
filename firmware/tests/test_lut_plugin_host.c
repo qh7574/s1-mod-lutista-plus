@@ -1,0 +1,606 @@
+/* Comprehensive x86 Host Unit Tests for LUT.S1P (Stage 1):
+ *   1. Pure-integer 3D-LUT math: 17^3 & 33^3 exact 0-LSB identity, Q8 Dual-LUT
+ *      composition (LUT1 + LUT2), 9^3 0xBEEF 729-node bijection
+ *   2. Real filesystem scan (A:\LUT\), .CUB streaming parse -> CACHE\*.S1L
+ *      creation & O(1) cache hit
+ *   3. Free LUT mode persistence (LUT1/2 + strengths + style), auto-style tag
+ *      population, Style Linkage (V-Log -> OFF/Unset reverts to STD, Link=0 no-op)
+ *   4. Preset mode: initially EMPTY (0), ASCII modal New/Rename/Edit/Delete + KV reboot
+ *   5. Adaptive Main Menu & 2-Row Float visibility
+ *   6. AVIO 9^3 Live View state machine (bind Slot 1, Playback double-LUT guard, suppress defer)
+ */
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#include "s1_sdk_abi.h"
+#include "s1_hook.h"
+
+/* Include lut_plugin.c directly for white-box + API-level testing on host */
+#include "lut_plugin.c"
+
+extern void s1_kv_host_set_io(
+    int (*rd)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len),
+    int (*wr)(const char *path, const uint8_t *buf, uint32_t len));
+extern void s1_fs_host_set_roots(const char *root_a, const char *root_b);
+extern void s1_style_host_reset(uint8_t initial_fw_style);
+extern uint32_t s1_style_host_set_calls(void);
+extern int  s1_ui_init(void);
+extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
+extern const S1UiRuntimeState *s1_ui_get_state(void);
+extern uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
+
+/* --- Host VFS adapter over temp directory --- */
+static char g_root_a[256];
+static uint8_t g_kv_a[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_kv_a_len = 0u;
+static uint8_t g_kv_b[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_kv_b_len = 0u;
+
+static int kv_rd(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len) {
+    if (strstr(path, "S1_UD_A.BIN") && g_kv_a_len > 0u) {
+        uint32_t n = g_kv_a_len < max_len ? g_kv_a_len : max_len;
+        memcpy(buf, g_kv_a, n); *out_len = n; return 0;
+    }
+    if (strstr(path, "S1_UD_B.BIN") && g_kv_b_len > 0u) {
+        uint32_t n = g_kv_b_len < max_len ? g_kv_b_len : max_len;
+        memcpy(buf, g_kv_b, n); *out_len = n; return 0;
+    }
+    return -1;
+}
+
+static int kv_wr(const char *path, const uint8_t *buf, uint32_t len) {
+    if (len > S1_KV_WIRE_BUF_BYTES) return -1;
+    if (strstr(path, "S1_UD_A.BIN")) { memcpy(g_kv_a, buf, len); g_kv_a_len = len; return 0; }
+    if (strstr(path, "S1_UD_B.BIN")) { memcpy(g_kv_b, buf, len); g_kv_b_len = len; return 0; }
+    return -1;
+}
+
+static int map_cam_to_host(const char *cam, char *out, size_t cap) {
+    if (!cam || (cam[0] != 'A' && cam[0] != 'a') || cam[1] != ':' || cam[2] != '\\') return -1;
+    size_t p = 0u;
+    for (const char *s = g_root_a; *s && p + 2u < cap; ++s) out[p++] = *s;
+    out[p++] = '/';
+    for (const char *s = cam + 3; *s && p + 1u < cap; ++s) out[p++] = (*s == '\\') ? '/' : *s;
+    out[p] = '\0';
+    return 0;
+}
+
+static int32_t host_vfs_open64(void *hnd, const char *path, uint32_t disp, uint32_t mode) {
+    char hp[512];
+    if (map_cam_to_host(path, hp, sizeof(hp)) != 0) return -1;
+    const char *fm = (mode == S1_VFS_MODE_WRITE_ONLY || disp == S1_VFS_DISP_CREATE_ALWAYS) ? "wb" : "rb";
+    FILE *fp = fopen(hp, fm);
+    if (!fp) return -1;
+    *(FILE **)hnd = fp;
+    return 0;
+}
+
+static int32_t host_vfs_read64(void *hnd, void *buf, uint32_t len) {
+    FILE *fp = *(FILE **)hnd;
+    return fp ? (int32_t)fread(buf, 1, len, fp) : -1;
+}
+
+static int32_t host_vfs_write64(void *hnd, const void *buf, uint32_t len) {
+    FILE *fp = *(FILE **)hnd;
+    return fp ? (int32_t)fwrite(buf, 1, len, fp) : -1;
+}
+
+static int32_t host_vfs_close64(void *hnd) {
+    FILE *fp = *(FILE **)hnd;
+    if (fp) { fclose(fp); *(FILE **)hnd = 0; }
+    return 0;
+}
+
+static void host_noop_cache(uint32_t a, uint32_t b) { (void)a; (void)b; }
+
+static S1SdkApi build_host_api(void) {
+    S1SdkApi api;
+    memset(&api, 0, sizeof(api));
+    api.abi_major          = 2u;
+    api.abi_minor          = 2u;
+    api.struct_size        = (uint32_t)sizeof(api);
+    api.hook_bl            = s1_hook_bl;
+    api.dcache_clean       = host_noop_cache;
+    api.dcache_clean_inv   = host_noop_cache;
+    api.icache_sync_smp    = host_noop_cache;
+    api.vfs_open64         = host_vfs_open64;
+    api.vfs_read64         = host_vfs_read64;
+    api.vfs_write64        = host_vfs_write64;
+    api.vfs_close64        = host_vfs_close64;
+    api.kv_open_self       = s1_kv_open_self;
+    api.kv_get_i32         = s1_kv_get_i32;
+    api.kv_set_i32         = s1_kv_set_i32;
+    api.kv_get_str         = s1_kv_get_str;
+    api.kv_set_str         = s1_kv_set_str;
+    api.kv_get_blob        = s1_kv_get_blob;
+    api.kv_set_blob        = s1_kv_set_blob;
+    api.kv_del             = s1_kv_del;
+    api.kv_flush           = s1_kv_flush;
+    api.ui_register_plugin = s1_ui_register_plugin;
+    api.ui_show_toast      = s1_ui_show_toast;
+    api.ui_invalidate      = s1_ui_invalidate;
+    api.ui_open_text_input = s1_ui_open_text_input;
+    api.fs_dir_list        = s1_fs_dir_list;
+    api.fs_mkdir           = s1_fs_mkdir;
+    api.fs_file_exists     = s1_fs_file_exists;
+    api.fs_dir_exists      = s1_fs_dir_exists;
+    api.fs_unlink          = s1_fs_unlink;
+    api.vfs_seek64         = s1_fs_vfs_seek64;
+    api.vfs_size64         = s1_fs_vfs_size64;
+    api.heap_alloc         = s1_heap_alloc;
+    api.heap_free          = s1_heap_free;
+    api.heap_get_stats     = s1_heap_get_stats;
+    api.style_get_fw_raw   = s1_style_get_fw_raw;
+    api.style_from_fw_raw  = s1_style_from_fw_raw;
+    api.style_to_fw_raw    = s1_style_to_fw_raw;
+    api.style_parse_tag    = s1_style_parse_tag;
+    api.style_label        = s1_style_label;
+    api.style_short_tag    = s1_style_short_tag;
+    api.style_apply_safe   = s1_style_apply_safe;
+    api.photo_register     = s1_photo_register;
+    api.photo_unregister   = s1_photo_unregister;
+    api.photo_set_active   = s1_photo_set_active;
+    api.photo_bump_cfg_gen = s1_photo_bump_cfg_gen;
+    api.photo_get_stats    = s1_photo_get_stats;
+    api.yield_ms           = s1_photo_yield_ms;
+    return api;
+}
+
+static uint32_t g_mock_apply_slot = 99u, g_mock_apply_lcd = 99u, g_mock_apply_hdmi = 99u;
+static void mock_lv_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
+    g_mock_apply_slot = slot;
+    g_mock_apply_lcd  = lcd_en;
+    g_mock_apply_hdmi = hdmi_en;
+}
+
+static void test_lut_math_and_dual_compose(void) {
+    static uint32_t t1[S1L_YCBCR17_NODES];
+    static uint32_t t2[S1L_YCBCR17_NODES];
+    static uint32_t comp[S1L_YCBCR17_NODES];
+    static uint8_t  y17[S1L_YCBCR17_NODES];
+    uint16_t beef[S1L_BEEF9_WORDS];
+
+    /* 1. Verify 729-node BEEF9 bijection */
+    uint8_t seen[729];
+    memset(seen, 0, sizeof(seen));
+    for (uint32_t b = 0u; b < 9u; ++b)
+        for (uint32_t g = 0u; g < 9u; ++g)
+            for (uint32_t r = 0u; r < 9u; ++r) {
+                uint32_t sl = s1_beef9_slot_off(r, g, b);
+                assert(sl < 729u && seen[sl] == 0u);
+                seen[sl] = 1u;
+            }
+
+    /* 2. Exact 0-LSB Identity on 17^3 */
+    s1_lut_fill_identity(t1, 17u);
+    for (int32_t y = 0; y <= 255; y += 17) {
+        int32_t oy, oc, or_;
+        s1_lut_eval_tetra_q8(t1, 17u, y << 8, 128 << 8, 128 << 8, &oy, &oc, &or_);
+        assert(((oy + 128) >> 8) == y);
+        assert(((oc + 128) >> 8) == 128);
+        assert(((or_ + 128) >> 8) == 128);
+    }
+
+    /* 3. Dual-LUT composition: LUT1 lifts Y by +20, LUT2 desaturates to mono (Cb=Cr=128) */
+    for (uint32_t i = 0u; i < S1L_YCBCR17_NODES; ++i) {
+        uint32_t y  = t1[i] & 0xFFu;
+        uint32_t cb = (t1[i] >> 8) & 0xFFu;
+        uint32_t cr = (t1[i] >> 16) & 0xFFu;
+        uint32_t y_lift = (y + 20u > 255u) ? 255u : (y + 20u);
+        t1[i] = y_lift | (cb << 8) | (cr << 16);
+        t2[i] = y | (128u << 8) | (128u << 16);
+    }
+    uint8_t is_mono = 0u;
+    uint32_t og = s1_lut_compose_dual(t1, 17u, 100, t2, 17u, 100, comp, y17, beef, &is_mono);
+    assert(og == 17u && is_mono == 1u && beef[0] == 0xBEEFu && beef[1] == 1u);
+    /* Mid-gray node (y=128, cb=128, cr=128) -> idx = 8*289 + 8*17 + 8 = 2456 */
+    uint32_t mid = comp[8u * 289u + 8u * 17u + 8u];
+    assert((mid & 0xFFu) == 148u);       /* 128 + 20 */
+    assert(((mid >> 8) & 0xFFu) == 128u);
+    assert(((mid >> 16) & 0xFFu) == 128u);
+
+    /* 50% strength on LUT2 -> chroma half-desaturated */
+    (void)s1_lut_compose_dual(t1, 17u, 100, t2, 17u, 50, comp, y17, beef, &is_mono);
+    assert(is_mono == 0u);
+    printf("[PASS] test_lut_math_and_dual_compose\n");
+}
+
+static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
+    strncpy(g_root_a, sample_sd_root, sizeof(g_root_a) - 1u);
+    g_root_a[sizeof(g_root_a) - 1u] = '\0';
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+
+    s1_hook_init(0);
+    s1_heap_init();
+    s1_photo_test_reset();
+    s1_kv_host_set_io(kv_rd, kv_wr);
+    s1_fs_host_set_roots(g_root_a, 0);
+    s1_style_host_reset(0x00u); /* STD */
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+
+    S1SdkApi api = build_host_api();
+    s1_kv_set_loading_owner("LUT.S1P");
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(plugin_init(&api) == 0);
+
+    /* Verify AVIO mock hw */
+    S1LvMockHw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.slot_ptrs[1] = 0x00166000u; /* Stock Slot 1 */
+    hw.direct_apply_fn = mock_lv_apply;
+    s_lv.mock_hw = &hw;
+
+    /* 1. Catalog scanned 3 sample LUTs, presets initially EMPTY (0)! */
+    assert(s_cat_cnt >= 3u);
+    assert(s_preset_cnt == 0);
+
+    /* 2. Free LUT mode: pick VLOG709.CUB -> auto-fills S1_STYLE_VLOG! */
+    int idx_vlog = find_catalog_by_fname("VLOG709.CUB");
+    int idx_warm = find_catalog_by_fname("KODAK23.S1L");
+    assert(idx_vlog > 0 && idx_warm > 0);
+    on_free_l1_chg(idx_vlog);
+    assert(s_free_style == (int32_t)S1_STYLE_VLOG);
+    /* Still disabled -> style stays STD */
+    assert(s1_style_get_fw_raw() == 0x00u);
+
+    /* Enable Master LUT switch -> parses VLOG709.CUB, writes CACHE\*.S1L, switches camera to V-Log (0x0A), binds AVIO Slot 1 + Photo Pipeline! */
+    on_enabled_chg(1);
+    assert(s_comp_ready == 1u && s_beef_ready == 1u);
+    assert(s1_style_get_fw_raw() == 0x0Au);
+    assert(hw.slot_ptrs[1] == s_lv.beef_addr);
+    assert(g_mock_apply_slot == 1u && g_mock_apply_lcd == 1u);
+    S1PhotoStats pstats;
+    s1_photo_get_stats(&pstats);
+    assert(pstats.hooks_installed == 1u && pstats.active_count == 1u && pstats.dag_refcount == 1u);
+
+    /* Verify CACHE\*.S1L was created and second load hits cache without rebake! */
+    char cname[16], cpath[96];
+    lut_make_cache_name("VLOG709.CUB", S1_LUT_FMT_CUBE, cname);
+    lut_build_path(cpath, sizeof(cpath), 0u, "CACHE", cname);
+    assert(s1_fs_file_exists(cpath) == 1);
+    uint8_t reb = 1u; uint32_t og = 0u;
+    assert(lut_load_entry(&api, &s_mem->catalog[idx_vlog - 1], s_io_buf, s_beef_tmp,
+                          s_mem->lut2_raw, &og, &reb) == 0);
+    assert(reb == 0u && og == 17u); /* Cache HIT! */
+
+    /* Stack LUT 2 (KODAK23.S1L @ 65%) -> style stays V-Log (LUT 2 never overrides LUT 1 style!) */
+    on_free_l2_chg(idx_warm);
+    on_free_str2_chg(65);
+    assert(s1_style_get_fw_raw() == 0x0Au);
+
+    /* Playback double-LUT guard: disp_mode=2 MUST restore stock Slot 1 and apply (0,0,0)! */
+    hw.disp_mode = 2u;
+    s1_lv_avio_on_apply(&s_lv, 1u, 1u, 1u, lv_want_enable(), mock_lv_apply);
+    assert(hw.slot_ptrs[1] == 0x00166000u);
+    assert(g_mock_apply_slot == 0u && g_mock_apply_lcd == 0u);
+    hw.disp_mode = 0u;
+
+    /* Set target style to UNSET -> MUST revert camera to STD (0x00)! */
+    on_free_style_chg((int32_t)S1_STYLE_UNSET);
+    assert(s1_style_get_fw_raw() == 0x00u);
+
+    /* Switch back to VLOG, then disable Style Linkage -> turning LUT OFF must NOT change camera style! */
+    on_free_style_chg((int32_t)S1_STYLE_VLOG);
+    assert(s1_style_get_fw_raw() == 0x0Au);
+    on_style_link_chg(0);
+    on_enabled_chg(0);
+    assert(s1_style_get_fw_raw() == 0x0Au); /* Unchanged because linkage OFF! */
+    s1_photo_get_stats(&pstats);
+    assert(pstats.active_count == 0u && pstats.dag_refcount == 0u);
+    on_style_link_chg(1);
+    assert(s1_style_get_fw_raw() == 0x00u); /* Turning linkage back ON while OFF reverts to STD! */
+
+    /* 3. Preset mode: switch mode, verify adaptive visibility, create ASCII preset, rename, delete */
+    on_work_mode_chg(LUT_WORK_PRESET);
+    s1_ui_open_menu();
+    const S1UiItem *vis[24];
+    uint16_t mcnt = s1_ui_get_active_items(vis, 24u);
+    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, StyleLink, Dither, Rescan, Status + 2 core float rows = 10 */
+    assert(mcnt == 10u);
+
+    /* Create preset "CINEMA_1" via callback */
+    on_new_preset_named(1, "CINEMA_1", 0);
+    assert(s_preset_cnt == 1 && s_preset_idx == 1);
+    assert(strcmp(s_presets[0].name, "CINEMA_1") == 0);
+    assert(s_presets[0].str2 == 65u); /* Seeded from Free recipe! */
+    /* Now Edit + Delete appear -> 12 items! */
+    assert(s1_ui_get_active_items(vis, 24u) == 12u);
+
+    /* Rename -> "KODAK_709" */
+    on_rename_preset_done(1, "KODAK_709", 0);
+    assert(strcmp(s_presets[0].name, "KODAK_709") == 0);
+
+    /* Flush KV and simulate reboot: verify Free LUT strengths AND Presets both survive! */
+    on_free_str1_chg(80);
+    lut_save_kv(1);
+    s_free_str1 = 0; s_free_str2 = 0; s_preset_cnt = 0; s_preset_idx = 0;
+    s_mem = 0;
+    s1_kv_init(0u);
+    s1_kv_set_loading_owner("LUT.S1P");
+    s_kv = s1_kv_open_self();
+    lut_load_kv();
+    assert(s_free_str1 == 80 && s_free_str2 == 65);
+    assert(s_preset_cnt == 1 && s_preset_idx == 1 && strcmp(s_presets[0].name, "KODAK_709") == 0);
+
+    /* Delete preset -> back to empty (0) */
+    assert(act_delete_preset(0) == 0);
+    assert(s_preset_cnt == 0 && s_preset_idx == 0);
+    s1_ui_close();
+
+    printf("[PASS] test_lut_plugin_e2e_and_linkage\n");
+}
+
+static void test_still_dag_and_mmu(void) {
+    /* 1. Verified DC-S1 V2.40 MC892 MMU translation table (0x00D18358) */
+    int cached = -1;
+    assert(s1_photo_test_addr_to_va(0x84000000u, 0x01000000u, &cached) == 0x04000000u && cached == 1);
+    assert(s1_photo_test_addr_to_va(0x96100000u, 0x02000000u, &cached) == 0x16100000u && cached == 0);
+    assert(s1_photo_test_addr_to_va(0x20000000u, 0x02000000u, &cached) == 0xA0000000u && cached == 0);
+    /* Reject low OS RAM, MMIO 0x70000000..0x7FFFFFFF, unaligned, and bank-crossing */
+    assert(s1_photo_test_addr_to_va(0x81000000u, 0x1000u, &cached) == 0u);
+    assert(s1_photo_test_addr_to_va(0x01000000u, 0x1000u, &cached) == 0u);
+    assert(s1_photo_test_addr_to_va(0x70000000u, 0x1000u, &cached) == 0u);
+    assert(s1_photo_test_addr_to_va(0x84000010u, 0x1000u, &cached) == 0u);
+    assert(s1_photo_test_addr_to_va(0x960FF000u, 0x2000u, &cached) == 0u);
+
+    /* 2. Still-DAG 0x110B serialization: CDU (idx 2) precedes Resizer (idx 3) on same y_addr */
+    uint8_t ctx_buf[0x40];
+    uint8_t stages[5u * S1_DAG_STAGE_STRIDE];
+    uint8_t cfg[0x210];
+    uint32_t desc_shared[4] = { 1u, 0u, 0x88000000u, 0u };
+    uint32_t desc_other[4]  = { 1u, 0u, 0x8C000000u, 0u };
+    memset(ctx_buf, 0, sizeof(ctx_buf));
+    memset(stages, 0, sizeof(stages));
+    memset(cfg, 0, sizeof(cfg));
+    *(uint8_t **)(ctx_buf + 0x14u) = stages;
+    *(uint8_t **)(ctx_buf + 0x24u) = cfg;
+
+    /* Stage 0: ISP (kind=0), Stage 1: RAW (kind=2, dep=0),
+     * Stage 2: CDU (kind=4, dep=bit0, shared Y),
+     * Stage 3: Resizer (kind=1, dep=bit0, shared Y),
+     * Stage 4: Thumbnail CDU (kind=4, dep=bit3, other Y) */
+    const uint32_t kinds[5] = { 0u, 2u, 4u, 1u, 4u };
+    const uint32_t deps[5]  = { 0u, 1u, 1u, 1u, (1u << 3) };
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        uint8_t *st = stages + i * S1_DAG_STAGE_STRIDE;
+        *(uint32_t *)(void *)(st + 0x00u)             = 0x100u + i; /* Tag to track permutation */
+        *(uint32_t *)(void *)(st + S1_DAG_OFF_DEP)    = deps[i];
+        *(uint32_t *)(void *)(st + S1_DAG_OFF_KIND)   = kinds[i];
+        if (i == 2u || i == 3u)
+            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_shared;
+        else if (i == 4u)
+            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_other;
+    }
+    /* Put stage index 2 (CDU) into cfg+0x1D8, stage index 3 (Resizer) into cfg+0x1F0,
+     * and put bitflags = 2 (intentionally < count!) into cfg+0x1F4 which MUST NOT be remapped! */
+    *(uint32_t *)(void *)(cfg + 0x1D8u) = 2u;
+    *(uint32_t *)(void *)(cfg + 0x1F0u) = 3u;
+    *(uint32_t *)(void *)(cfg + 0x1F4u) = 2u; /* Bitflags — MUST STAY 2! */
+
+    uint32_t cnt = 5u;
+    uint32_t added = s1_photo_test_dag_serialize(ctx_buf, &cnt);
+    assert(added == 1u);
+
+    /* Find new positions of old stage 2 (tag 0x102 = CDU) and old stage 3 (tag 0x103 = Resizer) */
+    uint32_t pos_cdu = 99u, pos_rsz = 99u;
+    for (uint32_t i = 0u; i < 5u; ++i) {
+        const uint8_t *st = stages + i * S1_DAG_STAGE_STRIDE;
+        uint32_t tag = *(const uint32_t *)(const void *)(st + 0x00u);
+        uint32_t dep = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_DEP);
+        uint32_t allowed = (i == 0u) ? 0u : ((1u << i) - 1u);
+        assert((dep & ~allowed) == 0u); /* Strict single-pass forward-scan invariant! */
+        if (tag == 0x102u) pos_cdu = i;
+        if (tag == 0x103u) pos_rsz = i;
+    }
+    assert(pos_rsz < pos_cdu);
+    assert((*(const uint32_t *)(const void *)(stages + pos_cdu * S1_DAG_STAGE_STRIDE + S1_DAG_OFF_DEP) & (1u << pos_rsz)) != 0u);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1D8u) == pos_cdu);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1F0u) == pos_rsz);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1F4u) == 2u); /* Bitflags UNTOUCHED! */
+
+    printf("[PASS] test_still_dag_and_mmu\n");
+}
+
+typedef struct {
+    uint8_t  visit[4000];
+    uint32_t call_cnt;
+    uint32_t fp_val;
+} PlannerTrack;
+
+static uint32_t host_fp_cb(void *ctx, int do_inv) {
+    (void)do_inv;
+    return ((PlannerTrack *)ctx)->fp_val;
+}
+
+static void planner_record_cb(void *ctx, S1PhotoPass *pass) {
+    PlannerTrack *pt = (PlannerTrack *)ctx;
+    pt->call_cnt++;
+    for (uint32_t s = 0u; s < pass->slice_count; ++s) {
+        const S1PhotoSlice *sl = &pass->slices[s];
+        for (uint32_t r = 0u; r < sl->h; ++r) {
+            uint32_t pr = sl->phys_row0 + r * sl->phys_step;
+            assert(pr < 4000u);
+            pt->visit[pr]++;
+        }
+    }
+    pt->fp_val = 0xCAFEBABEu;
+    pass->modified = 1u;
+}
+
+static void fill_cdu_param(uint8_t p[0xD0], uint32_t y_dma, uint32_t c_dma,
+                           uint32_t w, uint32_t h, uint32_t ys, uint32_t cs,
+                           uint32_t fmt48, uint32_t max_bytes) {
+    memset(p, 0, 0xD0);
+    *(uint32_t *)(void *)(p + 0x00u) = 0u;
+    *(uint32_t *)(void *)(p + 0x04u) = y_dma;
+    *(uint32_t *)(void *)(p + 0x08u) = c_dma;
+    *(uint32_t *)(void *)(p + 0x20u) = w;
+    *(uint32_t *)(void *)(p + 0x24u) = h;
+    *(uint32_t *)(void *)(p + 0x28u) = ys;
+    *(uint32_t *)(void *)(p + 0x2Cu) = cs;
+    *(uint32_t *)(void *)(p + 0x48u) = fmt48;
+    *(uint32_t *)(void *)(p + 0x74u) = max_bytes;
+}
+
+static void test_cdu_lru_exact_once_planner(void) {
+    PlannerTrack pt;
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x11223344u;
+
+    s1_photo_test_reset();
+    s1_photo_test_set_fp_cb(host_fp_cb, &pt);
+    S1PhotoEffectSpec spec;
+    spec.plugin_fourcc = 0x54455354u;
+    spec.flags         = S1_PHOTO_FLAG_DECIMATED_NV16 | S1_PHOTO_FLAG_NV12;
+    spec.min_w         = 1024u;
+    spec.min_h         = 512u;
+    spec.ctx           = &pt;
+    spec.process       = planner_record_cb;
+    S1PhotoHandle h = s1_photo_register(&spec);
+    assert(h >= 0 && s1_photo_set_active(h, 1) == 0);
+
+    uint8_t p[0xD0];
+    const uint32_t Y_DMA = 0x97000000u; /* Uncached Bank 1 */
+    const uint32_t C_DMA = 0x99000000u; /* 32 MiB apart -> roomy */
+    const uint32_t W = 6000u, H = 4000u, YS = 6016u;
+
+    /* Pass 1: k=3 decimated estimate (MCU-8 rounded h=1336 -> 4008 > 4000, wait: 1336*3*6016 <= 32 MiB)
+     * Use exact tight-pack C_DMA = Y_DMA + H*YS so Pass-1 MCU-8 clamp triggers AND Pass-2 emits phase-0 tail! */
+    const uint32_t C_TIGHT = Y_DMA + H * YS; /* Exact 4000-row plane! */
+    fill_cdu_param(p, Y_DMA, C_TIGHT, W, 1336u, YS * 3u, YS * 3u, 1u, 0xFFFFFFFFu);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+
+    /* Interleaved 160x120 EXIF thumbnail on CH1 — MUST NOT wipe LRU! */
+    fill_cdu_param(p, 0x9E000000u, 0x9E010000u, 160u, 120u, 256u, 256u, 1u, 65536u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+
+    /* Pass 2: Full 6000x4000 final encode -> remainder slices (phase 1, phase 2 + phase-0 tail!) */
+    fill_cdu_param(p, Y_DMA, C_TIGHT, W, H, YS, YS, 1u, 8000000u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 2u);
+
+    /* Pass 3: Duplicate retry of exact same frame -> MUST SKIP_DUP! */
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 2u);
+
+    /* Assert EVERY physical row 0..3999 was visited EXACTLY ONCE! */
+    for (uint32_t r = 0u; r < H; ++r)
+        assert(pt.visit[r] == 1u);
+
+    /* Unused C_DMA silence */
+    (void)C_DMA;
+    printf("[PASS] test_cdu_lru_exact_once_planner\n");
+}
+
+static void test_jpeg_bake_17_33_nv16_nv12_bayer(void) {
+    static uint32_t lut17[S1L_YCBCR17_NODES];
+    static uint32_t lut33[S1L_YCBCR33_NODES];
+    static uint8_t  y17[S1L_YCBCR17_NODES];
+    const uint32_t W = 64u, H = 36u;
+    uint8_t y_buf[64u * 36u], y_ref[64u * 36u], y_2p[64u * 36u];
+    int8_t  c_buf[64u * 36u], c_ref[64u * 36u], c_2p[64u * 36u];
+
+    /* 1. Exact 0-LSB Identity on 17^3 & 33^3 (NV16 & NV12) with DITHER_OFF */
+    s1_lut_fill_identity(lut17, 17u);
+    s1_lut_fill_identity(lut33, 33u);
+    for (uint32_t i = 0u; i < S1L_YCBCR17_NODES; ++i) y17[i] = (uint8_t)(lut17[i] & 0xFFu);
+
+    for (uint32_t r = 0u; r < H; ++r) {
+        for (uint32_t x = 0u; x < W; ++x) {
+            y_ref[r * W + x] = (uint8_t)((r * 7u + x * 4u) & 0xFFu);
+            c_ref[r * W + x] = (int8_t)((((r * 5u + x * 3u) & 0x7Fu) - 64));
+        }
+    }
+
+    for (uint32_t gi = 0u; gi < 2u; ++gi) {
+        uint8_t grid = gi ? 33u : 17u;
+        const uint32_t *lt = gi ? lut33 : lut17;
+        memcpy(y_buf, y_ref, sizeof(y_buf));
+        memcpy(c_buf, c_ref, sizeof(c_buf));
+        s1_lut_bake_host_slice(y_buf, c_buf, W, H, W, W, 0u, 1u, 1u, grid, 0u, S1_LUT_DITHER_OFF, y17, lt);
+        assert(memcmp(y_buf, y_ref, sizeof(y_buf)) == 0);
+        assert(memcmp(c_buf, c_ref, sizeof(c_buf)) == 0);
+
+        memcpy(y_buf, y_ref, sizeof(y_buf));
+        memcpy(c_buf, c_ref, sizeof(c_buf));
+        s1_lut_bake_host_slice(y_buf, c_buf, W, H, W, W, 0u, 1u, 0u, grid, 0u, S1_LUT_DITHER_OFF, y17, lt);
+        assert(memcmp(y_buf, y_ref, sizeof(y_buf)) == 0);
+        assert(memcmp(c_buf, c_ref, W * (H / 2u)) == 0);
+    }
+
+    /* 2. Cross-pass bit-exactness with 4x4 Bayer STD & STRONG on non-trivial LUT (k=3 2-pass == 1-pass!) */
+    for (uint32_t i = 0u; i < S1L_YCBCR33_NODES; ++i) {
+        uint32_t y  = lut33[i] & 0xFFu;
+        uint32_t cb = (lut33[i] >> 8) & 0xFFu;
+        uint32_t cr = (lut33[i] >> 16) & 0xFFu;
+        uint32_t yo = (y * 9u) / 10u + 12u;
+        uint32_t cbo = (cb * 7u + 128u) / 8u;
+        uint32_t cro = (cr * 9u + 128u) / 10u;
+        lut33[i] = (yo > 255u ? 255u : yo) | ((cbo & 0xFFu) << 8) | ((cro & 0xFFu) << 16);
+    }
+    for (uint8_t dm = S1_LUT_DITHER_STD; dm <= S1_LUT_DITHER_STRONG; ++dm) {
+        memcpy(y_buf, y_ref, sizeof(y_buf));
+        memcpy(c_buf, c_ref, sizeof(c_buf));
+        s1_lut_bake_host_slice(y_buf, c_buf, W, H, W, W, 0u, 1u, 1u, 33u, 0u, dm, 0, lut33);
+
+        memcpy(y_2p, y_ref, sizeof(y_2p));
+        memcpy(c_2p, c_ref, sizeof(c_2p));
+        /* Pass 1: phase 0, step 3 (rows 0,3,6,...,33) */
+        s1_lut_bake_host_slice(y_2p, c_2p, W, H / 3u, W * 3u, W * 3u, 0u, 3u, 1u, 33u, 0u, dm, 0, lut33);
+        /* Pass 2: phase 1 & phase 2, step 3 */
+        s1_lut_bake_host_slice(y_2p + W, c_2p + W, W, H / 3u, W * 3u, W * 3u, 1u, 3u, 1u, 33u, 0u, dm, 0, lut33);
+        s1_lut_bake_host_slice(y_2p + 2u * W, c_2p + 2u * W, W, H / 3u, W * 3u, W * 3u, 2u, 3u, 1u, 33u, 0u, dm, 0, lut33);
+
+        assert(memcmp(y_buf, y_2p, sizeof(y_buf)) == 0);
+        assert(memcmp(c_buf, c_2p, sizeof(c_buf)) == 0);
+    }
+
+    /* 3. Zero-DC-bias check on flat gray (Y=128) with STD & STRONG Bayer */
+    memset(y_buf, 128, sizeof(y_buf));
+    memset(c_buf, 0, sizeof(c_buf));
+    s1_lut_bake_host_slice(y_buf, c_buf, W, H, W, W, 0u, 1u, 1u, 17u, 0u, S1_LUT_DITHER_STD, y17, lut17);
+    int64_t sum_err = 0;
+    for (uint32_t i = 0u; i < W * H; ++i) sum_err += (int64_t)y_buf[i] - 128;
+    assert(sum_err == 0); /* Exact 0.000 DC bias over 4x4 tiled image! */
+
+    /* 4. Monochrome fast path: 0-LSB bit-exact Y to Color path + pure neutral C=0
+     *    (and 0-LSB bit-exact on BOTH Y and C under DITHER_OFF) */
+    for (uint32_t i = 0u; i < S1L_YCBCR17_NODES; ++i) {
+        uint32_t y = lut17[i] & 0xFFu;
+        lut17[i] = y | (128u << 8) | (128u << 16);
+        y17[i] = (uint8_t)y;
+    }
+    memcpy(y_buf, y_ref, sizeof(y_buf)); memcpy(c_buf, c_ref, sizeof(c_buf));
+    memcpy(y_2p,  y_ref, sizeof(y_2p));  memcpy(c_2p,  c_ref, sizeof(c_2p));
+    s1_lut_bake_host_slice(y_buf, c_buf, W, H, W, W, 0u, 1u, 1u, 17u, 1u, S1_LUT_DITHER_STD, y17, lut17);
+    s1_lut_bake_host_slice(y_2p,  c_2p,  W, H, W, W, 0u, 1u, 1u, 17u, 0u, S1_LUT_DITHER_STD, y17, lut17);
+    assert(memcmp(y_buf, y_2p, sizeof(y_buf)) == 0);
+    for (uint32_t i = 0u; i < W * H; ++i) assert(c_buf[i] == 0);
+
+    memcpy(y_buf, y_ref, sizeof(y_buf)); memcpy(c_buf, c_ref, sizeof(c_buf));
+    memcpy(y_2p,  y_ref, sizeof(y_2p));  memcpy(c_2p,  c_ref, sizeof(c_2p));
+    s1_lut_bake_host_slice(y_buf, c_buf, W, H, W, W, 0u, 1u, 1u, 17u, 1u, S1_LUT_DITHER_OFF, y17, lut17);
+    s1_lut_bake_host_slice(y_2p,  c_2p,  W, H, W, W, 0u, 1u, 1u, 17u, 0u, S1_LUT_DITHER_OFF, y17, lut17);
+    assert(memcmp(y_buf, y_2p, sizeof(y_buf)) == 0);
+    assert(memcmp(c_buf, c_2p, sizeof(c_buf)) == 0);
+
+    printf("[PASS] test_jpeg_bake_17_33_nv16_nv12_bayer\n");
+}
+
+int main(int argc, char **argv) {
+    assert(argc >= 2);
+    test_lut_math_and_dual_compose();
+    test_lut_plugin_e2e_and_linkage(argv[1]);
+    test_still_dag_and_mmu();
+    test_cdu_lru_exact_once_planner();
+    test_jpeg_bake_17_33_nv16_nv12_bayer();
+    printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
+    return 0;
+}

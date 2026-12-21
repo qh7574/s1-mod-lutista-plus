@@ -28,6 +28,7 @@ typedef enum {
 #define S1_UI_FLAG_CONFIRM   (1u << 0) /* ACTION 二次按 MENU/SET 确认 */
 #define S1_UI_FLAG_DISABLED  (1u << 1) /* 灰显不可交互 */
 #define S1_UI_FLAG_PERSIST   (1u << 2) /* 自动绑定 s1_kv 持久化（键名 _u<persist_id>） */
+#define S1_UI_FLAG_HIDDEN    (1u << 3) /* 动态隐藏条目（菜单与双行浮窗自动自适应跳过） */
 
 typedef enum {
     S1_UI_HOTKEY_NONE = 0,
@@ -146,11 +147,16 @@ typedef struct S1UiRuntimeState {
     uint32_t last_vg_err;
 } S1UiRuntimeState;
 
+/* Callback for pure-ASCII English text input modal (confirmed: 1=OK, 0=Cancelled) */
+typedef void (*s1_ui_text_cb_fn)(int confirmed, const char *text, void *ctx);
+
 /* Public plugin-facing UI API */
 int  s1_ui_register_plugin(const S1UiPluginDesc *desc);
 void s1_ui_show_toast(const char *msg, uint8_t kind);
 void s1_ui_invalidate(void);
 void s1_ui_open_menu(void);
 void s1_ui_close(void);
+int  s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
+                           s1_ui_text_cb_fn on_done, void *ctx);
 
 #endif /* S1_UI_ABI_H */

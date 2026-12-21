@@ -14,9 +14,13 @@
 #include "s1_kv_abi.h"
 #include "s1_key_abi.h"
 #include "s1_ui_abi.h"
+#include "s1_fs_abi.h"
+#include "s1_heap_abi.h"
+#include "s1_style_abi.h"
+#include "s1_photo_abi.h"
 
 #define S1_SDK_ABI_MAJOR        2u
-#define S1_SDK_ABI_MINOR        1u
+#define S1_SDK_ABI_MINOR        2u
 
 #define S1_CORE_STATE_MAGIC     0x53433153u /* "S1CS" */
 #define S1_PLUGIN_HDR_MAGIC     0x4C503153u /* "S1PL" */
@@ -175,6 +179,38 @@ typedef struct S1SdkApi {
     int         (*ui_register_plugin)(const S1UiPluginDesc *desc);
     void        (*ui_show_toast)(const char *msg, uint8_t kind);
     void        (*ui_invalidate)(void);
+
+    /* --- v2.2 Lutista+ LUT & Photo Pipeline extensions (strictly tail-appended) --- */
+    int         (*fs_dir_list)(const char *dir_path, s1_dir_cb_fn cb, void *ctx);
+    int         (*fs_mkdir)(const char *dir_path);
+    int         (*fs_file_exists)(const char *path);
+    int         (*fs_dir_exists)(const char *dir_path);
+    int         (*fs_unlink)(const char *path);
+    int64_t     (*vfs_seek64)(void *handle_28b, int64_t offset, uint32_t whence);
+    int64_t     (*vfs_size64)(void *handle_28b);
+
+    void       *(*heap_alloc)(uint32_t size, uint32_t align);
+    void        (*heap_free)(void *ptr);
+    void        (*heap_get_stats)(S1HeapStats *out_stats);
+
+    uint8_t     (*style_get_fw_raw)(void);
+    uint8_t     (*style_from_fw_raw)(uint8_t fw_raw);
+    int         (*style_to_fw_raw)(uint8_t style_id);
+    uint8_t     (*style_parse_tag)(const char *tag);
+    const char *(*style_label)(uint8_t style_id);
+    const char *(*style_short_tag)(uint8_t style_id);
+    int         (*style_apply_safe)(uint8_t style_id);
+
+    int         (*ui_open_text_input)(const char *title, const char *initial, uint8_t max_len,
+                                      s1_ui_text_cb_fn on_done, void *ctx);
+
+    /* Core Photo Pipeline Service (CDU JPEG + Still-DAG + RTOS Yield) */
+    S1PhotoHandle (*photo_register)(const S1PhotoEffectSpec *spec);
+    int           (*photo_unregister)(S1PhotoHandle h);
+    int           (*photo_set_active)(S1PhotoHandle h, int active);
+    void          (*photo_bump_cfg_gen)(void);
+    void          (*photo_get_stats)(S1PhotoStats *out);
+    void          (*yield_ms)(uint32_t ms);
 } S1SdkApi;
 
 typedef int (*s1_plugin_init_fn)(const S1SdkApi *api);

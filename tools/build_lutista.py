@@ -40,10 +40,9 @@ OBJDUMP = "arm-none-eabi-objdump"
 NM = "arm-none-eabi-nm"
 SIZE = "arm-none-eabi-size"
 
-CFLAGS = [
+CFLAGS_BASE = [
     "-mcpu=cortex-a7",
     "-mthumb",
-    "-mfloat-abi=soft",
     "-mno-unaligned-access",
     "-Os",
     "-ffreestanding",
@@ -59,6 +58,8 @@ CFLAGS = [
     "-Wextra",
     "-Werror",
 ]
+CFLAGS_SOFT = [*CFLAGS_BASE, "-mfloat-abi=soft"]
+CFLAGS_NEON = [*CFLAGS_BASE, "-mfpu=neon-vfpv4", "-mfloat-abi=softfp"]
 
 FPU_INSN_RE = re.compile(
     r"\t(vmov|vldr|vstr|vpush|vpop|vadd|vsub|vmul|vdiv|vcvt|vcmp|vmrs|vmsr|vmla|vmls|vabs|vneg|vsqrt)\b"
@@ -83,6 +84,10 @@ def run_host_tests() -> None:
         str(CORE_DIR / "s1_kv.c"),
         str(CORE_DIR / "s1_key.c"),
         str(CORE_DIR / "s1_ui_mgr.c"),
+        str(CORE_DIR / "s1_fs.c"),
+        str(CORE_DIR / "s1_heap.c"),
+        str(CORE_DIR / "s1_style.c"),
+        str(CORE_DIR / "s1_photo.c"),
         str(TEST_DIR / "test_lutista_host.c"),
         "-o", str(bin_path),
     ]
@@ -91,11 +96,40 @@ def run_host_tests() -> None:
     print(out.strip())
 
 
-def audit_elf_and_stack(elf_path: Path, su_files: list[Path], max_stack: int = 1024) -> None:
+def run_lut_host_tests() -> None:
+    bin_path = BUILD_DIR / "test_lut_plugin_host"
+    sample_root = BUILD_DIR / "_host_sd_lut"
+    if sample_root.exists():
+        import shutil
+        shutil.rmtree(sample_root)
+    run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(sample_root / "LUT")])
+    cmd = [
+        "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
+        f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{PLUG_DIR}",
+        str(CORE_DIR / "s1_hook.c"),
+        str(CORE_DIR / "s1_kv.c"),
+        str(CORE_DIR / "s1_key.c"),
+        str(CORE_DIR / "s1_ui_mgr.c"),
+        str(CORE_DIR / "s1_fs.c"),
+        str(CORE_DIR / "s1_heap.c"),
+        str(CORE_DIR / "s1_style.c"),
+        str(CORE_DIR / "s1_photo.c"),
+        str(TEST_DIR / "test_lut_plugin_host.c"),
+        "-o", str(bin_path),
+    ]
+    run(cmd)
+    out = run([str(bin_path), str(sample_root)])
+    print(out.strip())
+
+
+def audit_elf_and_stack(
+    elf_path: Path, su_files: list[Path], max_stack: int = 1024, allow_neon: bool = False
+) -> None:
     dis = run([OBJDUMP, "-d", str(elf_path)])
-    fpu_hits = [ln.strip() for ln in dis.splitlines() if FPU_INSN_RE.search(ln)]
-    if fpu_hits:
-        raise RuntimeError(f"Zero-FPU violation in {elf_path.name}: {fpu_hits[:5]}")
+    if not allow_neon:
+        fpu_hits = [ln.strip() for ln in dis.splitlines() if FPU_INSN_RE.search(ln)]
+        if fpu_hits:
+            raise RuntimeError(f"Zero-FPU violation in {elf_path.name}: {fpu_hits[:5]}")
     blx_hits = [ln.strip() for ln in dis.splitlines() if ARM_BLX_IMM_RE.search(ln)]
     if blx_hits:
         raise RuntimeError(f"Zero-ARM-BLX violation in {elf_path.name}: {blx_hits[:5]}")
@@ -141,7 +175,9 @@ def build_blob(
     hdr_magic: int,
     abi_minor: int,
     out_file: Path,
+    allow_neon: bool = False,
 ) -> None:
+    cflags = CFLAGS_NEON if allow_neon else CFLAGS_SOFT
     ld_path = BUILD_DIR / f"{name}.ld"
     elf_path = BUILD_DIR / f"{name}.elf"
     raw_path = BUILD_DIR / f"{name}.raw"
@@ -161,12 +197,12 @@ SECTIONS {{
     objs, sus = [], []
     for src in sources:
         obj = BUILD_DIR / f"{name}_{src.stem}.o"
-        run([GCC, *CFLAGS, f"-I{ABI_DIR}", f"-I{CORE_DIR}", "-c", str(src), "-o", str(obj)])
+        run([GCC, *cflags, f"-I{ABI_DIR}", f"-I{CORE_DIR}", "-c", str(src), "-o", str(obj)])
         objs.append(str(obj))
         sus.append(obj.with_suffix(".su"))
 
-    run([GCC, *CFLAGS, "-nostdlib", "-Wl,--gc-sections", f"-T{ld_path}", *objs, "-o", str(elf_path)])
-    audit_elf_and_stack(elf_path, sus)
+    run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", f"-T{ld_path}", *objs, "-o", str(elf_path)])
+    audit_elf_and_stack(elf_path, sus, allow_neon=allow_neon)
     run([OBJCOPY, "-O", "binary", str(elf_path), str(raw_path)])
 
     payload = raw_path.read_bytes()
@@ -196,6 +232,7 @@ def main() -> None:
     SD_OUT.mkdir(parents=True, exist_ok=True)
 
     run_host_tests()
+    run_lut_host_tests()
 
     build_blob(
         name="S1_DK",
@@ -206,26 +243,31 @@ def main() -> None:
             CORE_DIR / "s1_key.c",
             CORE_DIR / "s1_ui_mgr.c",
             CORE_DIR / "s1_ui_render.c",
+            CORE_DIR / "s1_fs.c",
+            CORE_DIR / "s1_heap.c",
+            CORE_DIR / "s1_style.c",
+            CORE_DIR / "s1_photo.c",
         ],
         base_va=S1_MOD_LOAD_VA,
         max_size=S1_MOD_MAX_SIZE,
         entry_section=".text.s1_core_main",
         entry_sym="s1_core_main",
         hdr_magic=S1_DK_HDR_MAGIC,
-        abi_minor=1,
+        abi_minor=2,
         out_file=SD_OUT / "S1_DK.BIN",
     )
 
     build_blob(
-        name="DEMO",
-        sources=[PLUG_DIR / "demo_plugin.c"],
+        name="LUT",
+        sources=[PLUG_DIR / "lut_plugin.c"],
         base_va=S1_PLUGIN_ARENA_VA + 0 * S1_PLUGIN_SLOT_SIZE,
         max_size=S1_PLUGIN_SLOT_SIZE,
         entry_section=".text.plugin_init",
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
-        abi_minor=1,
-        out_file=SD_OUT / "DEMO.S1P",
+        abi_minor=2,
+        out_file=SD_OUT / "LUT.S1P",
+        allow_neon=True,
     )
 
     build_blob(
@@ -242,12 +284,15 @@ def main() -> None:
 
     (SD_OUT / "S1_PLUG.LST").write_bytes(
         b"# Lutista+ Plugin List (DC-S1 V2.40)\r\n"
-        b"DEMO.S1P\r\n"
+        b"LUT.S1P\r\n"
         b"BACKUP.S1P\r\n"
     )
 
+    # Generate sample LUTs under out/sd_card/LUT/ for immediate QEMU & first-boot testing
+    run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(SD_OUT / "LUT")])
+
     sums = []
-    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "DEMO.S1P", "BACKUP.S1P"]:
+    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "BACKUP.S1P"]:
         h = hashlib.sha256((SD_OUT / fn).read_bytes()).hexdigest()
         sums.append(f"{h}  {fn}")
     (SD_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")

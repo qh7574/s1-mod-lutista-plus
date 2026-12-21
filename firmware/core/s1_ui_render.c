@@ -26,6 +26,8 @@ extern const S1UiItem *s1_ui_get_active_picker(uint16_t *out_cursor);
 extern uint16_t    s1_ui_picker_count(const S1UiItem *it);
 extern void        s1_ui_picker_label(const S1UiItem *it, uint16_t idx, char *buf, uint32_t cap);
 extern int         s1_ui_is_tab_focused(void);
+extern int         s1_ui_get_text_input_state(const char **out_title, const char **out_buf,
+                                              uint8_t *out_max, uint8_t *out_row, uint8_t *out_col);
 extern void        s1_ui_close(void);
 
 /* Khronos EGL 1.4 / OpenVG 1.1 constants */
@@ -284,6 +286,38 @@ static const char *resolve_bilingual(const char *src, char *tmp, uint32_t cap) {
     return sep + 1;
 }
 
+static void fit_cell_text(const char *src, char *dst, uint32_t cap, int32_t max_px, uint8_t sz) {
+    char btmp[48];
+    const char *s = resolve_bilingual(src, btmp, sizeof(btmp));
+    if (!dst || cap < 4u) return;
+    int32_t px = 0;
+    uint32_t p = 0u, safe_p = 0u;
+    int32_t ell_px = ((int32_t)sz * 64) / 100;
+    int truncated = 0;
+    while (s[p]) {
+        uint8_t c = (uint8_t)s[p];
+        uint32_t clen = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+        int32_t cw = (c < 0x80u) ? (((int32_t)sz * 58) / 100) : (int32_t)sz;
+        if (px + cw > max_px || p + clen >= cap) {
+            truncated = 1;
+            break;
+        }
+        if (px + cw + ell_px <= max_px && p + clen + 2u < cap)
+            safe_p = p + clen;
+        for (uint32_t j = 0u; j < clen && s[p + j]; ++j)
+            dst[p + j] = s[p + j];
+        p += clen;
+        px += cw;
+    }
+    if (truncated) {
+        dst[safe_p] = '.';
+        dst[safe_p + 1u] = '.';
+        dst[safe_p + 2u] = '\0';
+    } else {
+        dst[p] = '\0';
+    }
+}
+
 static void draw_text_ex(int32_t surf_h, int32_t x, int32_t y_pos, uint8_t sz,
                          uint32_t rgba, const char *utf8, int centered) {
     if (!utf8 || !utf8[0] || !fdl_ready()) return;
@@ -401,6 +435,74 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
     draw_rect(surf_h, px, py + hdr_h - 1, pw, 1, COL_BORDER, VG_FILL_PATH);
     draw_brand_mark_centered(surf_h, px, brand_w, py, hdr_h, f_brand);
     draw_rect(surf_h, px + brand_w, py + 1, 1, hdr_h - 1, COL_BORDER, VG_FILL_PATH);
+
+    /* Pure-ASCII English 4x10 Grid Text Input Modal */
+    const char *txt_title = 0, *txt_buf = 0;
+    uint8_t txt_max = 15u, txt_row = 0u, txt_col = 0u;
+    if (s1_ui_get_text_input_state(&txt_title, &txt_buf, &txt_max, &txt_row, &txt_col)) {
+        static const char k_grid[40] = {
+            '0','1','2','3','4','5','6','7','8','9',
+            'A','B','C','D','E','F','G','H','I','J',
+            'K','L','M','N','O','P','Q','R','S','T',
+            'U','V','W','X','Y','Z','_','-','<','#'
+        };
+        draw_text(surf_h, px + brand_w + 24, py + (hdr_h - (int32_t)f_tab_a) / 2,
+                  f_tab_a, COL_ORANGE, txt_title);
+        draw_text(surf_h, px + pw - (hi ? 160 : 120), py + (hdr_h - (int32_t)f_sub) / 2,
+                  f_sub, COL_TEXT_MUTED, "ASCII ONLY");
+
+        /* Live text box */
+        int32_t bx = px + (hi ? 44 : 28);
+        int32_t bw = pw - (hi ? 88 : 56);
+        int32_t by = py + hdr_h + (hi ? 24 : 16);
+        int32_t bh = hi ? 74 : 52;
+        draw_rect(surf_h, bx, by, bw, bh, COL_BG_DARK, VG_FILL_PATH);
+        draw_rect(surf_h, bx, by, bw, bh, COL_ORANGE, VG_STROKE_PATH);
+
+        char disp_buf[32];
+        uint32_t dl = 0u;
+        while (txt_buf && txt_buf[dl] && dl < 28u) { disp_buf[dl] = txt_buf[dl]; dl++; }
+        disp_buf[dl++] = '_';
+        disp_buf[dl] = '\0';
+        draw_text(surf_h, bx + 20, by + (bh - (int32_t)f_main) / 2, f_main, COL_WHITE, disp_buf);
+
+        /* 4x10 Key Grid */
+        int32_t gx = bx;
+        int32_t gy = by + bh + (hi ? 24 : 16);
+        int32_t gap = hi ? 8 : 6;
+        int32_t cw = (bw - gap * 9) / 10;
+        int32_t ch = (ph - hdr_h - ftr_h - bh - (hi ? 88 : 60) - gap * 3) / 4;
+
+        for (uint8_t r = 0u; r < 4u; ++r) {
+            for (uint8_t c = 0u; c < 10u; ++c) {
+                uint32_t idx = (uint32_t)r * 10u + (uint32_t)c;
+                int sel = (r == txt_row && c == txt_col);
+                int32_t cx = gx + (int32_t)c * (cw + gap);
+                int32_t cy = gy + (int32_t)r * (ch + gap);
+                uint32_t bg = sel ? COL_ORANGE : (idx == 39u ? COL_CYAN_TINT : COL_BG_HDR);
+                uint32_t bd = sel ? COL_ORANGE : (idx == 39u ? COL_CYAN : COL_BORDER);
+                uint32_t tc = sel ? COL_BLACK  : (idx == 39u ? COL_CYAN : COL_WHITE);
+                draw_rect(surf_h, cx, cy, cw, ch, bg, VG_FILL_PATH);
+                draw_rect(surf_h, cx, cy, cw, ch, bd, VG_STROKE_PATH);
+                if (idx == 38u) {
+                    draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_sub, tc, "DEL");
+                } else if (idx == 39u) {
+                    draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_sub, tc, "OK");
+                } else {
+                    char chs[2] = { k_grid[idx], '\0' };
+                    draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_main, tc, chs);
+                }
+            }
+        }
+
+        int32_t fy = py + ph - ftr_h;
+        draw_rect(surf_h, px + 1, fy, pw - 2, ftr_h - 1, COL_BG_HDR, VG_FILL_PATH);
+        draw_rect(surf_h, px, fy, pw, 1, COL_BORDER, VG_FILL_PATH);
+        draw_text(surf_h, px + 18, fy + (ftr_h - (int32_t)f_sub) / 2, f_sub, COL_ORANGE, "INPUT");
+        draw_text(surf_h, px + pw - (hi ? 660 : 480), fy + (ftr_h - (int32_t)f_sub) / 2,
+                  f_sub, COL_TEXT_MUTED, "方向键:选字  SET:输入/OK  Fn1:退格  BACK:取消|Move:Dir  SET:Type/OK  BACK:Cancel");
+        return;
+    }
 
     uint16_t pcur = 0u;
     const S1UiItem *picker = s1_ui_get_active_picker(&pcur);
@@ -665,17 +767,34 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
               f_sub, COL_CYAN, "LOCKED");
     draw_rect(surf_h, mx, fy + hdr_h - 1, fw, 1, COL_BORDER, VG_FILL_PATH);
 
-    /* Row 1: Option Selector Strip */
+    /* Row 1: Adaptive Scrollable Option Selector Strip (max 5 spacious columns with | dividers) */
     int32_t r1_y = fy + hdr_h;
-    int32_t col_w = fw / (int32_t)cnt;
-    for (uint16_t i = 0u; i < cnt; ++i) {
+    uint16_t r1_vis = (cnt > 5u) ? 5u : cnt;
+    int32_t r1_w0 = 0;
+    if (cnt > r1_vis) {
+        r1_w0 = (int32_t)cur - 2;
+        if (r1_w0 < 0) r1_w0 = 0;
+        if (r1_w0 > (int32_t)(cnt - r1_vis)) r1_w0 = (int32_t)(cnt - r1_vis);
+    }
+    int32_t r1_pad = (cnt > r1_vis) ? 24 : 0;
+    if (r1_w0 > 0)
+        draw_text_center(surf_h, mx + 12, r1_y + r1_h / 2, f_sub, COL_ORANGE, "<");
+    if (r1_w0 + (int32_t)r1_vis < (int32_t)cnt)
+        draw_text_center(surf_h, mx + fw - 12, r1_y + r1_h / 2, f_sub, COL_ORANGE, ">");
+
+    int32_t inner_x = mx + r1_pad;
+    int32_t inner_w = fw - r1_pad * 2;
+    int32_t col_w = inner_w / (int32_t)r1_vis;
+    for (uint16_t k = 0u; k < r1_vis; ++k) {
+        uint16_t i = (uint16_t)(r1_w0 + (int32_t)k);
         int sel = (i == cur);
-        int32_t cx = mx + (int32_t)i * col_w;
+        int32_t cx = inner_x + (int32_t)k * col_w;
+        int32_t cw = (k + 1u == r1_vis) ? (inner_x + inner_w - cx) : col_w;
         if (sel) {
-            draw_rect(surf_h, cx, r1_y, col_w, r1_h, COL_ORANGE_TINT, VG_FILL_PATH);
-            draw_rect(surf_h, cx, r1_y + r1_h - 4, col_w, 4, COL_ORANGE, VG_FILL_PATH);
+            draw_rect(surf_h, cx, r1_y, cw, r1_h, COL_ORANGE_TINT, VG_FILL_PATH);
+            draw_rect(surf_h, cx, r1_y + r1_h - 4, cw, 4, COL_ORANGE, VG_FILL_PATH);
         }
-        if (i > 0u) draw_rect(surf_h, cx, r1_y, 1, r1_h, COL_BORDER, VG_FILL_PATH);
+        if (k > 0u) draw_rect(surf_h, cx, r1_y, 1, r1_h, COL_BORDER, VG_FILL_PATH);
         draw_text(surf_h, cx + 10, r1_y + 8, f_sub, sel ? COL_WHITE : COL_TEXT_MUTED, items[i]->label);
 
         char sv[36]; sv[0] = '\0';
@@ -695,9 +814,12 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
         } else if (items[i]->type == S1_UI_INT) {
             fmt_int_item(items[i], sv, sizeof(sv));
         }
-        if (sv[0])
+        if (sv[0]) {
+            char fit[36];
+            fit_cell_text(sv, fit, sizeof(fit), cw - 16, f_sub);
             draw_text(surf_h, cx + 10, r1_y + r1_h / 2 + 2, f_sub,
-                      sel ? COL_ORANGE : (is_on ? COL_CYAN : COL_TEXT_MUTED), sv);
+                      sel ? COL_ORANGE : (is_on ? COL_CYAN : COL_TEXT_MUTED), fit);
+        }
     }
 
     /* Row 2: Concrete Choices / Value Editor */
@@ -746,8 +868,10 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
                                      picked ? COL_BLACK : COL_TEXT_DIM, act->u.enm.opts[e]);
                 } else {
                     s1_ui_picker_label(act, e, ebuf, sizeof(ebuf));
+                    char fit2[40];
+                    fit_cell_text(ebuf, fit2, sizeof(fit2), pw - 12, f_sub);
                     draw_text_center(surf_h, px + pw / 2, r2_y + r2_h / 2, f_sub,
-                                     picked ? COL_BLACK : COL_TEXT_DIM, ebuf);
+                                     picked ? COL_BLACK : COL_TEXT_DIM, fit2);
                 }
                 px += pw + 8;
             }

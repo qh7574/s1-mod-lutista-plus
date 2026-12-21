@@ -153,6 +153,7 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     s1_kv_set_loading_owner(rel_name);
     s1_key_set_loading_owner((int32_t)slot);
     s1_ui_set_loading_owner((int32_t)slot, rel_name);
+    s1_photo_set_loading_owner((int32_t)slot);
 
     s1_plugin_init_fn entry = (s1_plugin_init_fn)(uintptr_t)hdr.entry_addr;
     int rc = entry(&g_sdk_api);
@@ -161,10 +162,12 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     s1_kv_set_loading_owner(0);
     s1_key_set_loading_owner(-1);
     s1_ui_set_loading_owner(-1, 0);
+    s1_photo_set_loading_owner(-1);
 
     if (rc != 0) {
         (void)s1_hook_remove_owner((int32_t)slot);
         (void)s1_key_remove_owner((int32_t)slot);
+        s1_photo_remove_owner((int32_t)slot);
         info->init_rc = (uint8_t)(rc & 0xFF);
         core_log_str("PLUG_INIT_FAIL");
         return -6;
@@ -244,10 +247,12 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     cs->struct_size = (uint32_t)sizeof(S1CoreState);
 
     s1_hook_init(env);
+    s1_heap_init();
     s1_kv_init(env->drive_idx);
     (void)s1_key_init();
     (void)s1_ui_init();
     (void)s1_ui_render_init();
+    (void)s1_photo_init();
 
     /* Populate v2.0 + v2.1 SDK API table */
     g_sdk_api.abi_major            = S1_SDK_ABI_MAJOR;
@@ -290,7 +295,33 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.ui_show_toast        = s1_ui_show_toast;
     g_sdk_api.ui_invalidate        = s1_ui_invalidate;
 
-    core_log_str("LUTISTA_CORE_2_1");
+    /* v2.2 Lutista+ LUT & Photo Pipeline extensions */
+    g_sdk_api.fs_dir_list          = s1_fs_dir_list;
+    g_sdk_api.fs_mkdir             = s1_fs_mkdir;
+    g_sdk_api.fs_file_exists       = s1_fs_file_exists;
+    g_sdk_api.fs_dir_exists        = s1_fs_dir_exists;
+    g_sdk_api.fs_unlink            = s1_fs_unlink;
+    g_sdk_api.vfs_seek64           = s1_fs_vfs_seek64;
+    g_sdk_api.vfs_size64           = s1_fs_vfs_size64;
+    g_sdk_api.heap_alloc           = s1_heap_alloc;
+    g_sdk_api.heap_free            = s1_heap_free;
+    g_sdk_api.heap_get_stats       = s1_heap_get_stats;
+    g_sdk_api.style_get_fw_raw     = s1_style_get_fw_raw;
+    g_sdk_api.style_from_fw_raw    = s1_style_from_fw_raw;
+    g_sdk_api.style_to_fw_raw      = s1_style_to_fw_raw;
+    g_sdk_api.style_parse_tag      = s1_style_parse_tag;
+    g_sdk_api.style_label          = s1_style_label;
+    g_sdk_api.style_short_tag      = s1_style_short_tag;
+    g_sdk_api.style_apply_safe     = s1_style_apply_safe;
+    g_sdk_api.ui_open_text_input   = s1_ui_open_text_input;
+    g_sdk_api.photo_register       = s1_photo_register;
+    g_sdk_api.photo_unregister     = s1_photo_unregister;
+    g_sdk_api.photo_set_active     = s1_photo_set_active;
+    g_sdk_api.photo_bump_cfg_gen   = s1_photo_bump_cfg_gen;
+    g_sdk_api.photo_get_stats      = s1_photo_get_stats;
+    g_sdk_api.yield_ms             = s1_photo_yield_ms;
+
+    core_log_str("LUTISTA_CORE_2_2");
 
     char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
     core_load_plugins_from_list(drv);

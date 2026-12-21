@@ -64,7 +64,11 @@ def load_elf_syms(elf_path: Path) -> dict[str, int]:
     return syms
 
 
-def inject_fat32_root_files(disk_path: Path, files: list[tuple[str, bytes]]) -> None:
+def inject_fat32_files(
+    disk_path: Path,
+    root_files: list[tuple[str, bytes]],
+    subdirs: dict[str, list[tuple[str, bytes]]] | None = None,
+) -> None:
     with disk_path.open("r+b") as f:
         bpb = f.read(512)
         bps = struct.unpack_from("<H", bpb, 11)[0]
@@ -105,34 +109,50 @@ def inject_fat32_root_files(disk_path: Path, files: list[tuple[str, bytes]]) -> 
                 fat_set(cl, out[i + 1] if i + 1 < len(out) else 0x0FFFFFFF)
             return out
 
-        for name83, data in files:
+        def make_83(name83: str) -> bytes:
             base, _, ext = name83.upper().partition(".")
-            short_name = (base.ljust(8) + ext.ljust(3)).encode("ascii")
+            return (base[:8].ljust(8) + ext[:3].ljust(3)).encode("ascii")
+
+        def put_dir_entry(dir_buf: bytearray, short_name: bytes, attr: int, first_cl: int, size: int) -> None:
+            slot_off = None
+            for off in range(0, len(dir_buf), 32):
+                if dir_buf[off : off + 11] == short_name:
+                    slot_off = off
+                    break
+                if dir_buf[off] in (0x00, 0xE5) and slot_off is None:
+                    slot_off = off
+            if slot_off is None:
+                raise RuntimeError("FAT32 directory full")
+            ent = bytearray(32)
+            ent[0:11] = short_name
+            ent[11] = attr
+            struct.pack_into("<H", ent, 20, (first_cl >> 16) & 0xFFFF)
+            struct.pack_into("<H", ent, 26, first_cl & 0xFFFF)
+            struct.pack_into("<I", ent, 28, size)
+            dir_buf[slot_off : slot_off + 32] = ent
+
+        def write_file_into(dir_buf: bytearray, name83: str, data: bytes) -> None:
             n_clus = max(1, (len(data) + clus_bytes - 1) // clus_bytes)
             chain = alloc_clusters(n_clus)
             for i, cl in enumerate(chain):
                 chunk = data[i * clus_bytes : (i + 1) * clus_bytes]
                 f.seek(data_off + (cl - 2) * clus_bytes)
                 f.write(chunk + b"\x00" * (clus_bytes - len(chunk)))
+            put_dir_entry(dir_buf, make_83(name83), 0x20, chain[0], len(data))
 
-            slot_off = None
-            for off in range(0, clus_bytes, 32):
-                if root_dir[off : off + 11] == short_name:
-                    slot_off = off
-                    break
-                if root_dir[off] in (0x00, 0xE5) and slot_off is None:
-                    slot_off = off
-            if slot_off is None:
-                raise RuntimeError("Root directory full")
+        for name83, data in root_files:
+            write_file_into(root_dir, name83, data)
 
-            first_cl = chain[0]
-            ent = bytearray(32)
-            ent[0:11] = short_name
-            ent[11] = 0x20
-            struct.pack_into("<H", ent, 20, (first_cl >> 16) & 0xFFFF)
-            struct.pack_into("<H", ent, 26, first_cl & 0xFFFF)
-            struct.pack_into("<I", ent, 28, len(data))
-            root_dir[slot_off : slot_off + 32] = ent
+        for dname, dfiles in (subdirs or {}).items():
+            dcl = alloc_clusters(1)[0]
+            sub_buf = bytearray(clus_bytes)
+            put_dir_entry(sub_buf, b".          ", 0x10, dcl, 0)
+            put_dir_entry(sub_buf, b"..         ", 0x10, 0, 0)
+            for fn, fdata in dfiles:
+                write_file_into(sub_buf, fn, fdata)
+            f.seek(data_off + (dcl - 2) * clus_bytes)
+            f.write(sub_buf)
+            put_dir_entry(root_dir, make_83(dname), 0x10, dcl, 0)
 
         for i in range(nfats):
             f.seek(fat0_off + i * fatsz * bps)
@@ -235,9 +255,22 @@ def read_telemetry(sess: GPU080LiveSession, syms: dict[str, int]) -> dict:
         }
 
     sites = {}
-    for addr in (0x00403C8C, 0x004044F4, 0x005CAFD4, 0x00F6B2DC, 0x00F72698):
+    for addr in (
+        0x00403C8C, 0x004044F4, 0x005CAFD4, 0x00F6B2DC, 0x00F72698,
+        0x005E00E0, 0x0025B18C, 0x0025B158, 0x0025B178,
+    ):
         hw0, hw1 = struct.unpack("<HH", read_guest(sess, addr, 4))
         sites[f"{addr:#010x}"] = f"{hw0:04x} {hw1:04x}"
+
+    photo_st = {}
+    if "s_hooks_installed" in syms:
+        photo_st["hooks_installed"] = read_guest(sess, syms["s_hooks_installed"], 1)[0]
+    if "s_active_count" in syms:
+        photo_st["active_count"] = read_u32(sess, syms["s_active_count"])
+    if "s_dag_refcount" in syms:
+        photo_st["dag_refcount"] = read_u32(sess, syms["s_dag_refcount"])
+    if "s_cdu_calls" in syms:
+        photo_st["cdu_calls"] = read_u32(sess, syms["s_cdu_calls"])
 
     return {
         "env": env,
@@ -254,6 +287,7 @@ def read_telemetry(sess: GPU080LiveSession, syms: dict[str, int]) -> dict:
         "stock": stock,
         "ui": ui_st,
         "key": key_st,
+        "photo": photo_st,
         "sites": sites,
     }
 
@@ -312,17 +346,24 @@ def main() -> None:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     assert SAFE_NAND.is_file(), f"Missing {SAFE_NAND}"
     assert SEED_NVME.is_file(), f"Missing {SEED_NVME}"
-    for req in ("S1_DK.BIN", "S1_PLUG.LST", "DEMO.S1P", "BACKUP.S1P"):
+    for req in ("S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "BACKUP.S1P"):
         assert (SD_DIR / req).is_file(), f"Missing {SD_DIR / req} (run build_lutista.py first)"
 
     syms = load_elf_syms(BUILD_DIR / "S1_DK.elf")
+    lut_syms = load_elf_syms(BUILD_DIR / "LUT.elf")
     test_disk = BUILD_DIR / "nvme_lutista_test.raw"
     subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", str(SEED_NVME), str(test_disk)], check=True)
-    inject_fat32_root_files(test_disk, [(n, (SD_DIR / n).read_bytes()) for n in ("S1_DK.BIN", "S1_PLUG.LST", "DEMO.S1P", "BACKUP.S1P")])
+    lut_dir = SD_DIR / "LUT"
+    lut_files = [(p.name, p.read_bytes()) for p in sorted(lut_dir.iterdir()) if p.is_file()]
+    inject_fat32_files(
+        test_disk,
+        [(n, (SD_DIR / n).read_bytes()) for n in ("S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "BACKUP.S1P")],
+        subdirs={"LUT": lut_files},
+    )
 
     work_disk: Path | None = None
-    sess = GPU080LiveSession(max_seconds=220, nand_image=SAFE_NAND, seed_disk=test_disk,
-                             firmware_label="Lutista+ Core v2.1 Verification")
+    sess = GPU080LiveSession(max_seconds=240, nand_image=SAFE_NAND, seed_disk=test_disk,
+                             firmware_label="Lutista+ Core v2.2 + LUT.S1P Verification")
     try:
         sess.start()
         print("[QEMU] Waiting for boot & NVMe mount...", flush=True)
@@ -371,11 +412,33 @@ def main() -> None:
 
         assert tel_hud["env"]["loaded"] == 1 and tel_hud["env"]["stage2_rc"] == 0, tel_hud["env"]
         assert tel_hud["core"]["plugins_loaded"] == 2 and tel_hud["core"]["plugins_failed"] == 0, tel_hud["core"]
-        assert "LUTISTA_CORE_2_1" in tel_hud["core"]["log"], tel_hud["core"]["log"]
-        assert "DEMO_OK" in tel_hud["core"]["log"] and "BAK_OK" in tel_hud["core"]["log"], tel_hud["core"]["log"]
+        assert "LUTISTA_CORE_2_2" in tel_hud["core"]["log"], tel_hud["core"]["log"]
+        assert "LUT_PLUGIN_OK" in tel_hud["core"]["log"] and "BAK_OK" in tel_hud["core"]["log"], tel_hud["core"]["log"]
         assert tel_hud["ui"].get("pb1_hooks_installed") == 1, f"PB1 hooks not installed: {tel_hud['ui']}"
 
-        # --- Test A: Live View Long-Press Fn1 -> 2-Row Translucent Quick Float ---
+        cat_cnt = read_u32(sess, lut_syms["s_cat_cnt"])
+        pr_cnt = read_u32(sess, lut_syms["s_preset_cnt"])
+        print(f"[QEMU] LUT.S1P loaded: catalog={cat_cnt} presets={pr_cnt} photo_style={read_guest(sess, 0x029003CE, 1)[0]:#x}", flush=True)
+        assert cat_cnt == len(lut_files), f"Expected {len(lut_files)} scanned LUTs, got {cat_cnt}"
+        assert pr_cnt == 0, f"Expected initially empty presets (0), got {pr_cnt}"
+
+        def wait_settled(max_s: float = 4.5) -> None:
+            last_b = -1
+            stable_since = time.monotonic()
+            t_s = time.monotonic()
+            while time.monotonic() - t_s < max_s:
+                cur_b = (sess.last_frame or {}).get("batch", 0)
+                if cur_b != last_b:
+                    last_b = cur_b
+                    stable_since = time.monotonic()
+                elif time.monotonic() - stable_since >= 0.8:
+                    break
+                time.sleep(0.15)
+
+        assert tel_hud["photo"].get("hooks_installed") == 1, f"Stage-2 s1_photo hooks not installed: {tel_hud['photo']}"
+        assert tel_hud["sites"]["0x005e00e0"] != "e92d 43f0", f"CDU inline hook @ 0x005E00E0 not patched: {tel_hud['sites']}"
+
+        # --- Test A: Live View Long-Press Fn1 -> Adaptive 2-Row Translucent Quick Float ---
         lp_hold_ms = min(4900, max(1600, int((32.0 / tick_hz) * 1000.0)))
         print(f"[QEMU] Holding fn1 for {lp_hold_ms}ms (tick_hz={tick_hz:.2f}) to open 2-Row Quick Float...", flush=True)
         sess.key("fn1", hold_ms=lp_hold_ms)
@@ -383,31 +446,39 @@ def main() -> None:
         tel_flt = read_telemetry(sess, syms)
         print(f"[QEMU] After Fn1 long-press: ui={tel_flt['ui']} key={tel_flt['key']}", flush=True)
 
-        # Navigate Row 1 (RIGHT) & Row 2 (DOWN) to change LUT preset + trigger fresh GPU swap
-        for k in ("right", "down"):
-            sess.key(k, hold_ms=550)
-            time.sleep(1.5)
+        tap_hold = min(420, max(160, int((12.0 / tick_hz) * 1000.0)))
+        # Toggle LUT ON (col 0 = Enable LUT), then move RIGHT x2 -> col 2 (LUT 1), DOWN -> pick first LUT (KODAK23.S1L)!
+        for k in ("enter", "right", "right", "down"):
+            sess.key(k, hold_ms=tap_hold)
+            time.sleep(1.2)
+        wait_settled()
         tel_flt2 = read_telemetry(sess, syms)
-        save_latest_png(sess, OUT_DIR / "qemu_float.png")
-        print(f"[QEMU] Float after RIGHT+DOWN: ui={tel_flt2['ui']} (saved out/qemu_float.png)", flush=True)
+        save_latest_png(sess, OUT_DIR / "qemu_float.png", crop_lcd=True)
+        comp_ready = read_guest(sess, lut_syms["s_comp_ready"], 1)[0]
+        beef_ready = read_guest(sess, lut_syms["s_beef_ready"], 1)[0]
+        slot1_ptr = read_u32(sess, 0x026CE0FC + 4)
+        print(f"[QEMU] Float after LUT1 select: comp_ready={comp_ready} beef_ready={beef_ready} slot1={slot1_ptr:#x} photo={tel_flt2['photo']}", flush=True)
+        assert comp_ready == 1 and beef_ready == 1, "Dual-LUT composite / 0xBEEF not ready!"
+        assert slot1_ptr == lut_syms["s_beef_act"], f"AVIO Slot 1 not bound: {slot1_ptr:#x} != {lut_syms['s_beef_act']:#x}"
+        assert tel_flt2["photo"].get("active_count") == 1 and tel_flt2["photo"].get("dag_refcount") == 1, tel_flt2["photo"]
 
         # Test DISP peek hide & restore
-        sess.key("disp", hold_ms=550)
+        sess.key("disp", hold_ms=tap_hold)
         time.sleep(1.0)
         tel_peek = read_telemetry(sess, syms)
         print(f"[QEMU] Float DISP peek: disp_peek={tel_peek['ui'].get('disp_peek')}", flush=True)
-        sess.key("disp", hold_ms=550)
+        sess.key("disp", hold_ms=tap_hold)
         time.sleep(1.0)
 
         # Close float via BACK (also flushes A:\S1_UD_A.BIN!)
-        sess.key("back", hold_ms=550)
+        sess.key("back", hold_ms=tap_hold)
         time.sleep(2.5)
         tel_after_flt = read_telemetry(sess, syms)
         print(f"[QEMU] After float BACK close: ui={tel_after_flt['ui']}", flush=True)
 
         # --- Test B: Navigate Stock Menu -> Setup (Wrench) -> Others 1 -> Online Manual -> Lutista+ Menu! ---
-        # Scale hold duration to live tick_hz (~18 ticks: > debounce, < stock auto-repeat!)
-        nav_hold = min(460, max(280, int((18.0 / tick_hz) * 1000.0)))
+        # Scale hold duration to live tick_hz (~12 ticks: > debounce, < stock auto-repeat!)
+        nav_hold = tap_hold
         def menu_step(k: str, hold: int = nav_hold) -> bool:
             if sess.state != "running":
                 return False
@@ -416,7 +487,7 @@ def main() -> None:
             t_w = time.monotonic()
             while time.monotonic() - t_w < 2.5 and sess.state == "running":
                 if read_u32(sess, syms["s_swap_calls"]) > before:
-                    time.sleep(0.25)
+                    time.sleep(0.35)
                     return True
                 time.sleep(0.1)
             return False
@@ -436,11 +507,13 @@ def main() -> None:
             "down",              # sub-tab 5: Others 1 (Clock/TimeZone/.../Version Display/Online Manual!)
             "right",             # Enter Setup -> Others 1 item list
         ]
-        for k in menu_keys:
+        for idx_mk, k in enumerate(menu_keys):
             if sess.state != "running":
                 break
             if not menu_step(k):
-                menu_step(k, hold=550)
+                menu_step(k, hold=max(320, nav_hold))
+            if idx_mk == 0:
+                wait_settled(1.5)
         if sess.state == "running":
             save_latest_png(sess, OUT_DIR / "qemu_setup_others.png")
             tel_menu_probe = read_telemetry(sess, syms)
@@ -462,57 +535,74 @@ def main() -> None:
                 if t_chk["ui"].get("mode") == 1:
                     opened_menu = True
                     print(f"[QEMU] LUTISTA+ MAIN MENU OPENED via Native Online Manual (probe={probe})! ui={t_chk['ui']}", flush=True)
-                    def wait_settled(max_s: float = 4.5) -> None:
-                        last_b = -1
-                        stable_since = time.monotonic()
-                        t_s = time.monotonic()
-                        while time.monotonic() - t_s < max_s:
-                            cur_b = (sess.last_frame or {}).get("batch", 0)
-                            if cur_b != last_b:
-                                last_b = cur_b
-                                stable_since = time.monotonic()
-                            elif time.monotonic() - stable_since >= 0.8:
-                                break
-                            time.sleep(0.15)
 
-                    # Main Menu now opens with Top Tab Bar focused by default! Capture default entry first!
+                    # Main Menu opens with Top Tab Bar focused! Capture default entry -> enter LUT Free mode -> pick VLOG709.CUB -> test Preset ASCII modal!
                     wait_settled()
                     save_latest_png(sess, OUT_DIR / "qemu_menu_entry.png", crop_lcd=True)
-                    # RIGHT switches directly to BACKUP tab -> capture qemu_tabs.png -> LEFT back to LUT
-                    menu_step("right")
-                    wait_settled()
-                    save_latest_png(sess, OUT_DIR / "qemu_tabs.png", crop_lcd=True)
-                    # Focus row 1 (3D LUT Preset, S1_UI_PICKER) deterministically!
-                    menu_step("left")
+                    menu_step("down")  # Enter LUT list row 0 (Enable LUT)
                     wait_settled(1.2)
-                    menu_step("down")  # Enter LUT list row 0
+                    menu_step("down")  # Row 1: Work Mode
                     wait_settled(1.2)
-                    menu_step("down")  # Focus row 1: 3D LUT Preset
+                    menu_step("down")  # Row 2: LUT 1 (S1_UI_PICKER)
                     wait_settled()
                     save_latest_png(sess, OUT_DIR / "qemu_menu.png", crop_lcd=True)
 
-                    # Press ENTER to expand full 8-item S1_UI_PICKER LUT list (if cursor overshot to row 2, step up first!)
+                    # Expand LUT 1 Picker and pick VLOG709.CUB (last entry = index 3 -> triggers live .CUB parse + V-Log switch!)
                     if "s_picker_item" in syms:
                         menu_step("enter")
                         wait_settled(1.2)
-                        if read_u32(sess, syms["s_picker_item"]) == 0:
-                            menu_step("up")
-                            wait_settled(1.2)
-                            menu_step("enter")
-                            wait_settled(1.2)
-                        assert read_u32(sess, syms["s_picker_item"]) != 0, "S1_UI_PICKER did not open!"
+                        assert read_u32(sess, syms["s_picker_item"]) != 0, "LUT 1 S1_UI_PICKER did not open!"
                         menu_step("down")
-                        wait_settled(1.2)
+                        wait_settled(1.0)
                         menu_step("down")
                         wait_settled()
                         save_latest_png(sess, OUT_DIR / "qemu_picker.png", crop_lcd=True)
-                        menu_step("enter")  # Confirm selection -> back to main menu
-                        wait_settled(1.8)
-                        assert read_u32(sess, syms["s_picker_item"]) == 0, "S1_UI_PICKER did not close on SET!"
+                        menu_step("enter")  # Confirm VLOG709.CUB!
+                        wait_settled(2.5)
+                        assert read_u32(sess, syms["s_picker_item"]) == 0, "LUT 1 Picker did not close on SET!"
+                        ps_after = read_guest(sess, 0x029003CE, 1)[0]
+                        print(f"[QEMU] After picking VLOG709.CUB: photo_style={ps_after:#x} comp_ready={read_guest(sess, lut_syms['s_comp_ready'], 1)[0]}", flush=True)
+
+                    # Switch to Preset Mode (row 1 = Work Mode -> RIGHT), then open New Preset Pure-ASCII 4x10 Modal!
+                    menu_step("up")    # Back to Row 1: Work Mode
+                    wait_settled(1.0)
+                    menu_step("right") # Switch to Preset Mode (empty!)
+                    wait_settled(1.5)
+                    save_latest_png(sess, OUT_DIR / "qemu_menu_preset_empty.png", crop_lcd=True)
+                    menu_step("down")  # Row 2: Active Preset (Empty)
+                    wait_settled(1.0)
+                    menu_step("down")  # Row 3: New Preset (Action)
+                    wait_settled(1.0)
+                    menu_step("enter") # Opens Pure-ASCII 4x10 Keyboard Modal!
+                    wait_settled(1.5)
+                    assert read_guest(sess, syms["s_txt_open"], 1)[0] == 1, "ASCII Keyboard Modal did not open!"
+                    menu_step("enter") # Type 'A' (starts at row=1, col=0)
+                    wait_settled(1.0)
+                    menu_step("up")    # row=0, col=0 = '0'
+                    wait_settled(1.0)
+                    menu_step("right") # row=0, col=1 = '1'
+                    wait_settled(1.0)
+                    menu_step("enter") # Type '1' -> "A1"
+                    wait_settled()
+                    save_latest_png(sess, OUT_DIR / "qemu_ascii_kbd.png", crop_lcd=True)
+                    # Move to OK (row=3, col=9): UP -> row=3, LEFT -> col=0, LEFT -> col=9 = OK!
+                    menu_step("up")
+                    wait_settled(0.8)
+                    menu_step("left")
+                    wait_settled(0.8)
+                    menu_step("left")
+                    wait_settled(0.8)
+                    menu_step("enter") # Confirm preset "A1"!
+                    wait_settled(2.0)
+                    assert read_guest(sess, syms["s_txt_open"], 1)[0] == 0, "ASCII Keyboard Modal did not close on OK!"
+                    pr_cnt2 = read_u32(sess, lut_syms["s_preset_cnt"])
+                    print(f"[QEMU] Created preset via ASCII modal! preset_cnt={pr_cnt2}", flush=True)
+                    assert pr_cnt2 == 1, f"Expected preset_cnt == 1, got {pr_cnt2}"
+                    save_latest_png(sess, OUT_DIR / "qemu_menu_preset_added.png", crop_lcd=True)
 
                     tel_menu_probe = read_telemetry(sess, syms)
                     menu_step("back")
-                    time.sleep(0.9)
+                    time.sleep(1.5)
                     break
                 menu_step("back")
                 menu_step("down")

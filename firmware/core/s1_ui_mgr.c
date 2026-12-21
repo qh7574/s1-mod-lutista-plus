@@ -71,6 +71,27 @@ static const S1UiItem  *s_confirm_item = 0;
 static const S1UiItem  *s_picker_item = 0;
 static uint16_t         s_picker_cursor = 0u;
 static uint8_t          s_tab_focus = 0u;
+
+/* --- Pure-ASCII English 4x10 Grid Text Input Modal --- */
+#define S1_TXT_ROWS 4u
+#define S1_TXT_COLS 10u
+#define S1_TXT_CAP  24u
+/* Cells 0..37 are literal ASCII chars; 38 = DEL (backspace); 39 = OK (confirm) */
+static const char k_txt_grid[40] = {
+    '0','1','2','3','4','5','6','7','8','9',
+    'A','B','C','D','E','F','G','H','I','J',
+    'K','L','M','N','O','P','Q','R','S','T',
+    'U','V','W','X','Y','Z','_','-','<','#'
+};
+
+static uint8_t          s_txt_open = 0u;
+static uint8_t          s_txt_max  = 15u;
+static uint8_t          s_txt_row  = 1u;
+static uint8_t          s_txt_col  = 0u;
+static char             s_txt_title[64];
+static char             s_txt_buf[S1_TXT_CAP];
+static s1_ui_text_cb_fn s_txt_cb   = 0;
+static void            *s_txt_ctx  = 0;
 static int32_t          s_loading_slot = -1;
 static char             s_loading_file[16];
 static uint32_t         s_last_tick = 0u;
@@ -377,22 +398,26 @@ static void ui_sync_long_press_bindings(void) {
     }
 }
 
-/* --- Active item resolution (includes core-injected float controls) --- */
+/* --- Active item resolution (includes core-injected float controls & dynamic hiding) --- */
 uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
     if (!out_ptrs || max_ptrs == 0u) return 0u;
     if (s_ui.mode == S1_UI_MODE_FLOAT) {
         if (s_ui.active_float_idx >= s_ui.plugin_count) return 0u;
         const S1UiPluginRec *r = &s_plugins[s_ui.active_float_idx];
         uint16_t n = 0u;
-        for (uint16_t i = 0u; i < r->desc->float_count && n < max_ptrs; ++i)
+        for (uint16_t i = 0u; i < r->desc->float_count && n < max_ptrs; ++i) {
+            if (r->desc->float_items[i].flags & S1_UI_FLAG_HIDDEN) continue;
             out_ptrs[n++] = &r->desc->float_items[i];
+        }
         return n;
     }
     if (s_ui.nav_depth > 0u) {
         const S1UiPage *pg = s_nav[s_ui.nav_depth - 1u].page;
         uint16_t n = 0u;
-        for (uint16_t i = 0u; i < pg->count && n < max_ptrs; ++i)
+        for (uint16_t i = 0u; i < pg->count && n < max_ptrs; ++i) {
+            if (pg->items[i].flags & S1_UI_FLAG_HIDDEN) continue;
             out_ptrs[n++] = &pg->items[i];
+        }
         return n;
     }
     /* Built-in CORE tab is always last (index == s_ui.plugin_count) */
@@ -404,8 +429,10 @@ uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
     }
     const S1UiPluginRec *r = &s_plugins[s_ui.active_tab];
     uint16_t n = 0u;
-    for (uint16_t i = 0u; i < r->desc->main_count && n < max_ptrs; ++i)
+    for (uint16_t i = 0u; i < r->desc->main_count && n < max_ptrs; ++i) {
+        if (r->desc->main_items[i].flags & S1_UI_FLAG_HIDDEN) continue;
         out_ptrs[n++] = &r->desc->main_items[i];
+    }
     if (r->desc->float_items && r->desc->float_count > 0u) {
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_en;
         if (n < max_ptrs) out_ptrs[n++] = &r->inj_float_key;
@@ -569,6 +596,56 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
             s1_ui_close();
             return S1_KEY_CONSUME_ALL;
+        }
+        if (s_ui.dirty) s1_ui_invalidate();
+        return S1_KEY_CONSUME_ALL;
+    }
+
+    /* Pure-ASCII English Text Input Modal (highest priority in Menu mode) */
+    if (s_ui.mode == S1_UI_MODE_MENU && s_txt_open) {
+        if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_FRONT_DIAL_L) {
+            s_txt_col = (uint8_t)((s_txt_col + S1_TXT_COLS - 1u) % S1_TXT_COLS);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_FRONT_DIAL_R) {
+            s_txt_col = (uint8_t)((s_txt_col + 1u) % S1_TXT_COLS);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP || k == S1_KEY_ID_REAR_DIAL_L) {
+            s_txt_row = (uint8_t)((s_txt_row + S1_TXT_ROWS - 1u) % S1_TXT_ROWS);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN || k == S1_KEY_ID_REAR_DIAL_R) {
+            s_txt_row = (uint8_t)((s_txt_row + 1u) % S1_TXT_ROWS);
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_FN1) {
+            uint32_t len = 0u;
+            while (s_txt_buf[len]) len++;
+            if (len > 0u) s_txt_buf[len - 1u] = '\0';
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+            uint32_t idx = (uint32_t)s_txt_row * S1_TXT_COLS + (uint32_t)s_txt_col;
+            uint32_t len = 0u;
+            while (s_txt_buf[len]) len++;
+            if (idx == 38u) { /* DEL */
+                if (len > 0u) s_txt_buf[len - 1u] = '\0';
+            } else if (idx == 39u) { /* OK */
+                s1_ui_text_cb_fn cb = s_txt_cb;
+                void *cctx = s_txt_ctx;
+                s_txt_open = 0u;
+                s_txt_cb = 0;
+                s_txt_ctx = 0;
+                if (cb) cb(1, s_txt_buf, cctx);
+            } else if (idx < 38u && len < (uint32_t)s_txt_max && len + 1u < S1_TXT_CAP) {
+                s_txt_buf[len] = k_txt_grid[idx];
+                s_txt_buf[len + 1u] = '\0';
+            }
+            s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
+            s1_ui_text_cb_fn cb = s_txt_cb;
+            void *cctx = s_txt_ctx;
+            s_txt_open = 0u;
+            s_txt_cb = 0;
+            s_txt_ctx = 0;
+            if (cb) cb(0, s_txt_buf, cctx);
+            s_ui.dirty = 1u;
         }
         if (s_ui.dirty) s1_ui_invalidate();
         return S1_KEY_CONSUME_ALL;
@@ -817,6 +894,9 @@ void s1_ui_open_menu(void) {
     s_ui.nav_depth = 0u;
     s_confirm_item = 0;
     s_picker_item = 0;
+    s_txt_open = 0u;
+    s_txt_cb = 0;
+    s_txt_ctx = 0;
     s_tab_focus = 1u; /* Default focus on Top Tab Bar on entry! */
     s_ui.open_menu_cnt++;
     s1_ui_invalidate();
@@ -829,9 +909,44 @@ void s1_ui_close(void) {
     s_ui.nav_depth = 0u;
     s_confirm_item = 0;
     s_picker_item = 0;
+    s_txt_open = 0u;
+    s_txt_cb = 0;
+    s_txt_ctx = 0;
     s_tab_focus = 0u;
     ui_flush_all_kv();
     s1_ui_invalidate();
+}
+
+int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
+                          s1_ui_text_cb_fn on_done, void *ctx) {
+    if (s_ui.mode != S1_UI_MODE_MENU || !on_done) return -1;
+    if (max_len == 0u || max_len >= S1_TXT_CAP) max_len = 15u;
+    s_txt_max = max_len;
+    s_txt_row = 1u;
+    s_txt_col = 0u;
+    ui_str_copy(s_txt_title, sizeof(s_txt_title), title ? title : "输入英文名|Enter Name");
+    ui_str_copy(s_txt_buf, sizeof(s_txt_buf), initial ? initial : "");
+    uint32_t len = 0u;
+    while (s_txt_buf[len]) len++;
+    if (len > (uint32_t)s_txt_max) s_txt_buf[s_txt_max] = '\0';
+    s_txt_cb   = on_done;
+    s_txt_ctx  = ctx;
+    s_txt_open = 1u;
+    s_picker_item = 0;
+    s_confirm_item = 0;
+    s1_ui_invalidate();
+    return 0;
+}
+
+int s1_ui_get_text_input_state(const char **out_title, const char **out_buf,
+                               uint8_t *out_max, uint8_t *out_row, uint8_t *out_col) {
+    if (!s_txt_open) return 0;
+    if (out_title) *out_title = s_txt_title;
+    if (out_buf)   *out_buf   = s_txt_buf;
+    if (out_max)   *out_max   = s_txt_max;
+    if (out_row)   *out_row   = s_txt_row;
+    if (out_col)   *out_col   = s_txt_col;
+    return 1;
 }
 
 const S1UiRuntimeState *s1_ui_get_state(void) {

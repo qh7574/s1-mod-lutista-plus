@@ -13,12 +13,73 @@
 #define S1_DOMAIN_PROG_BASE        0x00130000u
 #define S1_DOMAIN_PB1_BASE         0x00F50000u
 #define S1_DOMAIN_PB1_MAGIC        0x44414F4Cu /* "LOAD" at 0x00F50000 once DMA completes */
+#define S1_DOMAIN_PB3_BASE         0x013F0000u /* 07_postboot3.bin (7.875 MiB, tail free 3.21 MiB) */
+#define S1_DOMAIN_PB3_MAGIC        0x44414F4Cu /* "LOAD" at 0x013F0000 once DMA completes */
+#define S1_PB3_DATA_VMA_CHECK      0x049E200Cu /* 4th word of 07_postboot3 .data after 0x002F19BC copy */
+#define S1_PB3_DATA_VMA_MAGIC      0x80801000u /* Non-zero sentinel proving .data LMA->VMA finished */
+#define S1_PB3_HEAP_BASE           0x018B0000u /* Strictly after 0x01890304 .text/.rodata (reclaimed LMA) */
+#define S1_PB3_HEAP_SIZE           0x00310000u /* 3.06 MiB contiguous RW RAM */
 
-/* --- VFS 64-bit File I/O (real-hardware verified via BACKUP.S1P!) --- */
+/* --- Still Photo CDU JPEG Encoder & Still DAG (03_program.bin 100% verified) --- */
+#define S1_FW_CDU_JPEG_ENC         0x005E00E0u /* %4==0 4B stmdb: covers all 4 CH0/CH1 callers */
+#define S1_SITE_DAG_BUILD_NORMAL   0x0025B18Cu /* %4==0: BL 0x0025A0DC (primary still DAG) */
+#define S1_SITE_DAG_BUILD_ALT1     0x0025B158u /* %4==0: BL 0x0025AE40 (alt still DAG 1) */
+#define S1_SITE_DAG_BUILD_ALT2     0x0025B178u /* %4==0: BL 0x0025A8FE (alt still DAG 2) */
+#define S1_DAG_STAGE_STRIDE        0x00000110u /* 272 B per stage on DC-S1 V2.40 (vs 0xE0 on S5) */
+#define S1_DAG_OFF_DEP             0x0000000Cu /* stage + 0x0C: dep_mask */
+#define S1_DAG_OFF_KIND            0x00000010u /* stage + 0x10: kind (1=Resizer, 4/5=CDU) */
+#define S1_DAG_OFF_SRC_DESC        0x000000FCu /* stage + 0xFC: src_desc pointer (desc+0x08=y_addr) */
+#define S1_DAG_CFG_IDX_LO          0x000001D8u /* ctx->cfg stage-index slots 0x1D8..0x1F0 (0x1F4=flags!) */
+#define S1_DAG_CFG_IDX_HI          0x000001F0u
+
+/* --- ThreadX SMP / uITRON Kernel Primitives (03_program.bin 100% verified) --- */
+#define S1_VA_TX_CUR_PTR           0x00020040u /* _tx_thread_current_ptr[0..2] */
+#define S1_VA_TX_EXEC_PTR          0x0002004Cu /* _tx_thread_execute_ptr[0..2] */
+#define S1_VA_RTOS_MAX_TID         0x026D708Cu /* uITRON max task ID (0 in single-core QEMU) */
+#define S1_VA_RTOS_TCB_TBL         0x02A5FBE4u /* void *tcb_tbl[max_tid] indexed [tid - 1] */
+#define S1_FW_RTOS_CRE_TSK         0x0021F5B0u /* ER cre_tsk(ID tid, const T_CTSK *pk_ctsk) */
+#define S1_FW_RTOS_STA_TSK         0x00299C80u /* ER sta_tsk(ID tid, VP_INT stacd) */
+#define S1_FW_RTOS_SET_AFF         0x0032FEB6u /* ER set_tsk_affinity(ID tid, UINT core_mask) */
+#define S1_FW_RTOS_DLY_TSK         0x004CBAB4u /* ER dly_tsk(RELTIM ms) */
+
+/* --- VFS 64-bit File I/O & Directory Listing (03_program.bin verified) --- */
 #define S1_FW_VFS_OPEN64           0x00554058u
 #define S1_FW_VFS_CLOSE64          0x0055420Au
 #define S1_FW_VFS_READ64           0x00554218u
 #define S1_FW_VFS_WRITE64          0x00554248u
+#define S1_FW_VFS_SEEK64           0x00554278u
+#define S1_FW_VFS_SIZE64           0x005542FCu
+#define S1_FW_FS_PARSE_PATH        0x00558F22u /* int32_t(path, uint32_t *drv, const char **rel) */
+#define S1_FW_FS_FILE_EXISTS       0x00558F88u /* int32_t(const char *path) */
+#define S1_FW_FS_UNLINK            0x00558FF2u /* int32_t(const char *path) */
+#define S1_FW_FS_MKDIR             0x0055901Cu /* int32_t(const char *path) */
+#define S1_FW_FS_DIR_EXISTS        0x00559066u /* int32_t(const char *path) */
+#define S1_FW_FS_FIND_FIRST        0x0048F460u /* uint32_t(drv, spec20, &hnd, out, &cnt, 0, &extra) */
+#define S1_FW_FS_FIND_CLOSE        0x0048F54Eu /* uint32_t(hnd, extra) */
+
+/* --- RTOS Unified DRAM Allocator (verified from 0x0048F4A2/B4/C0/540) --- */
+#define S1_FW_DRAM_ALLOC           0x005E96E0u
+#define S1_FW_DRAM_FREE            0x005E979Au
+#define S1_FW_DRAM_GET_ADDR        0x005E991Au
+#define S1_FW_DRAM_GET_SIZE        0x005E995Au
+
+/* --- AVIO 9^3 Hardware Live View 3D-LUT & Photo Style Pipeline (verified) --- */
+#define S1_SITE_LV_STYLE_GATE      0x004A4B24u /* %4 == 0: BL 0x004A552E (is_vlog_style) */
+#define S1_SITE_LV_LUT_APPLY       0x004A4C00u /* %4 == 0: BL 0x004A4AD2 (lv_lut_apply) */
+#define S1_FW_LV_LUT_APPLY         0x004A4AD2u /* void(slot, lcd_en, hdmi_en) */
+#define S1_FW_LV_LUT_UPDATE_ALL    0x004A4B02u /* void(void) */
+#define S1_FW_LV_SUPPRESS_FN       0x004C1FC8u /* uint32_t(void): !=0 suppresses AVIO update */
+#define S1_FW_AVIO_VA_SET          0x0056C8D8u /* void(output, type, id) */
+#define S1_RAM_LV_SLOT_PTRS        0x026CE0FCu /* uint32_t[8]: Slot 1..4 0xBEEF pointers */
+#define S1_RAM_LV_DISP_MODE        0x026D1C64u /* uint8_t: 2=Playback/Auto Review */
+#define S1_RAM_LV_LCD_FORCE        0x026D1CC4u /* uint32_t: 1 forces LCD AVIO push */
+#define S1_RAM_LV_HDMI_FORCE       0x026D1CC8u /* uint32_t: 1 forces HDMI AVIO push */
+
+#define S1_RAM_PHOTO_STYLE         0x029003CEu /* Live camera Photo Style enum byte */
+#define S1_FW_SET_PHOTO_STYLE      0x004A5E10u /* void(uint32_t style, uint32_t a1, uint32_t a2) */
+#define S1_FW_IS_STYLE_ALLOWED     0x004A553Eu /* int(uint32_t style) */
+#define S1_FW_IS_VLOG_STYLE        0x004A552Eu /* int(uint32_t style) */
+#define S1_FW_IS_HLG_STYLE         0x004A59ACu /* int(uint32_t style) */
 
 #define S1_VFS_DISP_CREATE_ALWAYS  1u /* Create or truncate/overwrite */
 #define S1_VFS_DISP_OPEN_EXISTING  2u

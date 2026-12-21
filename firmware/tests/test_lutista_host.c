@@ -13,7 +13,12 @@
 #include "s1_kv_abi.h"
 #include "s1_key_abi.h"
 #include "s1_ui_abi.h"
+#include "s1_heap_abi.h"
+#include "s1_style_abi.h"
 #include "s1_fw_syms.h"
+
+extern void     s1_style_host_reset(uint8_t initial_fw_style);
+extern uint32_t s1_style_host_set_calls(void);
 
 typedef int (*s1_kv_host_read_fn)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len);
 typedef int (*s1_kv_host_write_fn)(const char *path, const uint8_t *buf, uint32_t len);
@@ -122,13 +127,13 @@ static void test_kv_ab_pingpong(void) {
     h_lut = s1_kv_open_internal("lut", 0u);
     assert(s1_kv_get_i32(h_lut, "strength", &v) == S1_KV_OK && v == 85);
 
-    /* Per-mod quota enforcement (> 2048 B rejected) */
-    uint8_t big[512];
+    /* Per-mod quota enforcement (> 4096 B rejected) */
+    uint8_t big[1024];
     memset(big, 0xA5, sizeof(big));
-    assert(s1_kv_set_blob(h_lut, "b1", big, 512u) == S1_KV_OK);
-    assert(s1_kv_set_blob(h_lut, "b2", big, 512u) == S1_KV_OK);
-    assert(s1_kv_set_blob(h_lut, "b3", big, 512u) == S1_KV_OK);
-    assert(s1_kv_set_blob(h_lut, "b4", big, 512u) == S1_KV_ERR_FULL);
+    assert(s1_kv_set_blob(h_lut, "b1", big, 1024u) == S1_KV_OK);
+    assert(s1_kv_set_blob(h_lut, "b2", big, 1024u) == S1_KV_OK);
+    assert(s1_kv_set_blob(h_lut, "b3", big, 1024u) == S1_KV_OK);
+    assert(s1_kv_set_blob(h_lut, "b4", big, 1024u) == S1_KV_ERR_FULL);
     printf("[PASS] test_kv_ab_pingpong\n");
 }
 
@@ -371,11 +376,77 @@ static void test_lutista_ui_e2e(void) {
     printf("[PASS] test_lutista_ui_e2e\n");
 }
 
+static int g_txt_done = 0;
+static int g_txt_ok = 0;
+static char g_txt_res[32];
+static void on_test_txt_done(int confirmed, const char *text, void *ctx) {
+    (void)ctx;
+    g_txt_done = 1;
+    g_txt_ok = confirmed;
+    g_txt_res[0] = '\0';
+    if (text) {
+        size_t n = strlen(text);
+        if (n >= sizeof(g_txt_res)) n = sizeof(g_txt_res) - 1u;
+        memcpy(g_txt_res, text, n);
+        g_txt_res[n] = '\0';
+    }
+}
+
+static void test_v22_heap_style_and_text_input(void) {
+    /* 1. Heap alloc/free/coalesce */
+    s1_heap_init();
+    S1HeapStats st;
+    s1_heap_get_stats(&st);
+    assert(st.pool_size >= 1024u * 1024u && st.used_bytes == 0u);
+    void *p1 = s1_heap_alloc(143748u, 64u);
+    void *p2 = s1_heap_alloc(143748u, 64u);
+    void *p3 = s1_heap_alloc(143748u, 64u);
+    assert(p1 && p2 && p3);
+    assert((((uintptr_t)p1) & 63u) == 0u && (((uintptr_t)p2) & 63u) == 0u);
+    s1_heap_free(p2);
+    s1_heap_free(p1);
+    s1_heap_free(p3);
+    s1_heap_get_stats(&st);
+    assert(st.used_bytes == 0u && st.alloc_count == 0u && st.largest_free == st.pool_size);
+
+    /* 2. Photo Style tag parsing + safe switching */
+    s1_style_host_reset(0x00u);
+    assert(s1_style_parse_tag("VLOG") == S1_STYLE_VLOG);
+    assert(s1_style_parse_tag("  v-log\r\n") == S1_STYLE_VLOG);
+    assert(s1_style_parse_tag("CNED2") == S1_STYLE_CNED);
+    assert(s1_style_parse_tag("2100HLG") == S1_STYLE_HLG);
+    assert(s1_style_parse_tag("UNKNOWN") == S1_STYLE_UNSET);
+    assert(s1_style_apply_safe(S1_STYLE_VLOG) == 0);
+    assert(s1_style_get_fw_raw() == 0x0Au && s1_style_host_set_calls() == 1u);
+    /* Redundant apply is a no-op */
+    assert(s1_style_apply_safe(S1_STYLE_VLOG) == 0 && s1_style_host_set_calls() == 1u);
+    /* Revert to STD */
+    assert(s1_style_apply_safe(S1_STYLE_STD) == 0 && s1_style_get_fw_raw() == 0x00u);
+
+    /* 3. Pure-ASCII 4x10 English Text Input Modal */
+    s1_ui_open_menu();
+    g_txt_done = 0; g_txt_ok = 0; g_txt_res[0] = '\0';
+    assert(s1_ui_open_text_input("New Preset", "K", 15u, on_test_txt_done, 0) == 0);
+    /* Starts at (row=1, col=0) = 'A'; press SET -> "KA" */
+    send_press(0x00000010u, 0u, 80u, S1_KEY_SCOPE_MENU);
+    /* Move UP -> row=0, col=0 = '0'; press SET -> "KA0" */
+    send_press(0x00000004u, 0u, 81u, S1_KEY_SCOPE_MENU);
+    send_press(0x00000010u, 0u, 82u, S1_KEY_SCOPE_MENU);
+    /* Move UP -> row=3, LEFT -> col=9 = OK; press SET -> confirms "KA0"! */
+    send_press(0x00000004u, 0u, 83u, S1_KEY_SCOPE_MENU);
+    send_press(0x00000001u, 0u, 84u, S1_KEY_SCOPE_MENU);
+    send_press(0x00000010u, 0u, 85u, S1_KEY_SCOPE_MENU);
+    assert(g_txt_done == 1 && g_txt_ok == 1 && strcmp(g_txt_res, "KA0") == 0);
+    s1_ui_close();
+    printf("[PASS] test_v22_heap_style_and_text_input\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_kv_ab_pingpong();
     test_key_long_press_and_short_reinject();
     test_lutista_ui_e2e();
+    test_v22_heap_style_and_text_input();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }
