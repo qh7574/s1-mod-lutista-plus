@@ -415,22 +415,22 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
     FW_VG_CLEAR(0, surf_h - vp_h, vp_w, vp_h);
 
     int hi = (vp_h >= 900);
-    int32_t pad = hi ? 24 : 14;
-    int32_t px = pad, py = pad, pw = vp_w - pad * 2, ph = vp_h - pad * 2;
-    uint8_t f_main  = hi ? 38u : 28u;
-    uint8_t f_sub   = hi ? 30u : 22u;
-    uint8_t f_brand = hi ? 32u : 23u;
-    uint8_t f_tab_a = hi ? 38u : 28u;
-    uint8_t f_tab_i = hi ? 32u : 24u;
-    uint8_t f_file  = hi ? 26u : 19u;
+    /* Full-bleed edge-to-edge layout: zero wasted outer border margin */
+    int32_t px = 0, py = 0, pw = vp_w, ph = vp_h;
+    uint8_t f_main  = hi ? 42u : 31u;
+    uint8_t f_sub   = hi ? 33u : 24u;
+    uint8_t f_brand = hi ? 35u : 25u;
+    uint8_t f_tab_a = hi ? 42u : 31u;
+    uint8_t f_tab_i = hi ? 35u : 26u;
+    uint8_t f_file  = hi ? 28u : 21u;
 
     draw_rect(surf_h, px, py, pw, ph, COL_BG_PANEL, VG_FILL_PATH);
     draw_rect(surf_h, px, py, pw, ph, COL_BORDER, VG_STROKE_PATH);
 
     /* Top Header: Centered Brand Cell + Flush Equal-Width Tabs */
-    int32_t hdr_h = hi ? 104 : 76;
-    int32_t ftr_h = hi ? 60 : 44;
-    int32_t brand_w = hi ? 286 : 204;
+    int32_t hdr_h = hi ? 112 : 82;
+    int32_t ftr_h = hi ? 64 : 48;
+    int32_t brand_w = hi ? 304 : 218;
     draw_rect(surf_h, px + 1, py + 1, pw - 2, hdr_h - 1, COL_BG_HDR, VG_FILL_PATH);
     draw_rect(surf_h, px, py + hdr_h - 1, pw, 1, COL_BORDER, VG_FILL_PATH);
     draw_brand_mark_centered(surf_h, px, brand_w, py, hdr_h, f_brand);
@@ -596,9 +596,9 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
 
     int tab_foc = s1_ui_is_tab_focused();
     uint8_t total_tabs = (uint8_t)(st->plugin_count + 1u);
-    int32_t file_w = hi ? 220 : 168;
+    int32_t file_w = hi ? 228 : 174;
     int32_t avail_w = pw - brand_w - file_w;
-    int32_t tab_w = hi ? 234 : 172;
+    int32_t tab_w = hi ? 248 : 182;
     if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
         tab_w = avail_w / (int32_t)total_tabs;
     int32_t tx = px + brand_w;
@@ -666,16 +666,16 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                   it->label);
 
         /* Right-aligned value widget */
-        int32_t vx = lx + lw - (hi ? 448 : 308);
+        int32_t vx = lx + lw - (hi ? 470 : 330);
         char vbuf[64];
         vbuf[0] = '\0';
 
         if (it->type == S1_UI_TOGGLE && it->u.toggle.val) {
             int on = (*it->u.toggle.val != 0);
-            int32_t bw = hi ? 156 : 108;
-            int32_t bx = lx + lw - bw - 22;
-            draw_rect(surf_h, bx, ry + 12, bw, row_h - 24, on ? COL_CYAN_TINT : COL_BG_DARK, VG_FILL_PATH);
-            draw_rect(surf_h, bx, ry + 12, bw, row_h - 24, on ? COL_CYAN : COL_BORDER, VG_STROKE_PATH);
+            int32_t bw = hi ? 170 : 120;
+            int32_t bx = lx + lw - bw - 24;
+            draw_rect(surf_h, bx, ry + 11, bw, row_h - 22, on ? COL_CYAN_TINT : COL_BG_DARK, VG_FILL_PATH);
+            draw_rect(surf_h, bx, ry + 11, bw, row_h - 22, on ? COL_CYAN : COL_BORDER, VG_STROKE_PATH);
             draw_text_center(surf_h, bx + bw / 2, ry + row_h / 2, f_sub, on ? COL_CYAN : COL_TEXT_MUTED, on ? "ON" : "OFF");
         } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.opts && it->u.enm.count > 0u) {
             int32_t vi = *it->u.enm.val;
@@ -686,10 +686,12 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             int32_t vi = *it->u.picker.val;
             if (pcnt > 0u && (vi < 0 || vi >= (int32_t)pcnt)) vi = 0;
             s1_ui_picker_label(it, (uint16_t)vi, vbuf, sizeof(vbuf));
-            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, vbuf);
+            char fit_v[64];
+            fit_cell_text(vbuf, fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
+            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
             draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
         } else if (it->type == S1_UI_INT && it->u.num.val) {
-            int32_t bar_w = hi ? 210 : 136;
+            int32_t bar_w = hi ? 224 : 150;
             int32_t bar_x = vx - (hi ? 20 : 10);
             int32_t bar_y = ry + row_h / 2;
             int32_t span = it->u.num.max - it->u.num.min;
@@ -698,14 +700,14 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             if (fill > bar_w) fill = bar_w;
             draw_rect(surf_h, bar_x, bar_y - 3, bar_w, 6, COL_BORDER, VG_FILL_PATH);
             draw_rect(surf_h, bar_x, bar_y - 3, fill, 6, COL_CYAN, VG_FILL_PATH);
-            draw_rect(surf_h, bar_x + fill - 5, bar_y - 12, 10, 24, sel ? COL_ORANGE : COL_WHITE, VG_FILL_PATH);
+            draw_rect(surf_h, bar_x + fill - 5, bar_y - 13, 10, 26, sel ? COL_ORANGE : COL_WHITE, VG_FILL_PATH);
             fmt_int_item(it, vbuf, sizeof(vbuf));
-            draw_text(surf_h, bar_x + bar_w + 16, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, vbuf);
+            draw_text(surf_h, bar_x + bar_w + 18, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, vbuf);
         } else if (it->type == S1_UI_ACTION) {
             int cfm = s1_ui_is_confirming(it);
-            int32_t bw = hi ? 200 : 136;
-            int32_t bx = lx + lw - bw - 22;
-            draw_rect(surf_h, bx, ry + 12, bw, row_h - 24,
+            int32_t bw = hi ? 216 : 148;
+            int32_t bx = lx + lw - bw - 24;
+            draw_rect(surf_h, bx, ry + 11, bw, row_h - 22,
                       cfm ? COL_RED : (sel ? COL_ORANGE : COL_BG_HDR), VG_FILL_PATH);
             draw_text_center(surf_h, bx + bw / 2, ry + row_h / 2, f_sub,
                              cfm ? COL_WHITE : (sel ? COL_BLACK : COL_TEXT_DIM),
@@ -767,16 +769,17 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
               f_sub, COL_CYAN, "LOCKED");
     draw_rect(surf_h, mx, fy + hdr_h - 1, fw, 1, COL_BORDER, VG_FILL_PATH);
 
-    /* Row 1: Adaptive Scrollable Option Selector Strip (max 5 spacious columns with | dividers) */
+    /* Row 1: Fixed 5-Column Slot Geometry (controls NEVER stretch when item count changes!) */
     int32_t r1_y = fy + hdr_h;
-    uint16_t r1_vis = (cnt > 5u) ? 5u : cnt;
+    const uint16_t R1_SLOTS = 5u;
+    uint16_t r1_vis = (cnt > R1_SLOTS) ? R1_SLOTS : cnt;
     int32_t r1_w0 = 0;
-    if (cnt > r1_vis) {
+    if (cnt > R1_SLOTS) {
         r1_w0 = (int32_t)cur - 2;
         if (r1_w0 < 0) r1_w0 = 0;
-        if (r1_w0 > (int32_t)(cnt - r1_vis)) r1_w0 = (int32_t)(cnt - r1_vis);
+        if (r1_w0 > (int32_t)(cnt - R1_SLOTS)) r1_w0 = (int32_t)(cnt - R1_SLOTS);
     }
-    int32_t r1_pad = (cnt > r1_vis) ? 24 : 0;
+    int32_t r1_pad = 24; /* Constant arrow gutter so column x/w never shifts */
     if (r1_w0 > 0)
         draw_text_center(surf_h, mx + 12, r1_y + r1_h / 2, f_sub, COL_ORANGE, "<");
     if (r1_w0 + (int32_t)r1_vis < (int32_t)cnt)
@@ -784,12 +787,12 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
 
     int32_t inner_x = mx + r1_pad;
     int32_t inner_w = fw - r1_pad * 2;
-    int32_t col_w = inner_w / (int32_t)r1_vis;
+    int32_t col_w = inner_w / (int32_t)R1_SLOTS;
     for (uint16_t k = 0u; k < r1_vis; ++k) {
         uint16_t i = (uint16_t)(r1_w0 + (int32_t)k);
         int sel = (i == cur);
         int32_t cx = inner_x + (int32_t)k * col_w;
-        int32_t cw = (k + 1u == r1_vis) ? (inner_x + inner_w - cx) : col_w;
+        int32_t cw = col_w;
         if (sel) {
             draw_rect(surf_h, cx, r1_y, cw, r1_h, COL_ORANGE_TINT, VG_FILL_PATH);
             draw_rect(surf_h, cx, r1_y + r1_h - 4, cw, 4, COL_ORANGE, VG_FILL_PATH);
@@ -822,19 +825,24 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
         }
     }
 
-    /* Row 2: Concrete Choices / Value Editor */
+    /* Row 2: Concrete Choices / Value Editor (Fixed 4-pill width for zero size jump!) */
     int32_t r2_y = r1_y + r1_h;
     draw_rect(surf_h, mx, r2_y, fw, r2_h, COL_BG_FLOAT_R2, VG_FILL_PATH);
     draw_rect(surf_h, mx, r2_y, fw, 1, COL_BORDER, VG_FILL_PATH);
     int32_t ty2 = r2_y + (r2_h - (int32_t)f_sub) / 2;
+    const int32_t R2_SIDE_PAD = 28;
+    const int32_t R2_PILL_GAP = 8;
+    const int32_t R2_PILL_W   = (fw - R2_SIDE_PAD * 2 - 3 * R2_PILL_GAP) / 4;
 
     if (act->type == S1_UI_TOGGLE && act->u.toggle.val) {
         int on = (*act->u.toggle.val != 0);
-        int32_t bx = mx + 20, bw = hi ? 200 : 150;
+        int32_t bx = mx + R2_SIDE_PAD, bw = R2_PILL_W;
         draw_rect(surf_h, bx, r2_y + 10, bw, r2_h - 20, !on ? COL_ORANGE : COL_BG_DARK, VG_FILL_PATH);
+        draw_rect(surf_h, bx, r2_y + 10, bw, r2_h - 20, !on ? COL_ORANGE : COL_BORDER, VG_STROKE_PATH);
         draw_text_center(surf_h, bx + bw / 2, r2_y + r2_h / 2, f_sub, !on ? COL_BLACK : COL_TEXT_MUTED, "OFF 关闭|OFF");
-        draw_rect(surf_h, bx + bw + 10, r2_y + 10, bw, r2_h - 20, on ? COL_ORANGE : COL_BG_DARK, VG_FILL_PATH);
-        draw_text_center(surf_h, bx + bw + 10 + bw / 2, r2_y + r2_h / 2, f_sub, on ? COL_BLACK : COL_TEXT_MUTED, "ON 开启|ON");
+        draw_rect(surf_h, bx + bw + R2_PILL_GAP, r2_y + 10, bw, r2_h - 20, on ? COL_ORANGE : COL_BG_DARK, VG_FILL_PATH);
+        draw_rect(surf_h, bx + bw + R2_PILL_GAP, r2_y + 10, bw, r2_h - 20, on ? COL_ORANGE : COL_BORDER, VG_STROKE_PATH);
+        draw_text_center(surf_h, bx + bw + R2_PILL_GAP + bw / 2, r2_y + r2_h / 2, f_sub, on ? COL_BLACK : COL_TEXT_MUTED, "ON 开启|ON");
         draw_text(surf_h, mx + fw - (hi ? 180 : 135), ty2, f_sub, on ? COL_CYAN : COL_TEXT_MUTED, on ? "ACTIVE" : "BYPASS");
     } else if ((act->type == S1_UI_ENUM && act->u.enm.val && act->u.enm.opts && act->u.enm.count > 0u) ||
                (act->type == S1_UI_PICKER && act->u.picker.val)) {
@@ -849,14 +857,13 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
                 if (w0 < 0) w0 = 0;
                 if (w0 > (int32_t)(n_opts - max_vis)) w0 = (int32_t)(n_opts - max_vis);
             }
-            int32_t side_pad = (n_opts > max_vis) ? 28 : 16;
             if (w0 > 0)
                 draw_text_center(surf_h, mx + 14, r2_y + r2_h / 2, f_sub, COL_ORANGE, "<");
             if (w0 + (int32_t)max_vis < (int32_t)n_opts)
                 draw_text_center(surf_h, mx + fw - 14, r2_y + r2_h / 2, f_sub, COL_ORANGE, ">");
 
-            int32_t px = mx + side_pad;
-            int32_t pw = (fw - side_pad * 2 - ((int32_t)max_vis - 1) * 8) / (int32_t)max_vis;
+            int32_t px = mx + R2_SIDE_PAD;
+            int32_t pw = R2_PILL_W;
             for (uint16_t k = 0u; k < max_vis; ++k) {
                 uint16_t e = (uint16_t)(w0 + (int32_t)k);
                 int picked = ((int32_t)e == vi);
@@ -864,8 +871,10 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
                 draw_rect(surf_h, px, r2_y + 10, pw, r2_h - 20, picked ? COL_ORANGE : COL_BORDER, VG_STROKE_PATH);
                 char ebuf[40];
                 if (act->type == S1_UI_ENUM) {
+                    char fit2[40];
+                    fit_cell_text(act->u.enm.opts[e], fit2, sizeof(fit2), pw - 12, f_sub);
                     draw_text_center(surf_h, px + pw / 2, r2_y + r2_h / 2, f_sub,
-                                     picked ? COL_BLACK : COL_TEXT_DIM, act->u.enm.opts[e]);
+                                     picked ? COL_BLACK : COL_TEXT_DIM, fit2);
                 } else {
                     s1_ui_picker_label(act, e, ebuf, sizeof(ebuf));
                     char fit2[40];
@@ -873,7 +882,7 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
                     draw_text_center(surf_h, px + pw / 2, r2_y + r2_h / 2, f_sub,
                                      picked ? COL_BLACK : COL_TEXT_DIM, fit2);
                 }
-                px += pw + 8;
+                px += pw + R2_PILL_GAP;
             }
         }
     } else if (act->type == S1_UI_INT && act->u.num.val) {

@@ -118,18 +118,24 @@ static void heap_ensure_pool_unlocked(void) {
         heap_reset_pool((uintptr_t)S1_PB3_HEAP_BASE, S1_PB3_HEAP_SIZE);
         return;
     }
-    /* Fallback: allocate a 2 MiB wholesale Bank-0 slab from stock RTOS DRAM pool */
+    /* Fallback: allocate a 2 MiB wholesale slab from stock RTOS DRAM pool.
+     * s1_fw_dram_get_addr returns a DMA addr (0x8xxxxxxx) -> convert via 0x004CB980! */
     typedef uint32_t (*fw_dram_alloc_fn)(uint32_t size, uint32_t tag, uint32_t flags);
     typedef uint32_t (*fw_dram_get_addr_fn)(uint32_t hnd);
     typedef uint32_t (*fw_dram_get_size_fn)(uint32_t hnd);
+    typedef uint32_t (*fw_dma_to_va_fn)(uint32_t dma_addr);
     fw_dram_alloc_fn    fn_alloc = (fw_dram_alloc_fn)(uintptr_t)(S1_FW_DRAM_ALLOC | 1u);
     fw_dram_get_addr_fn fn_addr  = (fw_dram_get_addr_fn)(uintptr_t)(S1_FW_DRAM_GET_ADDR | 1u);
     fw_dram_get_size_fn fn_size  = (fw_dram_get_size_fn)(uintptr_t)(S1_FW_DRAM_GET_SIZE | 1u);
+    fw_dma_to_va_fn     fn_tova  = (fw_dma_to_va_fn)(uintptr_t)(S1_FW_DMA_TO_CPU_VA | 1u);
     uint32_t h = fn_alloc(2u * 1024u * 1024u, 1u, 0u);
     if (h < 0xFFFF0000u) {
-        uint32_t va = fn_addr(h);
-        uint32_t sz = fn_size(h);
-        if (va >= 0x00130000u && va < 0x40000000u && sz >= 512u * 1024u)
+        uint32_t dma = fn_addr(h);
+        uint32_t va  = fn_tova(dma);
+        uint32_t sz  = fn_size(h);
+        int va_ok = ((va >= 0x02000000u && va < 0x70000000u) ||
+                     (va >= 0x82000000u && va < 0xF0000000u));
+        if (va_ok && sz >= 512u * 1024u)
             heap_reset_pool((uintptr_t)va, sz);
     }
 #endif

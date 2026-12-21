@@ -56,12 +56,16 @@
 #define S1_FW_FS_DIR_EXISTS        0x00559066u /* int32_t(const char *path) */
 #define S1_FW_FS_FIND_FIRST        0x0048F460u /* uint32_t(drv, spec20, &hnd, out, &cnt, 0, &extra) */
 #define S1_FW_FS_FIND_CLOSE        0x0048F54Eu /* uint32_t(hnd, extra) */
+#define S1_FW_FS_DIR_OPEN          0x005A82AAu /* void*(const char *path) - unified FAT/exFAT dir open */
+#define S1_FW_FS_DIR_READ32        0x005A837Eu /* int32_t(void *dir, void *buf32, uint32_t max_entries) */
+#define S1_FW_FS_DIR_CLOSE         0x005A834Au /* int32_t(void *dir) */
 
-/* --- RTOS Unified DRAM Allocator (verified from 0x0048F4A2/B4/C0/540) --- */
+/* --- RTOS Unified DRAM Allocator (verified from 0x0048F4A2/B4/B8/C0/540) --- */
 #define S1_FW_DRAM_ALLOC           0x005E96E0u
 #define S1_FW_DRAM_FREE            0x005E979Au
 #define S1_FW_DRAM_GET_ADDR        0x005E991Au
 #define S1_FW_DRAM_GET_SIZE        0x005E995Au
+#define S1_FW_DMA_TO_CPU_VA        0x004CB980u /* uint32_t(uint32_t dma_addr) via 0x00D18358 */
 
 /* --- AVIO 9^3 Hardware Live View 3D-LUT & Photo Style Pipeline (verified) --- */
 #define S1_SITE_LV_STYLE_GATE      0x004A4B24u /* %4 == 0: BL 0x004A552E (is_vlog_style) */

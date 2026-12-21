@@ -46,8 +46,8 @@ enum {
 typedef struct S1LutPreset {
     uint32_t magic;
     char     name[16];  /* Pure ASCII English (1..15 chars + NUL) */
-    char     lut1[32];  /* Filename in <DRV>:\LUT\ ("" = OFF) */
-    char     lut2[32];  /* Filename in <DRV>:\LUT\ ("" = OFF) */
+    char     lut1[64];  /* Filename in <DRV>:\LUT\ ("" = OFF) */
+    char     lut2[64];  /* Filename in <DRV>:\LUT\ ("" = OFF) */
     uint8_t  str1;      /* 0..100 */
     uint8_t  str2;      /* 0..100 */
     uint8_t  style;     /* S1StyleId */
@@ -84,14 +84,16 @@ static S1SmpPool       s_smp             __attribute__((aligned(64)));
 static uint32_t        s_baked_shots     = 0u;
 
 static uint32_t        s_cat_cnt       = 0u;
+static uint32_t        s_cat_cnt_a     = 0u;
+static uint32_t        s_cat_cnt_b     = 0u;
 static uint32_t        s_lut1_grid     = 0u; /* 0 = unloaded, 17 or 33 */
 static uint32_t        s_lut2_grid     = 0u;
 static uint32_t        s_comp_grid     = 17u;
 static uint8_t         s_comp_ready    = 0u;
 static uint8_t         s_comp_is_mono  = 0u;
 static uint8_t         s_beef_ready    = 0u;
-static char            s_loaded_l1[32];
-static char            s_loaded_l2[32];
+static char            s_loaded_l1[64];
+static char            s_loaded_l2[64];
 
 /* Master & mode controls (all persisted in s_kv) */
 static int32_t         s_enabled       = 0; /* Master LUT switch (forces LV + SOOC together) */
@@ -105,8 +107,8 @@ static int32_t         s_free_str1     = 100; /* 0..100% */
 static int32_t         s_free_l2_idx   = 0;   /* 0=OFF, 1..s_cat_cnt */
 static int32_t         s_free_str2     = 50;  /* 0..100% */
 static int32_t         s_free_style    = (int32_t)S1_STYLE_UNSET;
-static char            s_free_l1_name[32];
-static char            s_free_l2_name[32];
+static char            s_free_l1_name[64];
+static char            s_free_l2_name[64];
 
 /* Preset Group mode state (initially EMPTY = 0 presets!) */
 static S1LutPreset     s_presets[LUT_MAX_PRESETS];
@@ -224,11 +226,15 @@ static void sort_catalog_alpha(void) {
 static void lut_scan_catalog(void) {
     if (!s_api || !s_api->fs_dir_list || !ensure_heap_mem()) return;
     s_cat_cnt = 0u;
+    s_cat_cnt_a = 0u;
+    s_cat_cnt_b = 0u;
 
     ScanCtx sc0 = { 0u };
     (void)s_api->fs_dir_list("A:\\LUT", on_dir_entry, &sc0);
+    s_cat_cnt_a = s_cat_cnt;
     ScanCtx sc1 = { 1u };
     (void)s_api->fs_dir_list("B:\\LUT", on_dir_entry, &sc1);
+    s_cat_cnt_b = s_cat_cnt - s_cat_cnt_a;
 
     sort_catalog_alpha();
     for (uint32_t i = 0u; i < s_cat_cnt; ++i)
@@ -237,6 +243,12 @@ static void lut_scan_catalog(void) {
     /* Re-resolve filename bindings cleanly after scan */
     s_free_l1_idx = find_catalog_by_fname(s_free_l1_name);
     s_free_l2_idx = find_catalog_by_fname(s_free_l2_name);
+}
+
+/* Lazy rescan if card mounted after early boot plugin_init() */
+static void lut_ensure_catalog(void) {
+    if (s_cat_cnt == 0u)
+        lut_scan_catalog();
 }
 
 /* --- Active Recipe Resolution (Free LUT vs Preset Mode) --- */
@@ -315,7 +327,7 @@ static void lut_apply_style_linkage(void) {
 }
 
 /* --- Load & Pre-Compose Active Dual-LUT into Single Active Table + 9^3 0xBEEF --- */
-static int lut_ensure_slot_loaded(const char *fname, char loaded_name[32],
+static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
                                   uint32_t *raw_buf, uint32_t *out_grid) {
     if (!fname || !fname[0]) {
         loaded_name[0] = '\0';
@@ -342,7 +354,7 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[32],
                                  S1_UI_TOAST_WARN);
         return rc;
     }
-    lut_str_copy(loaded_name, 32u, fname);
+    lut_str_copy(loaded_name, 64u, fname);
     if (rebaked && s_api && s_api->ui_show_toast)
         s_api->ui_show_toast("已解析并缓存 LUT|LUT Cached", S1_UI_TOAST_OK);
     return 0;
@@ -374,6 +386,7 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 }
 
 static void lut_apply_all(int allow_style_switch) {
+    lut_ensure_catalog();
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
 
@@ -531,6 +544,7 @@ static void lut_load_kv(void) {
 /* --- Dynamic Picker Callbacks --- */
 static uint16_t pick_lut_count(void *ctx) {
     (void)ctx;
+    lut_ensure_catalog();
     return (uint16_t)(s_cat_cnt + 1u); /* 0 = OFF, 1..s_cat_cnt = catalog */
 }
 
@@ -842,11 +856,15 @@ static void fmt_edit_preset_summary(char *buf, uint32_t cap) {
 
 static void fmt_lut_status(char *buf, uint32_t cap) {
     uint32_t p = 0u;
-    p = append_str(buf, p, cap, "LUT:");
-    p = append_u32(buf, p, cap, s_cat_cnt);
+    p = append_str(buf, p, cap, "A:");
+    p = append_u32(buf, p, cap, s_cat_cnt_a);
+    p = append_str(buf, p, cap, " B:");
+    p = append_u32(buf, p, cap, s_cat_cnt_b);
     p = append_str(buf, p, cap, " PR:");
     p = append_u32(buf, p, cap, (uint32_t)s_preset_cnt);
-    if (s_enabled && s_comp_ready) {
+    if (!s_mem) {
+        (void)append_str(buf, p, cap, " NOHEAP");
+    } else if (s_enabled && s_comp_ready) {
         p = append_str(buf, p, cap, " ");
         p = append_u32(buf, p, cap, s_comp_grid);
         p = append_str(buf, p, cap, "^3");

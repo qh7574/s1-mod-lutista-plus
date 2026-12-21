@@ -24,12 +24,12 @@ enum {
 };
 
 typedef struct S1LutCatalogEntry {
-    char    fname[32];  /* Filename inside <DRV>:\LUT\ (FAT32 8.3 or exFAT long) */
+    char    fname[64];  /* Filename inside <DRV>:\LUT\ (FAT32 8.3 or exFAT long <=63 chars) */
     uint8_t drv;        /* 0='A', 1='B' */
     uint8_t fmt;        /* S1_LUT_FMT_* */
     uint8_t style;      /* S1StyleId parsed from header / #LUMIXPHOTOSTYLE */
     uint8_t reserved;
-    char    title[24];  /* Display title */
+    char    title[32];  /* Display title (UTF-8, up to ~10 CJK chars) */
 } S1LutCatalogEntry;
 
 static inline char lut_to_upper(char c) {
