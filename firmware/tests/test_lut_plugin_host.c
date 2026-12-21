@@ -150,6 +150,7 @@ static S1SdkApi build_host_api(void) {
     api.photo_bump_cfg_gen = s1_photo_bump_cfg_gen;
     api.photo_get_stats    = s1_photo_get_stats;
     api.yield_ms           = s1_photo_yield_ms;
+    api.ui_set_progress    = s1_ui_set_progress;
     return api;
 }
 
@@ -386,11 +387,15 @@ static void test_still_dag_and_mmu(void) {
     assert(s1_photo_test_addr_to_va(0x7C000000u, 0x01800000u, &cached) == 0xFC000000u && cached == 0);
     /* Pool 0x04 high Uncached CPU VA (0xF8000000..0xFFFFFFFF) */
     assert(s1_photo_test_addr_to_va(0xF8000000u, 0x01800000u, &cached) == 0xF8000000u && cached == 0);
-    /* Reject low OS RAM, low Bank-1 < 0x02000000, unaligned, and bank-crossing */
+    /* Optical distortion / overscan crop_x adds even byte offset to Main YUV (+0x1C0) DMA addresses!
+     * Must ACCEPT 2-byte aligned offsets (e.g. +0x10, +0x02) and REJECT odd addresses (+0x01). */
+    assert(s1_photo_test_addr_to_va(0x84000010u, 0x1000u, &cached) == 0x04000010u && cached == 1);
+    assert(s1_photo_test_addr_to_va(0x20000002u, 0x1000u, &cached) == 0xA0000002u && cached == 0);
+    /* Reject low OS RAM, low Bank-1 < 0x02000000, odd unaligned, and bank-crossing */
     assert(s1_photo_test_addr_to_va(0x81000000u, 0x1000u, &cached) == 0u);
     assert(s1_photo_test_addr_to_va(0x01000000u, 0x1000u, &cached) == 0u);
     assert(s1_photo_test_addr_to_va(0x7FFF0000u, 0x20000u, &cached) == 0u);
-    assert(s1_photo_test_addr_to_va(0x84000010u, 0x1000u, &cached) == 0u);
+    assert(s1_photo_test_addr_to_va(0x84000001u, 0x1000u, &cached) == 0u);
     assert(s1_photo_test_addr_to_va(0x960FF000u, 0x2000u, &cached) == 0u);
     assert(s1_photo_test_addr_to_va(0xEFFFE000u, 0x4000u, &cached) == 0u);
 
@@ -554,6 +559,29 @@ static void test_cdu_lru_exact_once_planner(void) {
     assert(pt.call_cnt == 2u);
     for (uint32_t r = 0u; r < H; ++r)
         assert(pt.visit[r] == 1u);
+
+    /* Regression test for real DC-S1 Main 6000x4000 optical-crop YUV (P1028200.JPG bug):
+     * 0x0024BBBA adds crop_y*y_stride + crop_x to y_addr/c_addr where crop_x is even (e.g. +16 B,
+     * NOT 32-byte aligned!) and y_stride=6144 > nat_stride=6016.
+     * Pass 1 (decimated k=4, h=1000, stride=24576 -> not multiple of nat_stride=6016) cleanly SKIP_EST,
+     * Pass 2 (full 6000x4000, stride=6144) MUST bake ALL 4000 rows exactly once with 0 errors! */
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x99AABBCCu;
+    const uint32_t YS_CROP = 6144u;
+    const uint32_t Y_CROP  = 0x70000000u + 16u * YS_CROP + 16u; /* +16B crop_x (2B aligned, NOT 32B!) */
+    const uint32_t C_CROP  = Y_CROP + 4096u * YS_CROP;
+    fill_cdu_param(p, Y_CROP, C_CROP, W, 1000u, YS_CROP * 4u, YS_CROP * 4u, 1u, 0xFFFFFFFFu);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 0u); /* Pass 1 cleanly skipped as non-nat_stride estimate */
+    fill_cdu_param(p, Y_CROP, C_CROP, W, H, YS_CROP, YS_CROP, 1u, 8000000u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < H; ++r)
+        assert(pt.visit[r] == 1u);
+    /* Retry of cropped frame MUST SKIP_DUP */
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+
     S1PhotoStats pst;
     s1_photo_get_stats(&pst);
     assert(pst.err_addr == 0u && pst.err_geom == 0u);

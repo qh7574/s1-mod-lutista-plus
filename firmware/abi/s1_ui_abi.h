@@ -155,6 +155,17 @@ typedef struct S1UiRuntimeState {
 /* Callback for pure-ASCII English text input modal (confirmed: 1=OK, 0=Cancelled) */
 typedef void (*s1_ui_text_cb_fn)(int confirmed, const char *text, void *ctx);
 
+/* Blocking visual progress bar modal (e.g. async batch LUT cache generation) */
+typedef struct S1UiProgressState {
+    uint8_t  active;
+    uint8_t  pct;       /* 0..100 */
+    uint16_t cur;       /* Current item (1..total) */
+    uint16_t total;     /* Total items */
+    uint16_t reserved;
+    char     title[64];
+    char     detail[64];
+} S1UiProgressState;
+
 /* Public plugin-facing UI API */
 int  s1_ui_register_plugin(const S1UiPluginDesc *desc);
 void s1_ui_show_toast(const char *msg, uint8_t kind);
@@ -163,5 +174,8 @@ void s1_ui_open_menu(void);
 void s1_ui_close(void);
 int  s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
                            s1_ui_text_cb_fn on_done, void *ctx);
+void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
+                        const char *title, const char *detail);
+int  s1_ui_get_progress(S1UiProgressState *out);
 
 #endif /* S1_UI_ABI_H */

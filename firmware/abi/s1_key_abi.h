@@ -19,8 +19,8 @@
 typedef int32_t S1KeyHandle;
 #define S1_KEY_INVALID_HANDLE        (-1)
 #define S1_KEY_MAX_HOOKS             24u
-#define S1_KEY_DEFAULT_LONG_PRESS_MS 450u
-#define S1_KEY_TICK_NOMINAL_MS       20u  /* ~50 Hz uiTSK poll cadence */
+#define S1_KEY_DEFAULT_LONG_PRESS_MS 500u
+#define S1_KEY_TICK_NOMINAL_MS       1u   /* Verified 0x026D6E2C = exact 1000 Hz RTOS_SYSTIM_MS (0x00298D78) */
 
 /* Callback return values */
 #define S1_KEY_PASS                  0
@@ -126,6 +126,7 @@ int                      s1_key_init(void);
 void                     s1_key_set_loading_owner(int32_t owner_slot);
 uint32_t                 s1_key_remove_owner(int32_t owner_slot);
 void                     s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen);
+void                     s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int is_hw_stream);
 const S1KeyRuntimeState *s1_key_get_state(void);
 
 /* Public plugin-facing Key API */

@@ -150,7 +150,7 @@ static int dispatch_event(const S1KeyEventInfo *ev) {
     return verdict;
 }
 
-void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
+void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int is_hw_stream) {
     if (!pkt) return;
     s_state.poll_calls++;
     s_state.last_screen = screen;
@@ -169,6 +169,31 @@ void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
         uint32_t is_trig = (pkt[base + 1u] & mask) ? 1u : 0u;
         uint32_t is_rep  = (pkt[base + 2u] & mask) ? 1u : 0u;
         uint32_t is_rel  = (pkt[base + 3u] & mask) ? 1u : 0u;
+
+        /* Synthetic 1-key injections (KEY_FILTER_B @ 0x004044F4) carry an all-zero
+         * held bitmap for every other button! Never let them touch or abort the
+         * hardware long-press state machine tracked on KEY_FILTER_A (0x00403C8C). */
+        if (!is_hw_stream) {
+            if (is_trig && !consume_all) {
+                S1KeyEventInfo ev = { kid, S1_KEY_EV_PRESS, screen, tick, 0u, raw_b0, raw_b1, raw_b2 };
+                int rc = dispatch_event(&ev);
+                if (rc == S1_KEY_CONSUME_ALL) consume_all = 1;
+                else if (rc == S1_KEY_CONSUME) clear_key_in_pkt(pkt, kid);
+            }
+            if (is_rep && !consume_all) {
+                S1KeyEventInfo ev = { kid, S1_KEY_EV_REPEAT, screen, tick, 0u, raw_b0, raw_b1, raw_b2 };
+                int rc = dispatch_event(&ev);
+                if (rc == S1_KEY_CONSUME_ALL) consume_all = 1;
+                else if (rc == S1_KEY_CONSUME) clear_key_in_pkt(pkt, kid);
+            }
+            if (is_rel && !consume_all) {
+                S1KeyEventInfo ev = { kid, S1_KEY_EV_RELEASE, screen, tick, 0u, raw_b0, raw_b1, raw_b2 };
+                int rc = dispatch_event(&ev);
+                if (rc == S1_KEY_CONSUME_ALL) consume_all = 1;
+                else if (rc == S1_KEY_CONSUME) clear_key_in_pkt(pkt, kid);
+            }
+            continue;
+        }
 
         uint16_t lp_ms = S1_KEY_DEFAULT_LONG_PRESS_MS;
         int want_lp = has_long_press_listener(kid, screen, &lp_ms);
@@ -199,7 +224,7 @@ void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
 
         /* 2. Held / Long-Press evaluation */
         if (s_hold[kid].tracking && is_held && !is_rel) {
-            uint32_t dt_ticks = (tick >= s_hold[kid].start_tick) ? (tick - s_hold[kid].start_tick) : 0u;
+            uint32_t dt_ticks = (uint32_t)(tick - s_hold[kid].start_tick);
             uint32_t held_ms = dt_ticks * S1_KEY_TICK_NOMINAL_MS;
 
             if (s_hold[kid].deferred) {
@@ -218,7 +243,7 @@ void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
 
         /* 3. Auto-repeat */
         if (is_rep && !s_hold[kid].deferred && !consume_all) {
-            uint32_t dt_ticks = s_hold[kid].tracking ? (tick - s_hold[kid].start_tick) : 0u;
+            uint32_t dt_ticks = s_hold[kid].tracking ? (uint32_t)(tick - s_hold[kid].start_tick) : 0u;
             S1KeyEventInfo ev = { kid, S1_KEY_EV_REPEAT, screen, tick, dt_ticks * S1_KEY_TICK_NOMINAL_MS, raw_b0, raw_b1, raw_b2 };
             int rc = dispatch_event(&ev);
             if (rc == S1_KEY_CONSUME_ALL) consume_all = 1;
@@ -227,7 +252,7 @@ void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
 
         /* 4. Falling edge (RELEASE) */
         if (is_rel || (s_hold[kid].tracking && !is_held && !is_trig)) {
-            uint32_t dt_ticks = s_hold[kid].tracking ? (tick - s_hold[kid].start_tick) : 0u;
+            uint32_t dt_ticks = s_hold[kid].tracking ? (uint32_t)(tick - s_hold[kid].start_tick) : 0u;
             uint32_t held_ms = dt_ticks * S1_KEY_TICK_NOMINAL_MS;
             uint8_t was_deferred = s_hold[kid].deferred;
             uint8_t was_long = s_hold[kid].long_fired;
@@ -265,6 +290,10 @@ void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
         clear_all_in_pkt(pkt);
 }
 
+void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {
+    s1_key_process_packet_ex(pkt, tick, screen, 1);
+}
+
 uint8_t s1_key_get_screen_state(void) {
 #ifdef S1_HOST_TEST
     return s_state.last_screen ? s_state.last_screen : S1_KEY_SCOPE_LIVEVIEW;
@@ -291,13 +320,13 @@ uint8_t s1_key_get_screen_state(void) {
 #ifndef S1_HOST_TEST
 static void key_on_filter_a(void *key_pkt) {
     uint32_t tick = *(const volatile uint32_t *)(uintptr_t)S1_RAM_UI_TICK;
-    s1_key_process_packet((uint32_t *)key_pkt, tick, s1_key_get_screen_state());
+    s1_key_process_packet_ex((uint32_t *)key_pkt, tick, s1_key_get_screen_state(), 1);
     s_next_filt_a(key_pkt);
 }
 
 static void key_on_filter_b(void *key_pkt) {
     uint32_t tick = *(const volatile uint32_t *)(uintptr_t)S1_RAM_UI_TICK;
-    s1_key_process_packet((uint32_t *)key_pkt, tick, s1_key_get_screen_state());
+    s1_key_process_packet_ex((uint32_t *)key_pkt, tick, s1_key_get_screen_state(), 0);
     s_next_filt_b(key_pkt);
 }
 #endif

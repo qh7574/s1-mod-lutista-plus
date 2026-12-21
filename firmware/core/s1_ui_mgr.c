@@ -68,6 +68,7 @@ static S1UiRuntimeState s_ui;
 static S1UiPluginRec    s_plugins[S1_UI_MAX_PLUGINS];
 static S1UiNavFrame     s_nav[S1_UI_NAV_DEPTH];
 static S1UiToast        s_toast;
+static S1UiProgressState s_prog;
 static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
 static uint16_t         s_core_cursor = 0u;
@@ -557,10 +558,13 @@ static void trigger_item(const S1UiItem *it) {
 static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     (void)ctx;
     s_last_tick = ev->tick;
-    if (s_toast.active && ev->tick >= s_toast.until_tick) {
+    if (s_toast.active && (int32_t)(ev->tick - s_toast.until_tick) >= 0) {
         s_toast.active = 0u;
         s_ui.dirty = 1u;
     }
+    /* Hard input lockout while blocking progress modal is active (e.g. batch LUT cache build) */
+    if (s_prog.active)
+        return S1_KEY_CONSUME_ALL;
     if (s_ui.mode == S1_UI_MODE_CLOSED) return S1_KEY_PASS;
 
     uint16_t k = ev->key_id;
@@ -803,6 +807,12 @@ int s1_ui_init(void) {
     s_picker_cursor = 0u;
     s_tab_focus = 0u;
     s_toast.active = 0u;
+    s_prog.active = 0u;
+    s_prog.pct = 0u;
+    s_prog.cur = 0u;
+    s_prog.total = 0u;
+    s_prog.title[0] = '\0';
+    s_prog.detail[0] = '\0';
     s_core_cursor = 0u;
 
     for (uint32_t i = 0u; i < S1_UI_MAX_PLUGINS; ++i) s_plugins[i].in_use = 0u;
@@ -881,13 +891,58 @@ int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
     return (int)idx;
 }
 
+static uint32_t ui_now_tick_ms(void) {
+#ifdef S1_HOST_TEST
+    return s_last_tick;
+#else
+    return *(const volatile uint32_t *)(uintptr_t)S1_RAM_UI_TICK;
+#endif
+}
+
 void s1_ui_show_toast(const char *msg, uint8_t kind) {
     if (!msg) return;
     s_toast.active = 1u;
     s_toast.kind = kind;
-    s_toast.until_tick = s_last_tick + 100u; /* ~2 seconds @ 50Hz */
+    /* Verified 0x026D6E2C = exact 1000 Hz RTOS_SYSTIM_MS -> 2500 ticks = 2.5 seconds */
+    s_toast.until_tick = ui_now_tick_ms() + 2500u;
     ui_str_copy(s_toast.msg, sizeof(s_toast.msg), msg);
     s1_ui_invalidate();
+}
+
+void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
+                        const char *title, const char *detail) {
+    if (!active) {
+        s_prog.active = 0u;
+#ifndef S1_HOST_TEST
+        __asm__ volatile("dmb sy" ::: "memory");
+#endif
+        s1_ui_invalidate();
+        return;
+    }
+    if (pct > 100u) pct = 100u;
+    s_prog.cur   = cur;
+    s_prog.total = total;
+    s_prog.pct   = pct;
+    if (title)  ui_str_copy(s_prog.title,  sizeof(s_prog.title),  title);
+    if (detail) ui_str_copy(s_prog.detail, sizeof(s_prog.detail), detail);
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    s_prog.active = 1u;
+    s1_ui_invalidate();
+}
+
+int s1_ui_get_progress(S1UiProgressState *out) {
+    if (!s_prog.active) return 0;
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    if (out) {
+        uint8_t *d = (uint8_t *)out;
+        const uint8_t *s = (const uint8_t *)&s_prog;
+        for (uint32_t i = 0u; i < (uint32_t)sizeof(s_prog); ++i) d[i] = s[i];
+    }
+    return 1;
 }
 
 void s1_ui_invalidate(void) {
@@ -965,6 +1020,10 @@ const S1UiRuntimeState *s1_ui_get_state(void) {
 
 const char *s1_ui_get_toast(uint8_t *out_kind) {
     if (!s_toast.active) return 0;
+    if ((int32_t)(ui_now_tick_ms() - s_toast.until_tick) >= 0) {
+        s_toast.active = 0u;
+        return 0;
+    }
     if (out_kind) *out_kind = s_toast.kind;
     return s_toast.msg;
 }

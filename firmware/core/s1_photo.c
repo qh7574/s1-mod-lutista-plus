@@ -312,7 +312,10 @@ static uint32_t dag_serialize_cdu(void *ctx, uint32_t *out_count) {
 static uint32_t s1_cdu_addr_to_cpu_va_limit(uint32_t dma_addr, uint32_t bytes,
                                             uint32_t max_bytes, int *out_cached) {
     if (out_cached) *out_cached = 0;
-    if (bytes == 0u || bytes > max_bytes || (dma_addr & 31u) != 0u)
+    /* Main YUV (+0x1C0) applies optical distortion/overscan crop_x directly to
+     * y_addr & c_addr in DAG_CDU_JOB (0x0024BBBA..0x0024BC26), so addresses are
+     * 2-byte aligned (NV16/NV12 CbCr pairs), NOT guaranteed 32-byte aligned! */
+    if (bytes == 0u || bytes > max_bytes || (dma_addr & 1u) != 0u)
         return 0u;
 
     /* Entry [1] of 0x00D18358: DMA 0x80000000..0x960FFFFF -> Cached CPU VA 0x00000000..0x160FFFFF.
@@ -496,7 +499,7 @@ static int cdu_validate_and_map(const S1CduRawInfo *raw, uint32_t min_w, uint32_
         if (bake_h > rows) bake_h = rows;
     }
     uint32_t c_h      = raw->is_nv16 ? bake_h : (bake_h >> 1);
-    uint32_t row_span = (raw->w + 31u) & ~31u;
+    uint32_t row_span = raw->w;
     uint32_t y_bytes  = (bake_h - 1u) * raw->y_stride + row_span;
     uint32_t c_bytes  = (c_h - 1u) * raw->c_stride + row_span;
 
@@ -570,16 +573,22 @@ static uint32_t cdu_sample_row0_fp(const S1CduFrame *fr, int do_inv) {
     if (do_inv && (fr->y_cached || fr->c_cached)) {
         for (uint32_t i = 0u; i < 4u; ++i) {
             uint32_t off = ((max_off * i) / 3u) & ~3u;
-            if (fr->y_cached) photo_dcache_clean_inv_line(fr->y_va + off);
-            if (fr->c_cached) photo_dcache_clean_inv_line(fr->c_va + off);
+            if (fr->y_cached) {
+                photo_dcache_clean_inv_line(fr->y_va + off);
+                photo_dcache_clean_inv_line(fr->y_va + off + 3u);
+            }
+            if (fr->c_cached) {
+                photo_dcache_clean_inv_line(fr->c_va + off);
+                photo_dcache_clean_inv_line(fr->c_va + off + 3u);
+            }
         }
         photo_dsb();
     }
     uint32_t h = 0x811C9DC5u;
     for (uint32_t i = 0u; i < 4u; ++i) {
         uint32_t off = ((max_off * i) / 3u) & ~3u;
-        h = (h ^ *(const volatile uint32_t *)(uintptr_t)(fr->y_va + off)) * 0x01000193u;
-        h = (h ^ *(const volatile uint32_t *)(uintptr_t)(fr->c_va + off)) * 0x01000193u;
+        h = (h ^ photo_rd_u32le((const uint8_t *)(uintptr_t)(fr->y_va + off))) * 0x01000193u;
+        h = (h ^ photo_rd_u32le((const uint8_t *)(uintptr_t)(fr->c_va + off))) * 0x01000193u;
     }
     return h;
 }

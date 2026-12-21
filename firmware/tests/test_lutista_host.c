@@ -160,44 +160,60 @@ static void test_key_long_press_and_short_reinject(void) {
     assert(h >= 0);
 
     uint32_t pkt[22];
-    /* 1. Short press (< 450ms): rising edge swallowed at t=100, then RE-INJECTED at release t=105! */
+    /* 1. Short press (150ms < 450ms @ 1000Hz): rising edge swallowed at t=100, then RE-INJECTED at release t=250! */
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x00080000u; pkt[1] = 0x00080000u; /* FN1 held+trig */
     s1_key_process_packet(pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
     assert(pkt[1] == 0u && pkt[0] == 0u); /* Deferred! Stock doesn't misfire! */
     assert(g_lp_hits == 0);
 
+    /* Interleaved synthetic KEY_FILTER_B packet (is_hw_stream=0, all-zero held) MUST NOT abort FN1 tracking! */
     memset(pkt, 0, sizeof(pkt));
-    pkt[3] = 0x00080000u; /* FN1 released at 105 (100ms < 450ms) */
-    s1_key_process_packet(pkt, 105u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_key_process_packet_ex(pkt, 180u, S1_KEY_SCOPE_LIVEVIEW, 0);
+    assert(g_lp_hits == 0 && s1_key_get_state()->short_reinjected == 0u);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[3] = 0x00080000u; /* FN1 released at 250 (150ms < 450ms) */
+    s1_key_process_packet(pkt, 250u, S1_KEY_SCOPE_LIVEVIEW);
     assert((pkt[1] & 0x00080000u) != 0u); /* Re-injected short press to stock! */
     assert(g_lp_hits == 0 && s1_key_get_state()->short_reinjected == 1u);
 
-    /* 2. Long press (>= 450ms = 23 ticks): fires EV_LONG_PRESS, suppresses release! */
+    /* 2. Long press (>= 450ms = 450 ticks @ 1000Hz): fires EV_LONG_PRESS, suppresses release! */
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x00080000u; pkt[1] = 0x00080000u;
-    s1_key_process_packet(pkt, 200u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_key_process_packet(pkt, 1000u, S1_KEY_SCOPE_LIVEVIEW);
     assert(pkt[1] == 0u);
 
+    /* Still held at 1300 (300ms < 450ms) -> must NOT fire yet! */
     memset(pkt, 0, sizeof(pkt));
-    pkt[0] = 0x00080000u; /* Still held at tick 223 (460ms) */
-    s1_key_process_packet(pkt, 223u, S1_KEY_SCOPE_LIVEVIEW);
+    pkt[0] = 0x00080000u;
+    s1_key_process_packet(pkt, 1300u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(g_lp_hits == 0 && pkt[0] == 0u);
+
+    /* Interleaved synthetic KEY_FILTER_B packet mid-hold must NOT abort tracking! */
+    memset(pkt, 0, sizeof(pkt));
+    s1_key_process_packet_ex(pkt, 1400u, S1_KEY_SCOPE_LIVEVIEW, 0);
+    assert(g_lp_hits == 0);
+
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00080000u; /* Still held at tick 1460 (460ms >= 450ms) */
+    s1_key_process_packet(pkt, 1460u, S1_KEY_SCOPE_LIVEVIEW);
     assert(g_lp_hits == 1 && pkt[0] == 0u && pkt[1] == 0u);
 
     memset(pkt, 0, sizeof(pkt));
     pkt[3] = 0x00080000u; /* Release after long-press -> suppressed */
-    s1_key_process_packet(pkt, 225u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_key_process_packet(pkt, 1500u, S1_KEY_SCOPE_LIVEVIEW);
     assert(pkt[1] == 0u && pkt[3] == 0u);
 
-    /* 3. Event-driven 2-packet long press (NO intermediate held poll: press at 300, release at 340 = 800ms!) */
+    /* 3. Event-driven 2-packet long press (NO intermediate held poll: press at 2000, release at 2600 = 600ms!) */
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x00080000u; pkt[1] = 0x00080000u;
-    s1_key_process_packet(pkt, 300u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_key_process_packet(pkt, 2000u, S1_KEY_SCOPE_LIVEVIEW);
     assert(pkt[1] == 0u && g_lp_hits == 1);
 
     memset(pkt, 0, sizeof(pkt));
-    pkt[3] = 0x00080000u; /* Release at 340 (800ms >= 450ms) -> fires EV_LONG_PRESS, NOT short reinject! */
-    s1_key_process_packet(pkt, 340u, S1_KEY_SCOPE_LIVEVIEW);
+    pkt[3] = 0x00080000u; /* Release at 2600 (600ms >= 450ms) -> fires EV_LONG_PRESS, NOT short reinject! */
+    s1_key_process_packet(pkt, 2600u, S1_KEY_SCOPE_LIVEVIEW);
     assert(g_lp_hits == 2 && pkt[1] == 0u && pkt[3] == 0u);
     assert(s1_key_get_state()->short_reinjected == 1u);
 
@@ -274,12 +290,12 @@ static void test_lutista_ui_e2e(void) {
     s1_ui_set_loading_owner(1, "ASSIST.S1P");
     assert(s1_ui_register_plugin(&G_AST_DESC) == 1);
 
-    /* 1. Long-press Fn1 in Live View -> opens LUT 2-row float */
+    /* 1. Long-press Fn1 in Live View (550ms >= 500ms @ 1000Hz) -> opens LUT 2-row float */
     uint32_t pkt[22];
     memset(pkt, 0, sizeof(pkt)); pkt[0] = pkt[1] = 0x00080000u;
-    s1_key_process_packet(pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_key_process_packet(pkt, 1000u, S1_KEY_SCOPE_LIVEVIEW);
     memset(pkt, 0, sizeof(pkt)); pkt[0] = 0x00080000u;
-    s1_key_process_packet(pkt, 35u, S1_KEY_SCOPE_LIVEVIEW); /* 500ms >= 450ms */
+    s1_key_process_packet(pkt, 1550u, S1_KEY_SCOPE_LIVEVIEW); /* 550ms >= 500ms */
     assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT && s1_ui_get_state()->active_float_idx == 0u);
 
     /* Row 1 RIGHT -> focus ENUM (色彩预设); Row 2 DOWN -> KODAK (1) */
@@ -437,6 +453,18 @@ static void test_v22_heap_style_and_text_input(void) {
     send_press(0x00000001u, 0u, 84u, S1_KEY_SCOPE_MENU);
     send_press(0x00000010u, 0u, 85u, S1_KEY_SCOPE_MENU);
     assert(g_txt_done == 1 && g_txt_ok == 1 && strcmp(g_txt_res, "KA0") == 0);
+    /* 4. Blocking Progress Bar Modal: stores progress & locks out ALL keys (even SHUTTER_HALF & BACK!) */
+    s1_ui_open_menu();
+    s1_ui_set_progress(1, 3u, 10u, 35u, "Building Cache", "TEST.CUBE");
+    S1UiProgressState pr;
+    assert(s1_ui_get_progress(&pr) == 1 && pr.cur == 3u && pr.total == 10u && pr.pct == 35u);
+    assert(strcmp(pr.detail, "TEST.CUBE") == 0);
+    uint32_t lpkt[22];
+    memset(lpkt, 0, sizeof(lpkt)); lpkt[0] = lpkt[1] = 0x00000180u; /* BACK + SHUTTER_HALF */
+    s1_key_process_packet(lpkt, 200u, S1_KEY_SCOPE_MENU);
+    assert(lpkt[1] == 0u && s1_ui_get_state()->mode == S1_UI_MODE_MENU); /* Locked out! */
+    s1_ui_set_progress(0, 0u, 0u, 0u, 0, 0);
+    assert(s1_ui_get_progress(&pr) == 0);
     s1_ui_close();
     printf("[PASS] test_v22_heap_style_and_text_input\n");
 }

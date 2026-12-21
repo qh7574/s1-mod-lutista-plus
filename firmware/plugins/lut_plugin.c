@@ -16,8 +16,8 @@
 #include "s1_fw_syms.h"
 #include "lut_math.h"
 #include "lut_lv_avio.h"
-#include "lut_parser.h"
 #include "lut_smp_pool.h"
+#include "lut_parser.h"
 #include "lut_bake.h"
 
 #ifndef S1_HOST_TEST
@@ -54,13 +54,14 @@ typedef struct S1LutPreset {
     uint8_t  flags;
 } S1LutPreset;
 
-/* Heap-allocated heavy buffers (~458 KiB in PB3 tail RAM, 0 bloat in 64 KiB slot) */
+/* Heap-allocated heavy buffers (~466 KiB in PB3 tail RAM, 0 bloat in 64 KiB slot) */
 typedef struct S1LutHeapMem {
     uint32_t          lut1_raw[S1L_YCBCR33_NODES];
     uint32_t          lut2_raw[S1L_YCBCR33_NODES];
     uint32_t          comp_ycbcr[S1L_YCBCR33_NODES];
     uint8_t           y17_hot[S1L_YCBCR17_NODES];
     uint32_t          smp_stk[2][1024] __attribute__((aligned(64)));
+    uint32_t          batch_stk[2048]  __attribute__((aligned(64))); /* 8 KiB dedicated async batch cache stack */
     S1LutCatalogEntry catalog[LUT_MAX_CATALOG];
 } S1LutHeapMem;
 
@@ -78,6 +79,10 @@ static volatile uint32_t s_reconfig_busy = 0u;
 static volatile uint32_t s_batch_busy    = 0u;
 static S1KeyHandle     s_lockout_key_h   = S1_KEY_INVALID_HANDLE;
 static char            s_batch_msg[96];
+#ifndef S1_HOST_TEST
+static int32_t         s_batch_tid       = 0;
+static const volatile uint32_t *s_batch_tcb = 0;
+#endif
 
 static S1LvAvioState   s_lv;
 static s1_lv_style_fn  s_next_style_gate = 0;
@@ -996,10 +1001,209 @@ static int act_delete_preset(void *ctx) {
     return 0;
 }
 
+#define S1_BATCH_WORKER_PRI 212u /* Unused band 210..213: below all camera/UI/SD tasks, above SMP(213) & Idle(217..219) */
+
 static int on_batch_key_lockout(const S1KeyEventInfo *ev, void *ctx) {
     (void)ev; (void)ctx;
     return s_batch_busy ? S1_KEY_CONSUME_ALL : S1_KEY_PASS;
 }
+
+typedef struct {
+    uint32_t idx;
+    uint32_t total;
+    const char *label;
+} S1BatchProgCtx;
+
+static const char k_batch_title[] = "生成高速缓存 (勿操作)|Building LUT Cache";
+
+static void batch_on_file_prog(uint32_t phase_pct, void *vctx) {
+    const S1BatchProgCtx *bc = (const S1BatchProgCtx *)vctx;
+    if (!bc || !s_api || !s_api->ui_set_progress || bc->total == 0u) return;
+    uint32_t overall = (bc->idx * 100u + phase_pct) / bc->total;
+    if (overall > 99u) overall = 99u;
+    s_api->ui_set_progress(1, (uint16_t)(bc->idx + 1u), (uint16_t)bc->total, (uint8_t)overall,
+                           k_batch_title, bc->label);
+    if (s_api->yield_ms)
+        s_api->yield_ms(2u);
+}
+
+static int lut_batch_worker_body(void) {
+    if (!s_api || !s_mem) return -1;
+
+    /* Pause Live View & drain CDU before using s_mem->lut1_raw as batch scratch */
+    s_comp_ready = 0u;
+    s_beef_ready = 0u;
+    sync_photo_active(0);
+    s1_lv_avio_sync(&s_lv, 0);
+    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+    s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
+
+    /* Allocate temporary 64 KiB DMA-aligned streaming IO buffer (16x fewer dfs IPC round-trips!) */
+    uint8_t *big_io = s_api->heap_alloc ? (uint8_t *)s_api->heap_alloc(S1_LUT_BATCH_IO, 64u) : 0;
+    uint8_t *io_ptr = big_io ? big_io : s_io_buf;
+    uint32_t io_cap = big_io ? S1_LUT_BATCH_IO : S1_LUT_IO_CHUNK;
+
+    uint32_t built_cnt = 0u, already_cnt = 0u, fail_cnt = 0u;
+    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
+
+    for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
+        const S1LutCatalogEntry *e = &s_mem->catalog[i];
+        const char *lbl = e->title[0] ? e->title : e->fname;
+        uint8_t pct0 = (uint8_t)((i * 100u) / s_cat_cnt);
+        if (s_api->ui_set_progress) {
+            s_api->ui_set_progress(1, (uint16_t)(i + 1u), (uint16_t)s_cat_cnt, pct0,
+                                   k_batch_title, lbl);
+        }
+        if (s_api->yield_ms)
+            s_api->yield_ms(2u);
+
+        if (e->fmt == S1_LUT_FMT_S1L) {
+            already_cnt++;
+        } else {
+            S1BatchProgCtx bpc = { i, s_cat_cnt, lbl };
+            uint32_t tmp_grid = 0u;
+            uint8_t rebaked = 0u;
+            int rc = lut_load_entry_ex(s_api, e, io_ptr, io_cap, scratch_beef,
+                                       s_mem->lut1_raw, &tmp_grid, &rebaked,
+                                       1 /* allow_bake */, &s_smp, batch_on_file_prog, &bpc);
+            if (rc == 0) {
+                if (rebaked) built_cnt++;
+                else         already_cnt++;
+            } else {
+                fail_cnt++;
+            }
+        }
+
+        uint8_t pct1 = (uint8_t)(((i + 1u) * 100u) / s_cat_cnt);
+        if (s_api->ui_set_progress) {
+            s_api->ui_set_progress(1, (uint16_t)(i + 1u), (uint16_t)s_cat_cnt, pct1,
+                                   k_batch_title, lbl);
+        }
+        if (s_api->yield_ms)
+            s_api->yield_ms(2u);
+    }
+
+    if (big_io && s_api->heap_free)
+        s_api->heap_free(big_io);
+
+    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+#ifndef S1_HOST_TEST
+    __sync_lock_release(&s_reconfig_busy);
+#else
+    s_reconfig_busy = 0u;
+#endif
+
+    /* Re-apply active LUT (including style linkage) BEFORE dismissing modal & unlocking keys! */
+    lut_apply_all(1);
+
+    if (s_api->ui_show_toast) {
+        uint32_t p = 0u;
+        if (fail_cnt > 0u) {
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "缓存完成: 新建 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 失败 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), fail_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "|Cache: ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " ok ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), fail_cnt);
+            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " fail");
+            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_WARN);
+        } else if (built_cnt > 0u) {
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "缓存生成完成: 新增 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 个|Cache Built: ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " new");
+            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_OK);
+        } else {
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "全部 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), already_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 个LUT已有高速缓存|All ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), already_cnt);
+            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " LUTs Cached");
+            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_OK);
+        }
+    }
+
+    if (s_api->ui_set_progress)
+        s_api->ui_set_progress(0, 0u, 0u, 0u, 0, 0);
+    if (s_lockout_key_h != S1_KEY_INVALID_HANDLE && s_api->key_unregister) {
+        (void)s_api->key_unregister(s_lockout_key_h);
+        s_lockout_key_h = S1_KEY_INVALID_HANDLE;
+    }
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
+    s_batch_busy = 0u;
+    return (fail_cnt == 0u) ? 0 : -1;
+}
+
+#ifndef S1_HOST_TEST
+static void lut_batch_worker_entry(uint32_t arg) {
+    (void)arg;
+    (void)lut_batch_worker_body();
+}
+
+/* Spawn batch cache builder on a dedicated background uITRON task (pri 212) so uiTSK
+ * returns immediately and PB1 eglSwapBuffers repaints the live Progress Bar Modal! */
+static int lut_batch_launch_async(void) {
+    if (!s_mem) return 0;
+    uint32_t cur_core = s1_smp_read_mpidr() & 3u;
+    if (!s1_smp_rtos_is_live(cur_core))
+        return 0;
+
+    uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_MAX_TID;
+    void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)S1_VA_RTOS_TCB_TBL;
+    s1_rtos_cre_tsk_fn fn_cre = (s1_rtos_cre_tsk_fn)(uintptr_t)(S1_FW_RTOS_CRE_TSK | 1u);
+    s1_rtos_sta_tsk_fn fn_sta = (s1_rtos_sta_tsk_fn)(uintptr_t)(S1_FW_RTOS_STA_TSK | 1u);
+
+    uint32_t my_entry = (uint32_t)(uintptr_t)&lut_batch_worker_entry;
+    uint32_t my_stk   = (uint32_t)(uintptr_t)&s_mem->batch_stk[0];
+    uint32_t my_stksz = (uint32_t)sizeof(s_mem->batch_stk);
+
+    if (s_batch_tid == 0) {
+        uint32_t free_tids = 0u;
+        int32_t free_cand = 0;
+        for (int32_t tid = (int32_t)max_tid; tid >= 16; --tid) {
+            uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[tid - 1];
+            if (tva == 0u) {
+                free_tids++;
+                if (free_cand == 0) free_cand = tid;
+                continue;
+            }
+            if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u))
+                continue;
+            const volatile uint32_t *tcb = (const volatile uint32_t *)(uintptr_t)tva;
+            if (tcb[0xD8u / 4u] == my_entry && tcb[0x0Cu / 4u] == my_stk && tcb[0x14u / 4u] == my_stksz) {
+                if (!s1_smp_tcb_is_dormant(tcb, 1)) return 0;
+                s_batch_tid = tid;
+                s_batch_tcb = tcb;
+                break;
+            }
+        }
+        if (s_batch_tid == 0) {
+            if (free_tids < 2u || free_cand == 0) return 0;
+            S1RtosCtsk ct;
+            ct.tskatr  = 0u;
+            ct.exinf   = 0u;
+            ct.task    = (void *)(uintptr_t)my_entry;
+            ct.itskpri = S1_BATCH_WORKER_PRI;
+            ct.stksz   = my_stksz;
+            ct.stk     = (void *)(uintptr_t)my_stk;
+            if (fn_cre(free_cand, &ct) != 0) return 0;
+            uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[free_cand - 1];
+            if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u)) return 0;
+            s_batch_tid = free_cand;
+            s_batch_tcb = (const volatile uint32_t *)(uintptr_t)tva;
+        }
+    }
+
+    if (!s1_smp_tcb_is_dormant(s_batch_tcb, 1))
+        return 0;
+    return (fn_sta(s_batch_tid, 1u) == 0) ? 1 : 0;
+}
+#endif
 
 static int act_build_lut_cache(void *ctx) {
     (void)ctx;
@@ -1049,95 +1253,18 @@ static int act_build_lut_cache(void *ctx) {
         return 0;
     }
 
-    /* Pause Live View & drain CDU before using s_mem->lut1_raw as batch scratch */
-    s_comp_ready = 0u;
-    s_beef_ready = 0u;
-    sync_photo_active(0);
-    s1_lv_avio_sync(&s_lv, 0);
-    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
-    s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
-
-    uint32_t built_cnt = 0u, already_cnt = 0u, fail_cnt = 0u;
-    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
-
-    for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
-        const S1LutCatalogEntry *e = &s_mem->catalog[i];
-        uint32_t p = 0u;
-        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "正在生成缓存 ");
-        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), i + 1u);
-        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "/");
-        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), s_cat_cnt);
-        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " (请勿操作)|Caching ");
-        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), i + 1u);
-        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "/");
-        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), s_cat_cnt);
-        (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " (Locked)");
-        if (s_api->ui_show_toast)
-            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_INFO);
-
-        if (e->fmt == S1_LUT_FMT_S1L) {
-            already_cnt++;
-            continue;
-        }
-        uint32_t tmp_grid = 0u;
-        uint8_t rebaked = 0u;
-        int rc = lut_load_entry(s_api, e, s_io_buf, scratch_beef,
-                                s_mem->lut1_raw, &tmp_grid, &rebaked, 1 /* allow_bake */);
-        if (rc == 0) {
-            if (rebaked) built_cnt++;
-            else         already_cnt++;
-        } else {
-            fail_cnt++;
-        }
-        if (s_api->yield_ms)
-            s_api->yield_ms(1u);
+    /* Show initial 0% Progress Bar Modal BEFORE returning to uiTSK! */
+    const char *first_lbl = s_mem->catalog[0].title[0] ? s_mem->catalog[0].title : s_mem->catalog[0].fname;
+    if (s_api->ui_set_progress) {
+        s_api->ui_set_progress(1, 1u, (uint16_t)s_cat_cnt, 0u,
+                               k_batch_title, first_lbl);
     }
 
-    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
-    s_batch_busy = 0u;
-    if (s_lockout_key_h != S1_KEY_INVALID_HANDLE && s_api->key_unregister) {
-        (void)s_api->key_unregister(s_lockout_key_h);
-        s_lockout_key_h = S1_KEY_INVALID_HANDLE;
-    }
 #ifndef S1_HOST_TEST
-    __sync_lock_release(&s_reconfig_busy);
-#else
-    s_reconfig_busy = 0u;
+    if (lut_batch_launch_async())
+        return 0; /* uiTSK returns immediately -> PB1 repaints live Progress Bar Modal! */
 #endif
-
-    /* Re-apply active LUT (including style linkage) now that caches are ready! */
-    lut_apply_all(1);
-
-    if (s_api->ui_show_toast) {
-        uint32_t p = 0u;
-        if (fail_cnt > 0u) {
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "缓存完成: 新建 ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 失败 ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), fail_cnt);
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "|Cache: ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " ok ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), fail_cnt);
-            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " fail");
-            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_WARN);
-        } else if (built_cnt > 0u) {
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "缓存生成完成: 新增 ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 个|Cache Built: ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
-            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " new");
-            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_OK);
-        } else {
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "全部 ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), already_cnt);
-            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 个LUT已有高速缓存|All ");
-            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), already_cnt);
-            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " LUTs Cached");
-            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_OK);
-        }
-    }
-    return (fail_cnt == 0u) ? 0 : -1;
+    return lut_batch_worker_body();
 }
 
 static int act_rescan_luts(void *ctx) {
@@ -1198,6 +1325,17 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
                 p = append_u32(buf, p, cap, pst.err_addr);
                 p = append_str(buf, p, cap, "/");
                 p = append_u32(buf, p, cap, pst.err_geom);
+                if (pst.last_err_w > 0u) {
+                    p = append_str(buf, p, cap, " ");
+                    p = append_u32(buf, p, cap, pst.last_err_w);
+                    p = append_str(buf, p, cap, "x");
+                    p = append_u32(buf, p, cap, pst.last_err_h);
+                    p = append_str(buf, p, cap, "@");
+                    static const char k_hx[16] = "0123456789ABCDEF";
+                    for (int sh = 28; sh >= 0 && p + 1u < cap; sh -= 4)
+                        buf[p++] = k_hx[(pst.last_err_y_dma >> sh) & 0xFu];
+                    if (cap > 0u) buf[p] = '\0';
+                }
             }
         }
         p = append_str(buf, p, cap, " ");

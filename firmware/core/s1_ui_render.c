@@ -912,6 +912,80 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
     }
 }
 
+static void render_progress_modal(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
+    S1UiProgressState pr;
+    if (!s1_ui_get_progress(&pr)) return;
+
+    int hi = (vp_h >= 900);
+    uint8_t f_title = hi ? 36u : 26u;
+    uint8_t f_main  = hi ? 32u : 24u;
+    uint8_t f_sub   = hi ? 26u : 20u;
+
+    /* Solid dark Cine Rail full-viewport backdrop (RGBA8! avoids redrawing menu rows underneath) */
+    draw_rect(surf_h, 0, 0, vp_w, vp_h, COL_BG_DARK, VG_FILL_PATH);
+
+    /* Centered Cine Rail progress card */
+    int32_t mw = (vp_w * 4) / 5;
+    int32_t mh = hi ? 330 : 248;
+    int32_t mx = (vp_w - mw) / 2;
+    int32_t my = (vp_h - mh) / 2;
+    int32_t hdr_h = hi ? 78 : 58;
+
+    draw_rect(surf_h, mx, my, mw, mh, COL_BG_PANEL, VG_FILL_PATH);
+    draw_rect(surf_h, mx, my, mw, mh, COL_ORANGE, VG_STROKE_PATH);
+    draw_rect(surf_h, mx + 2, my + 2, mw - 4, hdr_h - 2, COL_BG_HDR, VG_FILL_PATH);
+    draw_rect(surf_h, mx, my + hdr_h, mw, 2, COL_ORANGE, VG_FILL_PATH);
+
+    draw_text_center(surf_h, mx + mw / 2, my + hdr_h / 2, f_title, COL_ORANGE,
+                     pr.title[0] ? pr.title : "正在处理|Working");
+
+    /* Item counter + current filename */
+    int32_t pad = hi ? 36 : 24;
+    int32_t dy = my + hdr_h + (hi ? 34 : 24);
+    char detail_fit[48];
+    fit_cell_text(pr.detail[0] ? pr.detail : "...", detail_fit, sizeof(detail_fit),
+                  mw - pad * 2 - (hi ? 210 : 155), f_main);
+    draw_text(surf_h, mx + pad, dy, f_main, COL_WHITE, detail_fit);
+
+    char cnt_buf[24];
+    uint32_t cp = 0u;
+    uint32_t vals[3] = { (uint32_t)pr.cur, (uint32_t)pr.total, (uint32_t)pr.pct };
+    const char *seps[3] = { "/", "  ", "%" };
+    for (uint32_t k = 0u; k < 3u; ++k) {
+        uint32_t v = vals[k];
+        char tmp[8];
+        uint32_t tn = 0u;
+        if (v == 0u) tmp[tn++] = '0';
+        else { while (v > 0u && tn < sizeof(tmp)) { tmp[tn++] = (char)('0' + (v % 10u)); v /= 10u; } }
+        while (tn > 0u && cp + 1u < sizeof(cnt_buf)) cnt_buf[cp++] = tmp[--tn];
+        for (const char *s = seps[k]; *s && cp + 1u < sizeof(cnt_buf); ++s) cnt_buf[cp++] = *s;
+    }
+    cnt_buf[cp] = '\0';
+    draw_text(surf_h, mx + mw - pad - (hi ? 200 : 148), dy, f_main, COL_CYAN, cnt_buf);
+
+    /* Progress Bar Track + Cyan Fill + Orange Leading Tip */
+    int32_t bx = mx + pad;
+    int32_t bw = mw - pad * 2;
+    int32_t bh = hi ? 34 : 26;
+    int32_t by = my + hdr_h + (hi ? 104 : 76);
+    int32_t fill = (bw * (int32_t)pr.pct) / 100;
+    if (fill < 0) fill = 0;
+    if (fill > bw) fill = bw;
+
+    draw_rect(surf_h, bx, by, bw, bh, COL_BG_DARK, VG_FILL_PATH);
+    draw_rect(surf_h, bx, by, bw, bh, COL_BORDER, VG_STROKE_PATH);
+    if (fill > 2) {
+        draw_rect(surf_h, bx + 2, by + 2, fill - 2, bh - 4, COL_CYAN, VG_FILL_PATH);
+        int32_t tip = (fill >= 8) ? 6 : fill - 2;
+        draw_rect(surf_h, bx + fill - tip, by + 2, tip, bh - 4, COL_ORANGE, VG_FILL_PATH);
+    }
+
+    /* Bottom Lockout Notice */
+    int32_t fy = my + mh - (hi ? 54 : 42);
+    draw_text_center(surf_h, mx + mw / 2, fy + (hi ? 16 : 12), f_sub, COL_TEXT_MUTED,
+                     "按键已锁定，请等待生成完成|Controls Locked - Please Wait");
+}
+
 static void render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     uint8_t kind = 0u;
     const char *msg = s1_ui_get_toast(&kind);
@@ -930,7 +1004,7 @@ static void render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
 
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     const S1UiRuntimeState *st = s1_ui_get_state();
-    if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0)))
+    if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) && !s1_ui_get_progress(0)))
         return;
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
         return;
@@ -1021,9 +1095,13 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     s_last_vp_w = vp_w;
     s_last_vp_h = vp_h;
 
-    if (st->mode == S1_UI_MODE_MENU) render_menu_panel(surf_h, vp_w, vp_h, st);
-    else if (st->mode == S1_UI_MODE_FLOAT) render_two_row_float(surf_h, vp_w, vp_h, st);
-    render_toast(surf_h, vp_w, vp_h);
+    if (s1_ui_get_progress(0)) {
+        render_progress_modal(surf_h, vp_w, vp_h);
+    } else {
+        if (st->mode == S1_UI_MODE_MENU) render_menu_panel(surf_h, vp_w, vp_h, st);
+        else if (st->mode == S1_UI_MODE_FLOAT) render_two_row_float(surf_h, vp_w, vp_h, st);
+        render_toast(surf_h, vp_w, vp_h);
+    }
     s_render_cnt++;
 
     if (FW_VG_GET_ERROR() == 0x1000u) /* VG_BAD_HANDLE_ERROR */

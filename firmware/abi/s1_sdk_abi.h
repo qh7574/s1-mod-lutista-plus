@@ -211,6 +211,8 @@ typedef struct S1SdkApi {
     void          (*photo_bump_cfg_gen)(void);
     void          (*photo_get_stats)(S1PhotoStats *out);
     void          (*yield_ms)(uint32_t ms);
+    void          (*ui_set_progress)(int active, uint16_t cur, uint16_t total, uint8_t pct,
+                                     const char *title, const char *detail);
 } S1SdkApi;
 
 typedef int (*s1_plugin_init_fn)(const S1SdkApi *api);

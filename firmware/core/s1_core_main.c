@@ -320,6 +320,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.photo_bump_cfg_gen   = s1_photo_bump_cfg_gen;
     g_sdk_api.photo_get_stats      = s1_photo_get_stats;
     g_sdk_api.yield_ms             = s1_photo_yield_ms;
+    g_sdk_api.ui_set_progress      = s1_ui_set_progress;
 
     core_log_str("LUTISTA_CORE_2_2");
 

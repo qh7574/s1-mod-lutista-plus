@@ -35,7 +35,7 @@ S1_DEVKIT_ROOT = Path(os.environ.get("S1_DEVKIT_ROOT", "/home/qh7574/projects/S1
 sys.path.insert(0, str(S1_DEVKIT_ROOT / "s1-emulator-live"))
 sys.path.insert(0, str(S1_DEVKIT_ROOT / "s1-tools/updater-safe-gate"))
 
-from gpu080_session import GPU080LiveSession  # noqa: E402
+from gpu080_session import BODY_KEYS, GPU080LiveSession  # noqa: E402
 from verify_safe_updater_qemu import extract_fat32_root_file  # noqa: E402
 
 SAFE_NAND = S1_DEVKIT_ROOT / "_scratch/s1-updater-proto/candidate_stage1_safe.bin"
@@ -172,6 +172,28 @@ def read_guest(sess: GPU080LiveSession, addr: int, size: int) -> bytes:
 
 def read_u32(sess: GPU080LiveSession, addr: int) -> int:
     return struct.unpack("<I", read_guest(sess, addr, 4))[0]
+
+
+def hold_key_ticks(sess: GPU080LiveSession, key_id: str, target_ticks: int, max_wall_s: float = 18.0) -> int:
+    """Press physical QOM button until guest 0x026D6E2C advances by target_ticks, then release."""
+    entries = BODY_KEYS[key_id]
+    t_start = read_u32(sess, 0x026D6E2C)
+    wall0 = time.monotonic()
+    with sess.command_lock:
+        for path, prop, press_val, _rel in entries:
+            sess._qom_set(path, prop, press_val)
+    try:
+        while time.monotonic() - wall0 < max_wall_s:
+            cur = read_u32(sess, 0x026D6E2C)
+            elapsed = (cur - t_start) & 0xFFFFFFFF
+            if elapsed >= target_ticks:
+                return elapsed
+            time.sleep(0.08)
+        return (read_u32(sess, 0x026D6E2C) - t_start) & 0xFFFFFFFF
+    finally:
+        with sess.command_lock:
+            for path, prop, _press, rel_val in reversed(entries):
+                sess._qom_set(path, prop, rel_val)
 
 
 def read_telemetry(sess: GPU080LiveSession, syms: dict[str, int]) -> dict:
@@ -355,6 +377,9 @@ def main() -> None:
     subprocess.run(["cp", "--reflink=auto", "--sparse=always", "--", str(SEED_NVME), str(test_disk)], check=True)
     lut_dir = SD_DIR / "LUT"
     lut_files = [(p.name, p.read_bytes()) for p in sorted(lut_dir.iterdir()) if p.is_file()]
+    real_cube33 = Path("/home/qh7574/projects/SD-LUT/bloom.cube")
+    if real_cube33.is_file():
+        lut_files.append(("ZBLOOM.CUB", real_cube33.read_bytes()))
     # Also test LIST.TXT manifest loading live on stock DC-S1 V2.40 vfs_open64 (with dedup + missing-entry skip)
     lut_files.append(("LIST.TXT", b"# Lutista+ exFAT manifest test\r\nKODAK23.S1L|Kodak 2383 Warm\r\nMISSING.CUBE\r\n"))
     inject_fat32_files(
@@ -364,7 +389,7 @@ def main() -> None:
     )
 
     work_disk: Path | None = None
-    sess = GPU080LiveSession(max_seconds=240, nand_image=SAFE_NAND, seed_disk=test_disk,
+    sess = GPU080LiveSession(max_seconds=360, nand_image=SAFE_NAND, seed_disk=test_disk,
                              firmware_label="Lutista+ Core v2.2 + LUT.S1P Verification")
     try:
         sess.start()
@@ -441,15 +466,22 @@ def main() -> None:
         assert tel_hud["photo"].get("hooks_installed") == 1, f"Stage-2 s1_photo hooks not installed: {tel_hud['photo']}"
         assert tel_hud["sites"]["0x005e00e0"] != "e92d 43f0", f"CDU inline hook @ 0x005E00E0 not patched: {tel_hud['sites']}"
 
-        # --- Test A: Live View Long-Press Fn1 -> Adaptive 2-Row Translucent Quick Float ---
-        lp_hold_ms = min(4900, max(1600, int((32.0 / tick_hz) * 1000.0)))
-        print(f"[QEMU] Holding fn1 for {lp_hold_ms}ms (tick_hz={tick_hz:.2f}) to open 2-Row Quick Float...", flush=True)
-        sess.key("fn1", hold_ms=lp_hold_ms)
+        # --- Test A0: Short-Tap Regression (Bug #1: real 1000 Hz tick + KEY_FILTER_B isolation) ---
+        short_ticks = hold_key_ticks(sess, "fn1", 120)
+        time.sleep(1.5)
+        tel_short = read_telemetry(sess, syms)
+        print(f"[QEMU] After Fn1 SHORT-TAP ({short_ticks} ticks < 500): ui={tel_short['ui']} key={tel_short['key']}", flush=True)
+        assert tel_short["ui"].get("mode") == 0, f"Short-tap misfired Float! ui={tel_short['ui']}"
+        assert tel_short["key"].get("long_press_fired") == 0, f"Short-tap triggered long_press! key={tel_short['key']}"
+        assert tel_short["key"].get("short_reinjected", 0) >= 1, f"Short-tap not re-injected! key={tel_short['key']}"
+
+        # --- Test A: Live View Long-Press Fn1 (>= 500 ticks) -> Adaptive 2-Row Translucent Quick Float ---
+        lp_ticks = hold_key_ticks(sess, "fn1", 580)
         time.sleep(1.5)
         tel_flt = read_telemetry(sess, syms)
-        print(f"[QEMU] After Fn1 long-press: ui={tel_flt['ui']} key={tel_flt['key']}", flush=True)
+        print(f"[QEMU] After Fn1 LONG-PRESS ({lp_ticks} ticks >= 500): ui={tel_flt['ui']} key={tel_flt['key']}", flush=True)
 
-        tap_hold = min(420, max(160, int((12.0 / tick_hz) * 1000.0)))
+        tap_hold = min(420, max(260, int((18.0 / tick_hz) * 1000.0)))
         # Toggle LUT ON (col 0 = Enable LUT), then move RIGHT x2 -> col 2 (LUT 1), DOWN -> pick first LUT (KODAK23.S1L)!
         for k in ("enter", "right", "right", "down"):
             sess.key(k, hold_ms=tap_hold)
@@ -573,21 +605,60 @@ def main() -> None:
                         print(f"[QEMU] After picking UNCACHED VLOG709.CUB: comp_ready={comp_uncached} (expected 0)", flush=True)
                         assert comp_uncached == 0, "Uncached VLOG709.CUB should refuse live preview!"
 
-                        # Navigate down 8 rows from Row 2 (LUT 1) -> Row 10 (MI_BUILD_CACHE: Build LUT Cache) and run batch build!
+                        # Navigate down 8 rows from Row 2 (LUT 1) -> Row 10 (MI_BUILD_CACHE: Build LUT Cache) and run async batch build!
                         for _ in range(8):
                             menu_step("down")
                             wait_settled(0.6)
-                        menu_step("enter")  # Trigger batch cache builder (locks keys + builds CACHE\*.S1L + activates VLOG709.CUB!)
-                        wait_settled(4.0)
-                        time.sleep(2.0)
+                        rcnt_before_batch = read_u32(sess, syms["s_render_cnt"])
+                        last_rcnt_seen = rcnt_before_batch
+                        sess.key("enter", hold_ms=nav_hold)  # Trigger async batch cache worker!
+                        progress_seen = False
+                        progress_shot = False
+                        lockout_tested = False
+                        t_batch0 = time.monotonic()
+                        while time.monotonic() - t_batch0 < 120.0 and sess.state == "running":
+                            busy = read_guest(sess, lut_syms["s_batch_busy"], 1)[0]
+                            p_raw = read_guest(sess, syms["s_prog"], 8)
+                            p_active, p_pct, p_cur, p_tot = struct.unpack_from("<BBHH", p_raw, 0)
+                            rcnt_now = read_u32(sess, syms["s_render_cnt"])
+                            if p_active or busy:
+                                progress_seen = True
+                            if p_active and p_pct >= 25 and rcnt_now > last_rcnt_seen and not progress_shot:
+                                last_rcnt_seen = rcnt_now
+                                time.sleep(0.28)
+                                save_latest_png(sess, OUT_DIR / "qemu_cache_progress.png", crop_lcd=True)
+                                # Verify frame captured the completed orange-bordered progress card (not mid-clear!)
+                                from PIL import Image
+                                im_p = Image.open(OUT_DIR / "qemu_cache_progress_lcd.png")
+                                px = im_p.load()
+                                has_orange = any(px[x, y][0] > 200 and px[x, y][1] > 70 and px[x, y][2] < 80
+                                                 for x in range(100, 920, 8) for y in range(200, 480, 8))
+                                if has_orange:
+                                    print(f"[QEMU] Captured live Progress Bar Modal! cur={p_cur}/{p_tot} pct={p_pct}% rcnt={rcnt_now}", flush=True)
+                                    progress_shot = True
+                                    if not lockout_tested:
+                                        sess.key("back", hold_ms=nav_hold)
+                                        time.sleep(0.4)
+                                        t_lk = read_telemetry(sess, syms)
+                                        assert t_lk["ui"].get("mode") == 1, f"Key lockout failed during batch cache: {t_lk['ui']}"
+                                        lockout_tested = True
+                                        print("[QEMU] Verified BACK key locked out while batch cache running!", flush=True)
+                            if not busy and not p_active and (time.monotonic() - t_batch0) >= 0.8:
+                                break
+                            time.sleep(0.15)
+                        else:
+                            raise TimeoutError("Timed out waiting for async batch cache builder to finish!")
+                        wait_settled(2.5)
                         ps_after = read_guest(sess, 0x029003CE, 1)[0]
                         comp_cached = read_guest(sess, lut_syms["s_comp_ready"], 1)[0]
-                        print(f"[QEMU] After MI_BUILD_CACHE: photo_style={ps_after:#x} comp_ready={comp_cached}", flush=True)
+                        print(f"[QEMU] After async MI_BUILD_CACHE ({time.monotonic() - t_batch0:.1f}s): seen={progress_seen} shot={progress_shot} lockout={lockout_tested} photo_style={ps_after:#x} comp_ready={comp_cached}", flush=True)
+                        assert progress_seen and progress_shot, "Async Progress Bar Modal was not rendered!"
                         assert comp_cached == 1, "VLOG709.CUB did not activate after MI_BUILD_CACHE!"
 
                         # Navigate back up 9 rows from Row 10 (MI_BUILD_CACHE) -> Row 1 (Work Mode)
                         for _ in range(9):
-                            menu_step("up")
+                            if not menu_step("up"):
+                                menu_step("up", hold=max(320, nav_hold))
                             wait_settled(0.6)
                     else:
                         menu_step("up")
