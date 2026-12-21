@@ -83,6 +83,13 @@ typedef struct S1PhotoStats {
     uint32_t dag_refcount;
     uint8_t  hooks_installed;
     uint8_t  pad[3];
+    uint32_t err_geom;       /* Rejects with w >= min_w (excludes 160x120 EXIF thumbs) */
+    uint32_t err_addr;       /* MMU / plane-overlap rejects */
+    uint32_t skip_est;       /* Skipped decimated estimate passes */
+    uint32_t skip_dup;       /* Skipped duplicate/retry passes */
+    uint32_t last_err_y_dma; /* Last rejected large-frame y_addr for HW diagnostics */
+    uint16_t last_err_w;
+    uint16_t last_err_h;
 } S1PhotoStats;
 
 /* Core internal lifecycle & public service functions */

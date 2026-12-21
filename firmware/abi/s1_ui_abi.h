@@ -13,7 +13,7 @@
 #define S1_UI_MAX_PLUGINS    12u
 #define S1_UI_NAV_DEPTH      4u
 #define S1_UI_ROWS_PER_PAGE  7u
-#define S1_UI_TOAST_MAX      64u
+#define S1_UI_TOAST_MAX      128u
 
 typedef enum {
     S1_UI_TOGGLE = 0,  /* 开/关 */

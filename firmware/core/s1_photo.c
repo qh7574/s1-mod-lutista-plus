@@ -8,11 +8,12 @@
  *      (stage stride 0x110, +0x0C dep_mask, +0x10 kind, +0xFC src_desc, desc+0x08 y_addr),
  *      runs stable Kahn topological sort (enforcing single-pass forward-scan bit < i),
  *      and remaps ONLY verified ctx->cfg stage-index slots 0x1D8..0x1F0 (never 0x1F4!).
- *   3. Official MC892 MMU table (0x00D18358 & 02_loader3.bin):
- *      - Bank 0 DMA 0x82000000..0x960FFFFF -> Cached   CPU VA (addr - 0x80000000)
- *      - Bank 1 DMA 0x96100000..0xEFFFFFFF -> Uncached CPU VA (addr - 0x80000000)
- *      - Bank 2 DMA 0x02000000..0x7FFFFFFF -> Uncached CPU VA (addr + 0x80000000)
- *        (excluding 0x70000000..0x7FFFFFFF device MMIO!)
+ *   3. Official MC892 MMU table (0x00D18358, 02_loader3.bin @ 0x0E74..0x11A4, pools @ 0x00295D50):
+ *      - Bank 0 Cached   DMA 0x82000000..0x960FFFFF -> Cached   CPU VA (addr - 0x80000000)
+ *      - Bank 0 Uncached DMA 0x96100000..0xEFFFFFFF -> Uncached CPU VA (addr - 0x80000000)
+ *      - Bank 1 Uncached DMA 0x02000000..0x7FFFFFFF -> Uncached CPU VA (addr + 0x80000000)
+ *        (Pool 0x2C spans 0x0B900000..0x7FFFFFFF; SoC MMIO is CPU VA 0x70000000..0x7FFFFFFF, NOT DMA PA!)
+ *      - Bank 1 High VA  0xF0000000..0xFFFFFFFF     -> Uncached CPU VA (identity, e.g. Pool 0x04)
  *   4. Fair RTOS-yielding ticket lock (dly_tsk @ 0x004CBAB4) + 8-slot cross-channel LRU
  *      exact-once pass planner (rate-control decimated estimate + remainder + MCU-8 clamp).
  */
@@ -330,11 +331,21 @@ static uint32_t s1_cdu_addr_to_cpu_va_limit(uint32_t dma_addr, uint32_t bytes,
     }
 
     /* Entry [0] of 0x00D18358: DMA 0x00000000..0x7FFFFFFF -> Uncached CPU VA 0x80000000..0xFFFFFFFF.
-     * Exclude < 0x02000000 (low OS) and 0x70000000..0x7FFFFFFF (SoC device MMIO). */
-    if (dma_addr >= 0x02000000u && dma_addr < 0x70000000u &&
-        dma_addr <= 0x70000000u - bytes) {
+     * Verified 02_loader3.bin @ 0x0FF4..0x11A0 & 03_program.bin @ 0x00295D5C:
+     *   - SoC device MMIO is CPU VA 0x70000000..0x7FFFFFFF (NOT DMA PA 0x70000000..0x7FFFFFFF!).
+     *   - DC-S1 main 1.86 GiB still image pool (Pool 0x2C) spans DMA PA 0x0B900000..0x7FFFFFFF,
+     *     whose top 256 MiB (PA 0x70000000..0x7FFFFFFF) maps to Uncached DRAM CPU VA 0xF0000000..0xFFFFFFFF! */
+    if (dma_addr >= 0x02000000u && dma_addr < 0x80000000u &&
+        dma_addr <= 0x80000000u - bytes) {
         if (out_cached) *out_cached = 0;
         return dma_addr + 0x80000000u;
+    }
+
+    /* Already-translated Bank-1 Uncached high CPU VA (0xF0000000..0xFFFFFFFF, e.g. Pool 0x04 @ 0xF8000000;
+     * 02_loader3.bin @ 0x1174 maps VA 0xF0000000..0xFFFFFFFF as 0x00011C02 Normal Uncached DRAM). */
+    if (dma_addr >= 0xF0000000u && dma_addr <= 0xFFFFFFFFu - bytes) {
+        if (out_cached) *out_cached = 0;
+        return dma_addr;
     }
     return 0u;
 }
@@ -501,9 +512,9 @@ static int cdu_validate_and_map(const S1CduRawInfo *raw, uint32_t min_w, uint32_
         c_va = s1_cdu_addr_to_cpu_va_limit(raw->c_addr, c_bytes, S1_CDU_REGULAR_PLANE_BYTES, &c_cached);
     }
 
-    /* MCU-8 tight-pack clamp if decimated Pass 1 rounded height UP into adjacent C plane */
+    /* MCU-8 tight-pack clamp if decimated Pass 1 rounded height UP into adjacent C plane (wrap-safe up to 0xFFFFFFFF!) */
     if (!hires && y_va != 0u && c_va != 0u && raw->decimated && raw->is_nv16 &&
-        y_va < c_va && y_va + y_bytes > c_va && c_va > y_va + row_span) {
+        y_va < c_va && (c_va - y_va) < y_bytes && (c_va - y_va) > row_span) {
         uint32_t max_rows = ((c_va - y_va - row_span) / raw->y_stride) + 1u;
         if (max_rows < bake_h && max_rows >= min_h && (bake_h - max_rows) <= 16u) {
             bake_h  = max_rows;
@@ -805,6 +816,13 @@ static volatile uint32_t s_dag_refcount   = 0u;
 static volatile uint32_t s_cdu_calls      = 0u;
 static volatile uint32_t s_bakes_run      = 0u;
 static volatile uint32_t s_dag_ser_hits   = 0u;
+static volatile uint32_t s_err_geom       = 0u;
+static volatile uint32_t s_err_addr       = 0u;
+static volatile uint32_t s_skip_est       = 0u;
+static volatile uint32_t s_skip_dup       = 0u;
+static volatile uint32_t s_last_err_y_dma = 0u;
+static volatile uint16_t s_last_err_w     = 0u;
+static volatile uint16_t s_last_err_h     = 0u;
 static volatile uint32_t s_cfg_gen        = 1u;
 static int32_t           s_loading_owner  = -1;
 static uint8_t           s_hooks_installed = 0u;
@@ -814,10 +832,14 @@ static S1HookId          s_hk_cdu         = S1_HOOK_INVALID_ID;
 static S1HookId          s_hk_dag_norm    = S1_HOOK_INVALID_ID;
 static S1HookId          s_hk_dag_alt1    = S1_HOOK_INVALID_ID;
 static S1HookId          s_hk_dag_alt2    = S1_HOOK_INVALID_ID;
+static S1HookId          s_hk_dag_alt3    = S1_HOOK_INVALID_ID;
+static S1HookId          s_hk_dag_alt4    = S1_HOOK_INVALID_ID;
 static s1_cdu_enc_fn     s_next_cdu       = 0;
 static s1_dag_build_fn   s_next_dag_norm  = 0;
 static s1_dag_build_fn   s_next_dag_alt1  = 0;
 static s1_dag_build_fn   s_next_dag_alt2  = 0;
+static s1_dag_build_fn   s_next_dag_alt3  = 0;
+static s1_dag_build_fn   s_next_dag_alt4  = 0;
 #endif
 
 static S1CduLock         s_cdu_lock;
@@ -874,8 +896,20 @@ static void photo_dispatch_cdu(void *param) {
         cdu_lock_release(&s_cdu_lock);
         return;
     }
-    if (cdu_validate_and_map(&s_cdu_raw, eff_min_w, eff_min_h, any_hires, &s_cdu_fr) != 0) {
+    int map_rc = cdu_validate_and_map(&s_cdu_raw, eff_min_w, eff_min_h, any_hires, &s_cdu_fr);
+    if (map_rc != 0) {
         /* Never wipe LRU history on 160x120 EXIF thumbnails or non-still geometry! */
+        if (map_rc == 4) {
+            s_err_addr++;
+            s_last_err_y_dma = s_cdu_raw.y_addr;
+            s_last_err_w     = (uint16_t)s_cdu_raw.w;
+            s_last_err_h     = (uint16_t)s_cdu_raw.h;
+        } else if (map_rc == 3 && s_cdu_raw.w >= eff_min_w) {
+            s_err_geom++;
+            s_last_err_y_dma = s_cdu_raw.y_addr;
+            s_last_err_w     = (uint16_t)s_cdu_raw.w;
+            s_last_err_h     = (uint16_t)s_cdu_raw.h;
+        }
         cdu_lock_release(&s_cdu_lock);
         return;
     }
@@ -885,6 +919,8 @@ static void photo_dispatch_cdu(void *param) {
     if (s_cdu_plan.action == S1_CDU_ACT_SKIP_DUP ||
         s_cdu_plan.action == S1_CDU_ACT_SKIP_EST ||
         s_cdu_plan.slice_count == 0u) {
+        if (s_cdu_plan.action == S1_CDU_ACT_SKIP_DUP) s_skip_dup++;
+        else if (s_cdu_plan.action == S1_CDU_ACT_SKIP_EST) s_skip_est++;
         cdu_lock_release(&s_cdu_lock);
         return;
     }
@@ -979,6 +1015,16 @@ static void hook_dag_alt2(void *ctx, uint32_t *out_count) {
     if (s_next_dag_alt2) s_next_dag_alt2(ctx, out_count);
     if (s_dag_refcount != 0u) s_dag_ser_hits += dag_serialize_cdu(ctx, out_count);
 }
+
+static void hook_dag_alt3(void *ctx, uint32_t *out_count) {
+    if (s_next_dag_alt3) s_next_dag_alt3(ctx, out_count);
+    if (s_dag_refcount != 0u) s_dag_ser_hits += dag_serialize_cdu(ctx, out_count);
+}
+
+static void hook_dag_alt4(void *ctx, uint32_t *out_count) {
+    if (s_next_dag_alt4) s_next_dag_alt4(ctx, out_count);
+    if (s_dag_refcount != 0u) s_dag_ser_hits += dag_serialize_cdu(ctx, out_count);
+}
 #endif
 
 static int photo_ensure_hooks_installed(void) {
@@ -1003,6 +1049,10 @@ static int photo_ensure_hooks_installed(void) {
                      &s_hk_dag_alt1, (void **)&s_next_dag_alt1);
     (void)s1_hook_bl(S1_SITE_DAG_BUILD_ALT2, (void *)hook_dag_alt2,
                      &s_hk_dag_alt2, (void **)&s_next_dag_alt2);
+    (void)s1_hook_inline(S1_FW_DAG_BUILD_ALT3, (void *)hook_dag_alt3,
+                         &s_hk_dag_alt3, (void **)&s_next_dag_alt3);
+    (void)s1_hook_inline(S1_FW_DAG_BUILD_ALT4, (void *)hook_dag_alt4,
+                         &s_hk_dag_alt4, (void **)&s_next_dag_alt4);
 
     s1_hook_set_loading_owner(s_loading_owner);
     s_hooks_installed = 1u;
@@ -1026,6 +1076,13 @@ int s1_photo_init(void) {
     s_cdu_calls     = 0u;
     s_bakes_run     = 0u;
     s_dag_ser_hits  = 0u;
+    s_err_geom      = 0u;
+    s_err_addr      = 0u;
+    s_skip_est      = 0u;
+    s_skip_dup      = 0u;
+    s_last_err_y_dma = 0u;
+    s_last_err_w    = 0u;
+    s_last_err_h    = 0u;
     s_cfg_gen       = 1u;
     s_loading_owner = -1;
     s_hooks_installed = 0u;
@@ -1116,6 +1173,13 @@ void s1_photo_get_stats(S1PhotoStats *out) {
     out->dag_refcount    = s_dag_refcount;
     out->hooks_installed = s_hooks_installed;
     out->pad[0] = out->pad[1] = out->pad[2] = 0u;
+    out->err_geom       = s_err_geom;
+    out->err_addr       = s_err_addr;
+    out->skip_est       = s_skip_est;
+    out->skip_dup       = s_skip_dup;
+    out->last_err_y_dma = s_last_err_y_dma;
+    out->last_err_w     = s_last_err_w;
+    out->last_err_h     = s_last_err_h;
 }
 
 #ifdef S1_HOST_TEST

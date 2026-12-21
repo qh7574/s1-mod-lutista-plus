@@ -257,7 +257,7 @@ def read_telemetry(sess: GPU080LiveSession, syms: dict[str, int]) -> dict:
     sites = {}
     for addr in (
         0x00403C8C, 0x004044F4, 0x005CAFD4, 0x00F6B2DC, 0x00F72698,
-        0x005E00E0, 0x0025B18C, 0x0025B158, 0x0025B178,
+        0x005E00E0, 0x0025B18C, 0x0025B158, 0x0025B178, 0x0025AB40, 0x0025A69C,
     ):
         hw0, hw1 = struct.unpack("<HH", read_guest(sess, addr, 4))
         sites[f"{addr:#010x}"] = f"{hw0:04x} {hw1:04x}"
@@ -556,7 +556,7 @@ def main() -> None:
                     wait_settled()
                     save_latest_png(sess, OUT_DIR / "qemu_menu.png", crop_lcd=True)
 
-                    # Expand LUT 1 Picker and pick VLOG709.CUB (last entry = index 3 -> triggers live .CUB parse + V-Log switch!)
+                    # Expand LUT 1 Picker and pick VLOG709.CUB (uncached -> MUST refuse live preview & show warning toast!)
                     if "s_picker_item" in syms:
                         menu_step("enter")
                         wait_settled(1.2)
@@ -566,15 +566,34 @@ def main() -> None:
                         menu_step("down")
                         wait_settled()
                         save_latest_png(sess, OUT_DIR / "qemu_picker.png", crop_lcd=True)
-                        menu_step("enter")  # Confirm VLOG709.CUB!
-                        wait_settled(2.5)
+                        menu_step("enter")  # Confirm uncached VLOG709.CUB!
+                        wait_settled(2.0)
                         assert read_u32(sess, syms["s_picker_item"]) == 0, "LUT 1 Picker did not close on SET!"
+                        comp_uncached = read_guest(sess, lut_syms["s_comp_ready"], 1)[0]
+                        print(f"[QEMU] After picking UNCACHED VLOG709.CUB: comp_ready={comp_uncached} (expected 0)", flush=True)
+                        assert comp_uncached == 0, "Uncached VLOG709.CUB should refuse live preview!"
+
+                        # Navigate down 8 rows from Row 2 (LUT 1) -> Row 10 (MI_BUILD_CACHE: Build LUT Cache) and run batch build!
+                        for _ in range(8):
+                            menu_step("down")
+                            wait_settled(0.6)
+                        menu_step("enter")  # Trigger batch cache builder (locks keys + builds CACHE\*.S1L + activates VLOG709.CUB!)
+                        wait_settled(4.0)
+                        time.sleep(2.0)
                         ps_after = read_guest(sess, 0x029003CE, 1)[0]
-                        print(f"[QEMU] After picking VLOG709.CUB: photo_style={ps_after:#x} comp_ready={read_guest(sess, lut_syms['s_comp_ready'], 1)[0]}", flush=True)
+                        comp_cached = read_guest(sess, lut_syms["s_comp_ready"], 1)[0]
+                        print(f"[QEMU] After MI_BUILD_CACHE: photo_style={ps_after:#x} comp_ready={comp_cached}", flush=True)
+                        assert comp_cached == 1, "VLOG709.CUB did not activate after MI_BUILD_CACHE!"
+
+                        # Navigate back up 9 rows from Row 10 (MI_BUILD_CACHE) -> Row 1 (Work Mode)
+                        for _ in range(9):
+                            menu_step("up")
+                            wait_settled(0.6)
+                    else:
+                        menu_step("up")
+                        wait_settled(1.0)
 
                     # Switch to Preset Mode (row 1 = Work Mode -> RIGHT), then open New Preset Pure-ASCII 4x10 Modal!
-                    menu_step("up")    # Back to Row 1: Work Mode
-                    wait_settled(1.0)
                     menu_step("right") # Switch to Preset Mode (empty!)
                     wait_settled(1.5)
                     save_latest_png(sess, OUT_DIR / "qemu_menu_preset_empty.png", crop_lcd=True)

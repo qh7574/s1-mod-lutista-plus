@@ -25,6 +25,8 @@
 #define S1_SITE_DAG_BUILD_NORMAL   0x0025B18Cu /* %4==0: BL 0x0025A0DC (primary still DAG) */
 #define S1_SITE_DAG_BUILD_ALT1     0x0025B158u /* %4==0: BL 0x0025AE40 (alt still DAG 1) */
 #define S1_SITE_DAG_BUILD_ALT2     0x0025B178u /* %4==0: BL 0x0025A8FE (alt still DAG 2) */
+#define S1_FW_DAG_BUILD_ALT3       0x0025AB40u /* %4==0 4B stmdb: alt still DAG 3 (called at %4==2 0x25B166) */
+#define S1_FW_DAG_BUILD_ALT4       0x0025A69Cu /* %4==0 4B stmdb: alt still DAG 4 (called at %4==2 0x25B17E) */
 #define S1_DAG_STAGE_STRIDE        0x00000110u /* 272 B per stage on DC-S1 V2.40 (vs 0xE0 on S5) */
 #define S1_DAG_OFF_DEP             0x0000000Cu /* stage + 0x0C: dep_mask */
 #define S1_DAG_OFF_KIND            0x00000010u /* stage + 0x10: kind (1=Resizer, 4/5=CDU) */

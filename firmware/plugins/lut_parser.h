@@ -16,6 +16,8 @@
 #include "lut_math.h"
 
 #define S1_LUT_IO_CHUNK   4096u
+#define LUT_ERR_NO_CACHE  (-6)
+#define LUT_ERR_CACHE_WR  (-7)
 
 enum {
     S1_LUT_FMT_S1L  = 0u,
@@ -470,15 +472,18 @@ static inline void lut_eval_src_rgb_q15(const uint16_t *rgb, uint32_t n,
     *or_q15 = res[0]; *og_q15 = res[1]; *ob_q15 = res[2];
 }
 
-/* Stream-parse .CUBE / .VLT, bake Direct-YCbCr table (17^3 if src<=17 else 33^3),
- * and persist cache to <DRV>:\LUT\CACHE\<id>.S1L.
- * Uses s_lut_parse_scratch (.bss) + cooperative yield_ms(1) to keep uiTSK stack tiny
- * and RTOS responsive during live Float switching. */
+/* Load a catalog LUT entry:
+ *   - .S1L: direct binary load (always instant).
+ *   - .CUBE / .VLT with allow_bake == 0 (live switching): O(1) fingerprint check against
+ *     <DRV>:\LUT\CACHE\<id>.S1L; returns LUT_ERR_NO_CACHE (-6) immediately if missing/stale
+ *     (ZERO live parsing, ZERO heap_alloc, ZERO SD write -> freeze-proof Float switching!).
+ *   - .CUBE / .VLT with allow_bake != 0 (batch cache builder): hits cache if valid, else
+ *     stream-parses, bakes Direct-YCbCr, and writes persistent CACHE\<id>.S1L. */
 static __attribute__((noinline)) int lut_load_entry(const S1SdkApi *api, const S1LutCatalogEntry *ent,
                                                     uint8_t io_buf[S1_LUT_IO_CHUNK],
                                                     uint16_t tmp_beef9[S1L_BEEF9_WORDS],
                                                     uint32_t *out_ycbcr, uint32_t *out_grid,
-                                                    uint8_t *out_rebaked) {
+                                                    uint8_t *out_rebaked, int allow_bake) {
     if (out_rebaked) *out_rebaked = 0u;
     S1LutParseScratch *sc = &s_lut_parse_scratch;
     lut_build_path(sc->path, sizeof(sc->path), ent->drv, 0, ent->fname);
@@ -517,6 +522,9 @@ static __attribute__((noinline)) int lut_load_entry(const S1SdkApi *api, const S
     lut_build_path(sc->cpath, sizeof(sc->cpath), ent->drv, "CACHE", sc->cname);
     if (lut_load_s1l_file(api, sc->cpath, io_buf, &sc->cmeta, out_ycbcr, out_grid, 0) == 0)
         return 0;
+
+    if (!allow_bake)
+        return LUT_ERR_NO_CACHE;
 
     /* Slow path: streaming fixed-point parse of .CUBE / .VLT */
     if (api->vfs_open64(sc->hnd, sc->path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
@@ -688,8 +696,9 @@ static __attribute__((noinline)) int lut_load_entry(const S1SdkApi *api, const S
     api->heap_free(rgb_cube);
 
     sc->cmeta.src_grid = src_grid;
-    (void)lut_save_s1l_cache(api, ent->drv, sc->cname, ent->title, ent->style,
-                             &sc->cmeta, out_ycbcr, target_grid, tmp_beef9, io_buf);
+    if (lut_save_s1l_cache(api, ent->drv, sc->cname, ent->title, ent->style,
+                           &sc->cmeta, out_ycbcr, target_grid, tmp_beef9, io_buf) != 0)
+        return LUT_ERR_CACHE_WR;
     *out_grid = target_grid;
     if (out_rebaked) *out_rebaked = 1u;
     return 0;

@@ -75,6 +75,9 @@ static uint8_t         s_io_buf[S1_LUT_IO_CHUNK]     __attribute__((aligned(64))
 static uint16_t        s_beef_buf[2][S1L_BEEF9_WORDS] __attribute__((aligned(64)));
 static uint8_t         s_beef_idx = 0u;
 static volatile uint32_t s_reconfig_busy = 0u;
+static volatile uint32_t s_batch_busy    = 0u;
+static S1KeyHandle     s_lockout_key_h   = S1_KEY_INVALID_HANDLE;
+static char            s_batch_msg[96];
 
 static S1LvAvioState   s_lv;
 static s1_lv_style_fn  s_next_style_gate = 0;
@@ -444,7 +447,7 @@ static void lut_apply_style_linkage(void) {
         s_api->ui_show_toast("当前模式不支持该照片格调|Style Unsupported", S1_UI_TOAST_WARN);
 }
 
-/* --- Load & Pre-Compose Active Dual-LUT into Single Active Table + 9^3 0xBEEF --- */
+/* --- Load Active Dual-LUT Slot (CACHE-ONLY during live switching: zero live .CUBE bake!) --- */
 static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
                                   uint32_t *raw_buf, uint32_t *out_grid) {
     if (!fname || !fname[0]) {
@@ -464,18 +467,23 @@ static int lut_ensure_slot_loaded(const char *fname, char loaded_name[64],
     uint8_t rebaked = 0u;
     uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
     int rc = lut_load_entry(s_api, &s_mem->catalog[idx - 1], s_io_buf, scratch_beef,
-                            raw_buf, out_grid, &rebaked);
+                            raw_buf, out_grid, &rebaked, 0 /* cache-only! */);
     if (rc != 0) {
         loaded_name[0] = '\0';
         *out_grid = 0u;
-        if (s_api && s_api->ui_show_toast)
-            s_api->ui_show_toast(rc == -3 ? "LUT 校验失败|LUT CRC Error" : "LUT 读取失败|LUT Read Error",
-                                 S1_UI_TOAST_WARN);
+        if (s_api && s_api->ui_show_toast) {
+            if (rc == LUT_ERR_NO_CACHE) {
+                s_api->ui_show_toast(
+                    "当前LUT还没有高速缓存，请到Lutista+设置中生成|LUT not cached: Build in Lutista+ Menu",
+                    S1_UI_TOAST_WARN);
+            } else {
+                s_api->ui_show_toast(rc == -3 ? "LUT 校验失败|LUT CRC Error" : "LUT 读取失败|LUT Read Error",
+                                     S1_UI_TOAST_WARN);
+            }
+        }
         return rc;
     }
     lut_str_copy(loaded_name, 64u, fname);
-    if (rebaked && s_api && s_api->ui_show_toast)
-        s_api->ui_show_toast("已解析并缓存 LUT|LUT Cached", S1_UI_TOAST_OK);
     return 0;
 }
 
@@ -544,13 +552,23 @@ static void lut_apply_all(int allow_style_switch) {
     uint8_t st;
     get_active_recipe(&l1, &s1, &l2, &s2, &st);
 
+    int rc1 = 0, rc2 = 0;
     if (l1[0] != '\0' && s1 > 0)
-        (void)lut_ensure_slot_loaded(l1, s_loaded_l1, s_mem->lut1_raw, &s_lut1_grid);
+        rc1 = lut_ensure_slot_loaded(l1, s_loaded_l1, s_mem->lut1_raw, &s_lut1_grid);
     else { s_loaded_l1[0] = '\0'; s_lut1_grid = 0u; }
 
     if (l2[0] != '\0' && s2 > 0)
-        (void)lut_ensure_slot_loaded(l2, s_loaded_l2, s_mem->lut2_raw, &s_lut2_grid);
+        rc2 = lut_ensure_slot_loaded(l2, s_loaded_l2, s_mem->lut2_raw, &s_lut2_grid);
     else { s_loaded_l2[0] = '\0'; s_lut2_grid = 0u; }
+
+    /* Refuse live preview & SOOC whenever any active LUT lacks a prebuilt high-speed cache! */
+    if (rc1 == LUT_ERR_NO_CACHE || rc2 == LUT_ERR_NO_CACHE) {
+        s_comp_ready = 0u;
+        s_beef_ready = 0u;
+        sync_photo_active(0);
+        s1_lv_avio_sync(&s_lv, 0);
+        goto out_unlock;
+    }
 
     const uint32_t *p1 = (s_lut1_grid != 0u && s1 > 0) ? s_mem->lut1_raw : 0;
     const uint32_t *p2 = (s_lut2_grid != 0u && s2 > 0) ? s_mem->lut2_raw : 0;
@@ -978,6 +996,150 @@ static int act_delete_preset(void *ctx) {
     return 0;
 }
 
+static int on_batch_key_lockout(const S1KeyEventInfo *ev, void *ctx) {
+    (void)ev; (void)ctx;
+    return s_batch_busy ? S1_KEY_CONSUME_ALL : S1_KEY_PASS;
+}
+
+static int act_build_lut_cache(void *ctx) {
+    (void)ctx;
+    if (!s_api) return -1;
+#ifndef S1_HOST_TEST
+    if (__sync_lock_test_and_set(&s_reconfig_busy, 1u) != 0u)
+        return -1;
+#else
+    if (s_reconfig_busy != 0u)
+        return -1;
+    s_reconfig_busy = 1u;
+#endif
+
+    /* Reject ALL physical keys, dials & buttons during batch cache generation! */
+    s_batch_busy = 1u;
+    if (s_api->key_register) {
+        S1KeyHookSpec lk = {
+            .key_id        = S1_KEY_ID_ANY,
+            .events        = S1_KEY_EV_PRESS | S1_KEY_EV_REPEAT | S1_KEY_EV_RELEASE | S1_KEY_EV_LONG_PRESS,
+            .scope         = S1_KEY_SCOPE_ALL,
+            .long_press_ms = 0u,
+            .priority      = 255u,
+            .reserved      = 0u,
+            .cb            = on_batch_key_lockout,
+            .ctx           = 0,
+        };
+        s_lockout_key_h = s_api->key_register(&lk);
+    }
+
+    /* Rescan catalog if empty so newly inserted card LUTs are picked up automatically */
+    if (s_cat_cnt == 0u)
+        lut_scan_catalog();
+
+    if (!s_mem || s_cat_cnt == 0u) {
+        s_batch_busy = 0u;
+        if (s_lockout_key_h != S1_KEY_INVALID_HANDLE && s_api->key_unregister) {
+            (void)s_api->key_unregister(s_lockout_key_h);
+            s_lockout_key_h = S1_KEY_INVALID_HANDLE;
+        }
+#ifndef S1_HOST_TEST
+        __sync_lock_release(&s_reconfig_busy);
+#else
+        s_reconfig_busy = 0u;
+#endif
+        if (s_api->ui_show_toast)
+            s_api->ui_show_toast("LUT 目录无可用文件|No LUTs Found", S1_UI_TOAST_WARN);
+        return 0;
+    }
+
+    /* Pause Live View & drain CDU before using s_mem->lut1_raw as batch scratch */
+    s_comp_ready = 0u;
+    s_beef_ready = 0u;
+    sync_photo_active(0);
+    s1_lv_avio_sync(&s_lv, 0);
+    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+    s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
+
+    uint32_t built_cnt = 0u, already_cnt = 0u, fail_cnt = 0u;
+    uint16_t *scratch_beef = s_beef_buf[s_beef_idx ^ 1u];
+
+    for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
+        const S1LutCatalogEntry *e = &s_mem->catalog[i];
+        uint32_t p = 0u;
+        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "正在生成缓存 ");
+        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), i + 1u);
+        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "/");
+        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), s_cat_cnt);
+        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " (请勿操作)|Caching ");
+        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), i + 1u);
+        p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "/");
+        p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), s_cat_cnt);
+        (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " (Locked)");
+        if (s_api->ui_show_toast)
+            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_INFO);
+
+        if (e->fmt == S1_LUT_FMT_S1L) {
+            already_cnt++;
+            continue;
+        }
+        uint32_t tmp_grid = 0u;
+        uint8_t rebaked = 0u;
+        int rc = lut_load_entry(s_api, e, s_io_buf, scratch_beef,
+                                s_mem->lut1_raw, &tmp_grid, &rebaked, 1 /* allow_bake */);
+        if (rc == 0) {
+            if (rebaked) built_cnt++;
+            else         already_cnt++;
+        } else {
+            fail_cnt++;
+        }
+        if (s_api->yield_ms)
+            s_api->yield_ms(1u);
+    }
+
+    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+    s_batch_busy = 0u;
+    if (s_lockout_key_h != S1_KEY_INVALID_HANDLE && s_api->key_unregister) {
+        (void)s_api->key_unregister(s_lockout_key_h);
+        s_lockout_key_h = S1_KEY_INVALID_HANDLE;
+    }
+#ifndef S1_HOST_TEST
+    __sync_lock_release(&s_reconfig_busy);
+#else
+    s_reconfig_busy = 0u;
+#endif
+
+    /* Re-apply active LUT (including style linkage) now that caches are ready! */
+    lut_apply_all(1);
+
+    if (s_api->ui_show_toast) {
+        uint32_t p = 0u;
+        if (fail_cnt > 0u) {
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "缓存完成: 新建 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 失败 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), fail_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "|Cache: ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " ok ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), fail_cnt);
+            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " fail");
+            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_WARN);
+        } else if (built_cnt > 0u) {
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "缓存生成完成: 新增 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 个|Cache Built: ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), built_cnt);
+            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " new");
+            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_OK);
+        } else {
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), "全部 ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), already_cnt);
+            p = append_str(s_batch_msg, p, sizeof(s_batch_msg), " 个LUT已有高速缓存|All ");
+            p = append_u32(s_batch_msg, p, sizeof(s_batch_msg), already_cnt);
+            (void)append_str(s_batch_msg, p, sizeof(s_batch_msg), " LUTs Cached");
+            s_api->ui_show_toast(s_batch_msg, S1_UI_TOAST_OK);
+        }
+    }
+    return (fail_cnt == 0u) ? 0 : -1;
+}
+
 static int act_rescan_luts(void *ctx) {
     (void)ctx;
     s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
@@ -1031,6 +1193,12 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
             s_api->photo_get_stats(&pst);
             p = append_str(buf, p, cap, "/");
             p = append_u32(buf, p, cap, pst.cdu_calls);
+            if (pst.err_addr > 0u || pst.err_geom > 0u) {
+                p = append_str(buf, p, cap, " E:");
+                p = append_u32(buf, p, cap, pst.err_addr);
+                p = append_str(buf, p, cap, "/");
+                p = append_u32(buf, p, cap, pst.err_geom);
+            }
         }
         p = append_str(buf, p, cap, " ");
         p = append_u32(buf, p, cap, (uint32_t)(1u + s_smp.workers));
@@ -1096,6 +1264,7 @@ enum {
     MI_STYLE_LINK,
     MI_DITHER,
     MI_RESCAN,
+    MI_BUILD_CACHE,
     MI_STATUS,
     MI_COUNT
 };
@@ -1170,6 +1339,11 @@ static S1UiItem s_main_items[MI_COUNT] = {
         .type = S1_UI_ACTION, .flags = 0u, .persist_id = 0u,
         .label = "刷新卡内 LUT|Rescan LUTs",
         .u.action = { "扫描|Scan", act_rescan_luts, 0 }
+    },
+    [MI_BUILD_CACHE] = {
+        .type = S1_UI_ACTION, .flags = 0u, .persist_id = 0u,
+        .label = "生成高速缓存|Build LUT Cache",
+        .u.action = { "生成|Build", act_build_lut_cache, 0 }
     },
     [MI_STATUS] = {
         .type = S1_UI_INFO, .flags = 0u, .persist_id = 0u,

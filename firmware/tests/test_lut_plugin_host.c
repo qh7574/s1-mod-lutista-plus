@@ -30,6 +30,7 @@ extern uint32_t s1_style_host_set_calls(void);
 extern int  s1_ui_init(void);
 extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
 extern const S1UiRuntimeState *s1_ui_get_state(void);
+extern const char *s1_ui_get_toast(uint8_t *out_kind);
 extern uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
 
 /* --- Host VFS adapter over temp directory --- */
@@ -119,6 +120,9 @@ static S1SdkApi build_host_api(void) {
     api.kv_set_blob        = s1_kv_set_blob;
     api.kv_del             = s1_kv_del;
     api.kv_flush           = s1_kv_flush;
+    api.key_register       = s1_key_register;
+    api.key_unregister     = s1_key_unregister;
+    api.key_get_screen_state = s1_key_get_screen_state;
     api.ui_register_plugin = s1_ui_register_plugin;
     api.ui_show_toast      = s1_ui_show_toast;
     api.ui_invalidate      = s1_ui_invalidate;
@@ -253,7 +257,13 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     assert(s_cat_cnt >= 3u);
     assert(s_preset_cnt == 0);
 
-    /* 2. Free LUT mode: pick VLOG709.CUB -> auto-fills S1_STYLE_VLOG! */
+    /* 2. Free LUT mode: remove any stale cache for VLOG709.CUB to verify cache-only live refusal! */
+    char cname[16], cpath[96];
+    lut_make_cache_name("VLOG709.CUB", S1_LUT_FMT_CUBE, cname);
+    lut_build_path(cpath, sizeof(cpath), 0u, "CACHE", cname);
+    (void)s1_fs_unlink(cpath);
+    assert(s1_fs_file_exists(cpath) == 0);
+
     int idx_vlog = find_catalog_by_fname("VLOG709.CUB");
     int idx_warm = find_catalog_by_fname("KODAK23.S1L");
     assert(idx_vlog > 0 && idx_warm > 0);
@@ -262,25 +272,41 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     /* Still disabled -> style stays STD */
     assert(s1_style_get_fw_raw() == 0x00u);
 
-    /* Enable Master LUT switch -> parses VLOG709.CUB, writes CACHE\*.S1L, switches camera to V-Log (0x0A), binds AVIO Slot 1 + Photo Pipeline! */
+    /* Enable Master LUT switch on UNCACHED VLOG709.CUB -> MUST REFUSE live preview & pop warning toast! */
     on_enabled_chg(1);
+    assert(s_comp_ready == 0u && s_beef_ready == 0u);
+    assert(s1_style_get_fw_raw() == 0x00u); /* No style switch when refused */
+    assert(s1_fs_file_exists(cpath) == 0);  /* ZERO live cache creation! */
+    uint8_t tkind = 0u;
+    const char *tmsg = s1_ui_get_toast(&tkind);
+    assert(tmsg != 0 && tkind == S1_UI_TOAST_WARN);
+    assert(strstr(tmsg, "当前LUT还没有高速缓存，请到Lutista+设置中生成") != 0);
+    S1PhotoStats pstats;
+    s1_photo_get_stats(&pstats);
+    assert(pstats.hooks_installed == 1u && pstats.active_count == 0u && pstats.dag_refcount == 0u);
+
+    /* Verify batch input lockout callback rejects ALL keys while s_batch_busy == 1 */
+    s_batch_busy = 1u;
+    assert(on_batch_key_lockout(0, 0) == S1_KEY_CONSUME_ALL);
+    s_batch_busy = 0u;
+    assert(on_batch_key_lockout(0, 0) == S1_KEY_PASS);
+
+    /* Run Batch Cache Builder (MI_BUILD_CACHE) -> builds CACHE\*.S1L, unlocks keys, activates VLOG709.CUB! */
+    assert(act_build_lut_cache(0) == 0);
+    assert(s_batch_busy == 0u && s_lockout_key_h == S1_KEY_INVALID_HANDLE);
+    assert(s1_fs_file_exists(cpath) == 1);
     assert(s_comp_ready == 1u && s_beef_ready == 1u);
     assert(s1_style_get_fw_raw() == 0x0Au);
     assert(hw.slot_ptrs[1] == s_lv.beef_addr);
     assert(g_mock_apply_slot == 1u && g_mock_apply_lcd == 1u);
-    S1PhotoStats pstats;
     s1_photo_get_stats(&pstats);
     assert(pstats.hooks_installed == 1u && pstats.active_count == 1u && pstats.dag_refcount == 1u);
 
-    /* Verify CACHE\*.S1L was created and second load hits cache without rebake! */
-    char cname[16], cpath[96];
-    lut_make_cache_name("VLOG709.CUB", S1_LUT_FMT_CUBE, cname);
-    lut_build_path(cpath, sizeof(cpath), 0u, "CACHE", cname);
-    assert(s1_fs_file_exists(cpath) == 1);
+    /* Verify subsequent cache-only load hits CACHE\*.S1L without rebake! */
     uint8_t reb = 1u; uint32_t og = 0u;
     assert(lut_load_entry(&api, &s_mem->catalog[idx_vlog - 1], s_io_buf, s_beef_buf[s_beef_idx ^ 1u],
-                          s_mem->lut2_raw, &og, &reb) == 0);
-    assert(reb == 0u && og == 17u); /* Cache HIT! */
+                          s_mem->lut2_raw, &og, &reb, 0) == 0);
+    assert(reb == 0u && og == 17u); /* Instant Cache HIT! */
 
     /* Stack LUT 2 (KODAK23.S1L @ 65%) -> style stays V-Log (LUT 2 never overrides LUT 1 style!) */
     on_free_l2_chg(idx_warm);
@@ -314,16 +340,16 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     s1_ui_open_menu();
     const S1UiItem *vis[24];
     uint16_t mcnt = s1_ui_get_active_items(vis, 24u);
-    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, StyleLink, Dither, Rescan, Status + 2 core float rows = 10 */
-    assert(mcnt == 10u);
+    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, StyleLink, Dither, Rescan, BuildCache, Status + 2 core float rows = 11 */
+    assert(mcnt == 11u);
 
     /* Create preset "CINEMA_1" via callback */
     on_new_preset_named(1, "CINEMA_1", 0);
     assert(s_preset_cnt == 1 && s_preset_idx == 1);
     assert(strcmp(s_presets[0].name, "CINEMA_1") == 0);
     assert(s_presets[0].str2 == 65u); /* Seeded from Free recipe! */
-    /* Now Edit + Delete appear -> 12 items! */
-    assert(s1_ui_get_active_items(vis, 24u) == 12u);
+    /* Now Edit + Delete appear -> 13 items! */
+    assert(s1_ui_get_active_items(vis, 24u) == 13u);
 
     /* Rename -> "KODAK_709" */
     on_rename_preset_done(1, "KODAK_709", 0);
@@ -350,17 +376,23 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
 }
 
 static void test_still_dag_and_mmu(void) {
-    /* 1. Verified DC-S1 V2.40 MC892 MMU translation table (0x00D18358) */
+    /* 1. Verified DC-S1 V2.40 MC892 MMU translation table (0x00D18358 + 02_loader3.bin + pools @ 0x00295D50) */
     int cached = -1;
     assert(s1_photo_test_addr_to_va(0x84000000u, 0x01000000u, &cached) == 0x04000000u && cached == 1);
     assert(s1_photo_test_addr_to_va(0x96100000u, 0x02000000u, &cached) == 0x16100000u && cached == 0);
     assert(s1_photo_test_addr_to_va(0x20000000u, 0x02000000u, &cached) == 0xA0000000u && cached == 0);
-    /* Reject low OS RAM, MMIO 0x70000000..0x7FFFFFFF, unaligned, and bank-crossing */
+    /* Top 256 MiB of Pool 0x2C (DMA PA 0x70000000..0x7FFFFFFF -> Uncached CPU VA 0xF0000000..0xFFFFFFFF)! */
+    assert(s1_photo_test_addr_to_va(0x70000000u, 0x02000000u, &cached) == 0xF0000000u && cached == 0);
+    assert(s1_photo_test_addr_to_va(0x7C000000u, 0x01800000u, &cached) == 0xFC000000u && cached == 0);
+    /* Pool 0x04 high Uncached CPU VA (0xF8000000..0xFFFFFFFF) */
+    assert(s1_photo_test_addr_to_va(0xF8000000u, 0x01800000u, &cached) == 0xF8000000u && cached == 0);
+    /* Reject low OS RAM, low Bank-1 < 0x02000000, unaligned, and bank-crossing */
     assert(s1_photo_test_addr_to_va(0x81000000u, 0x1000u, &cached) == 0u);
     assert(s1_photo_test_addr_to_va(0x01000000u, 0x1000u, &cached) == 0u);
-    assert(s1_photo_test_addr_to_va(0x70000000u, 0x1000u, &cached) == 0u);
+    assert(s1_photo_test_addr_to_va(0x7FFF0000u, 0x20000u, &cached) == 0u);
     assert(s1_photo_test_addr_to_va(0x84000010u, 0x1000u, &cached) == 0u);
     assert(s1_photo_test_addr_to_va(0x960FF000u, 0x2000u, &cached) == 0u);
+    assert(s1_photo_test_addr_to_va(0xEFFFE000u, 0x4000u, &cached) == 0u);
 
     /* 2. Still-DAG 0x110B serialization: CDU (idx 2) precedes Resizer (idx 3) on same y_addr */
     uint8_t ctx_buf[0x40];
@@ -507,6 +539,24 @@ static void test_cdu_lru_exact_once_planner(void) {
     /* Assert EVERY physical row 0..3999 was visited EXACTLY ONCE! */
     for (uint32_t r = 0u; r < H; ++r)
         assert(pt.visit[r] == 1u);
+
+    /* Regression test for DC-S1 Pool 0x2C top 256 MiB (DMA PA 0x70000000..0x7FFFFFFF -> VA 0xF0000000..0xFFFFFFFF):
+     * Main 24MP JPEG placed near 0x7D000000 with tight-pack C plane MUST bake cleanly with zero 32-bit wrap! */
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x55667788u;
+    const uint32_t Y_TOP = 0x7B000000u;           /* -> CPU VA 0xFB000000 */
+    const uint32_t C_TOP = Y_TOP + H * YS;        /* -> CPU VA 0xFC6F2000, ends ~0xFDDE4000 < 0xFFFFFFFF */
+    fill_cdu_param(p, Y_TOP, C_TOP, W, 1336u, YS * 3u, YS * 3u, 1u, 0xFFFFFFFFu);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 1u);
+    fill_cdu_param(p, Y_TOP, C_TOP, W, H, YS, YS, 1u, 8000000u);
+    s1_photo_test_dispatch_cdu(p);
+    assert(pt.call_cnt == 2u);
+    for (uint32_t r = 0u; r < H; ++r)
+        assert(pt.visit[r] == 1u);
+    S1PhotoStats pst;
+    s1_photo_get_stats(&pst);
+    assert(pst.err_addr == 0u && pst.err_geom == 0u);
 
     /* Unused C_DMA silence */
     (void)C_DMA;

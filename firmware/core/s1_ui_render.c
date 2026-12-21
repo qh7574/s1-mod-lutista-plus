@@ -916,16 +916,16 @@ static void render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     uint8_t kind = 0u;
     const char *msg = s1_ui_get_toast(&kind);
     if (!msg || !msg[0]) return;
-    uint8_t f_sub = (vp_h >= 900) ? 22u : 17u;
-    int32_t tw = vp_w / 2;
-    int32_t th = (vp_h >= 900) ? 50 : 38;
+    uint8_t f_sub = (vp_h >= 900) ? 25u : 20u;
+    int32_t tw = (vp_w * 4) / 5;
+    int32_t th = (vp_h >= 900) ? 58 : 44;
     int32_t tx = (vp_w - tw) / 2;
     int32_t ty = vp_h / 12;
     uint32_t bg = (kind == S1_UI_TOAST_WARN) ? COL_TOAST_WARN : COL_TOAST_INFO;
     uint32_t bd = (kind == S1_UI_TOAST_OK) ? COL_CYAN : COL_ORANGE;
     draw_rect(surf_h, tx, ty, tw, th, bg, VG_FILL_PATH);
     draw_rect(surf_h, tx, ty, tw, th, bd, VG_STROKE_PATH);
-    draw_text(surf_h, tx + 18, ty + (th - (int32_t)f_sub) / 2, f_sub, COL_WHITE, msg);
+    draw_text_center(surf_h, tx + tw / 2, ty + th / 2, f_sub, COL_WHITE, msg);
 }
 
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
