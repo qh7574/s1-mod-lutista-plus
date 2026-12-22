@@ -34,6 +34,11 @@
 #define S1_DAG_CFG_IDX_LO          0x000001D8u /* ctx->cfg stage-index slots 0x1D8..0x1F0 (0x1F4=flags!) */
 #define S1_DAG_CFG_IDX_HI          0x000001F0u
 
+/* --- Power-Off / dram_sleep LPDDR4 Self-Refresh Teardown (03_program.bin verified) --- */
+#define S1_FW_POWER_OFF_DRAM_SLEEP 0x00384BAAu /* Universal power-off / dram_sleep entry (never returns) */
+#define S1_SITE_DRAM_SLEEP_PRE     0x00384BC4u /* %4==0 unconditional BL 0x0038730C before core park/SRAM copy */
+#define S1_FW_GET_CORE_ID          0x0038730Cu /* Pure 3-insn leaf: mrc MPIDR; and #3; bx lr */
+
 /* --- ThreadX SMP / uITRON Kernel Primitives (03_program.bin 100% verified) --- */
 #define S1_VA_TX_CUR_PTR           0x00020040u /* _tx_thread_current_ptr[0..2] */
 #define S1_VA_TX_EXEC_PTR          0x0002004Cu /* _tx_thread_execute_ptr[0..2] */

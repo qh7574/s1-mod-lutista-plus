@@ -793,6 +793,12 @@ static void test_cdu_lru_exact_once_planner(void) {
     assert(pst.bakes_run == 20u && pst.skip_dup == 10u && pst.skip_est == 10u);
     assert(pst.err_addr == 0u && pst.err_geom == 0u);
 
+    /* Verify dram_sleep shutdown teardown cleanly disables active effects & drains CDU! */
+    extern void s1_photo_shutdown(void);
+    s1_photo_shutdown();
+    s1_photo_get_stats(&pst);
+    assert(pst.active_count == 0u && pst.dag_refcount == 0u && pst.hooks_installed == 0u);
+
     /* Unused C_DMA silence */
     (void)C_DMA;
     printf("[PASS] test_cdu_lru_exact_once_planner\n");
@@ -1187,6 +1193,14 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
     for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
         on_free_l1_chg((int32_t)(i + 1u));
         assert(s_last_apply_rc == 0 && s_comp_ready == 1u && s_beef_ready == 1u);
+    }
+    /* Verify fmt_lut_status reports compact ms telemetry without overflow */
+    {
+        char stbuf[128];
+        s_last_bake_ms = 345u;
+        fmt_lut_status(stbuf, sizeof(stbuf));
+        assert(strstr(stbuf, "345ms") != 0 && strlen(stbuf) < 44u);
+        s_last_bake_ms = 0u;
     }
     /* Delete cache for active .cube LUT -> act_rescan_luts() MUST preserve NOCACHE toast & report NOCACHE(-1)! */
     on_free_l1_chg(2); /* Filmlike-V2.cube */

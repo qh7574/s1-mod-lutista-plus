@@ -1155,6 +1155,10 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
     }
 }
 
+/* Static job descriptor (serialized under Core s_cdu_lock) so workers can never
+ * dereference a popped stack frame even in an extreme RTOS join timeout. */
+static S1LutBakeJob s_lut_bake_job;
+
 static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
                                     S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
                                     uint8_t dither_mode,
@@ -1163,23 +1167,23 @@ static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
     if (!pass || !lut4 || (grid != 17u && grid != 33u) || pass->slice_count == 0u)
         return;
 
-    S1LutBakeJob job;
-    job.slices      = pass->slices;
-    job.slice_count = (pass->slice_count <= S1_PHOTO_MAX_SLICES) ? pass->slice_count : S1_PHOTO_MAX_SLICES;
-    job.w           = pass->w;
-    job.row_span    = pass->row_span;
-    job.y_cached    = pass->y_cached;
-    job.c_cached    = pass->c_cached;
-    job.is_nv16     = pass->is_nv16;
-    job.grid        = grid;
-    job.is_mono     = is_mono;
-    job.dither_mode = dither_mode;
-    job.y17         = y17;
-    job.lut4        = lut4;
-    job.bounce      = bounce_3x;
+    S1LutBakeJob *job = &s_lut_bake_job;
+    job->slices      = pass->slices;
+    job->slice_count = (pass->slice_count <= S1_PHOTO_MAX_SLICES) ? pass->slice_count : S1_PHOTO_MAX_SLICES;
+    job->w           = pass->w;
+    job->row_span    = pass->row_span;
+    job->y_cached    = pass->y_cached;
+    job->c_cached    = pass->c_cached;
+    job->is_nv16     = pass->is_nv16;
+    job->grid        = grid;
+    job->is_mono     = is_mono;
+    job->dither_mode = dither_mode;
+    job->y17         = y17;
+    job->lut4        = lut4;
+    job->bounce      = bounce_3x;
 
     uint32_t total_strips = 0u;
-    for (uint32_t si = 0u; si < job.slice_count; ++si) {
+    for (uint32_t si = 0u; si < job->slice_count; ++si) {
         if (pass->is_nv16) {
             total_strips += (pass->slices[si].h + (S1_BAKE_STRIP_ROWS - 1u)) / S1_BAKE_STRIP_ROWS;
         } else {
@@ -1187,11 +1191,11 @@ static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
             uint32_t p_per = S1_BAKE_STRIP_ROWS >> 1;
             total_strips += (pairs + (p_per - 1u)) / p_per;
         }
-        job.strip_end[si] = total_strips;
+        job->strip_end[si] = total_strips;
     }
     if (total_strips > 0u) {
         /* ONE single SMP launch & dormancy join across ALL slices (0 mid-frame barriers!) */
-        s1_smp_pool_run(smp, api, total_strips, 1u, 4u, s1_bake_strip_worker, &job);
+        s1_smp_pool_run(smp, api, total_strips, 1u, 4u, s1_bake_strip_worker, job);
     }
     pass->modified        = 1u;
     pass->touched_partial = 0u;

@@ -75,9 +75,12 @@ static void test_hook_engine(void) {
     S1HookId id_pb1 = -1;
     void *next_pb1 = (void *)(uintptr_t)0x0038F5E3u;
     assert(s1_hook_bl(S1_SITE_PB1_EGL_SWAP_MAIN, (void *)0x00E00301u, &id_pb1, &next_pb1) == S1_HOOK_OK);
-    assert(s1_hook_active_count() == 2u);
+    S1HookId id_ds = -1;
+    void *next_ds = (void *)(uintptr_t)0x0038730Du;
+    assert(s1_hook_bl(S1_SITE_DRAM_SLEEP_PRE, (void *)0x00E00401u, &id_ds, &next_ds) == S1_HOOK_OK);
+    assert(s1_hook_active_count() == 3u && s1_hook_site_count() == 3u);
     s1_hook_remove_all();
-    assert(s1_hook_active_count() == 0u);
+    assert(s1_hook_active_count() == 0u && s1_hook_site_count() == 0u);
     printf("[PASS] test_hook_engine\n");
 }
 

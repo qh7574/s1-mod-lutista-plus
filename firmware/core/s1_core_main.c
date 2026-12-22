@@ -11,6 +11,7 @@
 extern int  s1_ui_init(void);
 extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
 extern int  s1_ui_render_init(void);
+extern void s1_photo_shutdown(void);
 
 typedef int32_t (*fw_vfs_open64_fn)(void *handle_28b, const char *path, uint32_t disp, uint32_t mode);
 typedef int32_t (*fw_vfs_read64_fn)(void *handle_28b, void *buf, uint32_t len);
@@ -25,6 +26,38 @@ typedef int32_t (*fw_vfs_close64_fn)(void *handle_28b);
 static S1SdkApi g_sdk_api;
 static volatile S1BootstrapEnv *g_boot_env = 0;
 static uint8_t s_list_buf[512];
+
+typedef uint32_t (*s1_get_core_id_fn)(void);
+static S1HookId          s_hk_dram_sleep   = S1_HOOK_INVALID_ID;
+static s1_get_core_id_fn s_next_dram_sleep = 0;
+static volatile uint32_t s_shutting_down   = 0u;
+
+/* Universal dram_sleep / power-off pre-teardown hook @ 0x00384BC4 (%4 == 0 BL 0x0038730C).
+ * On DC-S1, normal power-switch OFF/ON enters LPDDR4 self-refresh (dram_sleep), keeping
+ * 0x00130000..0x00F50000 resident while crt0 wipes stock .bss, ThreadX TCBs, DRAM pools,
+ * and reloads 05_postboot1 / 07_postboot3. Restoring ALL hooks & clearing env->loaded here
+ * guarantees every warm wake reloads S1_DK.BIN + .S1P cleanly (and works pure stock if card
+ * was removed!), eliminating stale TCB/heap pointers without ever needing a battery pull! */
+static uint32_t hook_dram_sleep_teardown(void) {
+    s1_get_core_id_fn next = s_next_dram_sleep;
+    if (__sync_lock_test_and_set(&s_shutting_down, 1u) == 0u) {
+        s1_photo_shutdown();
+        s1_hook_remove_all();
+        if (g_boot_env && g_boot_env->magic == S1_DK_ENV_MAGIC) {
+            g_boot_env->loaded          = 0u;
+            g_boot_env->probe_attempts  = 0u;
+            g_boot_env->load_err        = S1_LOAD_OK;
+            g_boot_env->last_probe_tick = 0u;
+            if (g_boot_env->dcache_clean)
+                g_boot_env->dcache_clean(S1_BOOT_ENV_VA, (uint32_t)sizeof(S1BootstrapEnv));
+        }
+        volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+        cs->magic = 0u;
+        if (g_boot_env && g_boot_env->dcache_clean)
+            g_boot_env->dcache_clean(S1_CORE_STATE_VA, (uint32_t)sizeof(S1CoreState));
+    }
+    return next ? next() : 0u;
+}
 
 static void core_copy_bytes(uint8_t *dst, const uint8_t *src, uint32_t n) {
     for (uint32_t i = 0u; i < n; ++i) dst[i] = src[i];
@@ -326,6 +359,13 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
 
     char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
     core_load_plugins_from_list(drv);
+
+    /* Arm Core-owned dram_sleep power-off teardown hook so power-switch OFF/ON warm wake
+     * always starts from pure stock .text + fresh Stage-2/plugin reload (no battery pull!). */
+    s_shutting_down = 0u;
+    s1_hook_set_loading_owner(-1);
+    (void)s1_hook_bl(S1_SITE_DRAM_SLEEP_PRE, (void *)hook_dram_sleep_teardown,
+                     &s_hk_dram_sleep, (void **)&s_next_dram_sleep);
 
     cs->active_hooks = s1_hook_active_count();
     cs->active_sites = s1_hook_site_count();

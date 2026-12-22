@@ -536,8 +536,11 @@ static int hook_remove_unlocked(S1HookId id) {
     n->in_use = 0u;
     if (s->head_node < 0) {
 #ifndef S1_HOST_TEST
-        *(volatile uint32_t *)(uintptr_t)s->target_addr = s->orig_word;
-        sync_code_va(s->target_addr, 4u);
+        if (s->target_addr < 0x00F50000u ||
+            *(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
+            *(volatile uint32_t *)(uintptr_t)s->target_addr = s->orig_word;
+            sync_code_va(s->target_addr, 4u);
+        }
 #endif
         s->in_use = 0u;
     }

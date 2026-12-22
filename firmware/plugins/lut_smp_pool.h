@@ -77,7 +77,8 @@ typedef struct S1SmpPool {
     uint32_t          job_chunk;
     volatile uint32_t running;
 
-    uint32_t          _pad0[16];
+    volatile uint32_t init_lock;
+    uint32_t          _pad0[15];
     volatile uint32_t next_unit   __attribute__((aligned(64)));
     uint32_t          _pad1[15];
     volatile uint32_t active_mask __attribute__((aligned(64)));
@@ -184,18 +185,31 @@ static void s1_smp_worker_entry(uint32_t arg) {
 
 static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     if (!pool || pool->state == 2u) return;
+    while (__sync_lock_test_and_set(&pool->init_lock, 1u) != 0u)
+        __asm__ volatile("yield" ::: "memory");
+
+    if (pool->state == 2u) {
+        __sync_lock_release(&pool->init_lock);
+        return;
+    }
     if (!s1_smp_rtos_is_live(cur_core)) {
         pool->state     = 2u;
         pool->workers   = 0u;
         pool->fail_code = (uint8_t)'r';
+        __sync_lock_release(&pool->init_lock);
         return;
     }
     if (!pool->stacks_base || pool->stack_size < 1024u) {
         pool->state     = 2u;
         pool->workers   = 0u;
         pool->fail_code = (uint8_t)'s';
+        __sync_lock_release(&pool->init_lock);
         return;
     }
+
+    uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_MAX_TID;
+    void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)S1_VA_RTOS_TCB_TBL;
+    uint32_t my_entry = (uint32_t)(uintptr_t)&s1_smp_worker_entry;
 
     /* NOTE: NEVER gate SMP on a single sample of _tx_thread_current_ptr[other]!
      * On real 3-core ThreadX SMP (0x006C1B30), cur_ptr[sibling] is transiently 0 during
@@ -204,20 +218,35 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     uint32_t other[2] = { (cur_core + 1u) % 3u, (cur_core + 2u) % 3u };
     s1_rtos_set_aff_fn fn_aff = (s1_rtos_set_aff_fn)(uintptr_t)(S1_FW_RTOS_SET_AFF | 1u);
     if (pool->state == 1u) {
-        for (uint32_t i = 0u; i < pool->workers; ++i) {
-            uint32_t want = 1u << other[i];
-            if (pool->w_aff[i] != want && s1_smp_tcb_is_dormant(pool->w_tcb[i], 1)) {
-                if (fn_aff(pool->w_tid[i], want) == 0) pool->w_aff[i] = want;
+        /* Defense-in-depth: verify cached worker TCBs still belong to our worker entry */
+        int valid = (pool->workers > 0u && pool->workers <= 2u);
+        for (uint32_t i = 0u; valid && i < pool->workers; ++i) {
+            int32_t tid = pool->w_tid[i];
+            if (tid < 16 || (uint32_t)tid > max_tid) { valid = 0; break; }
+            uint32_t cur_tva = (uint32_t)(uintptr_t)tcb_tbl[tid - 1];
+            if (cur_tva == 0u || cur_tva != (uint32_t)(uintptr_t)pool->w_tcb[i] ||
+                pool->w_tcb[i][0xD8u / 4u] != my_entry) {
+                valid = 0;
+                break;
             }
         }
-        return;
+        if (valid) {
+            for (uint32_t i = 0u; i < pool->workers; ++i) {
+                uint32_t want = 1u << other[i];
+                if (pool->w_aff[i] != want && s1_smp_tcb_is_dormant(pool->w_tcb[i], 1)) {
+                    if (fn_aff(pool->w_tid[i], want) == 0) pool->w_aff[i] = want;
+                }
+            }
+            __sync_lock_release(&pool->init_lock);
+            return;
+        }
+        /* Stale TCB table detected (e.g. RTOS reset) -> cleanly re-init workers! */
+        pool->state   = 0u;
+        pool->workers = 0u;
     }
 
-    uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_MAX_TID;
-    void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)S1_VA_RTOS_TCB_TBL;
     s1_rtos_cre_tsk_fn fn_cre = (s1_rtos_cre_tsk_fn)(uintptr_t)(S1_FW_RTOS_CRE_TSK | 1u);
 
-    uint32_t my_entry = (uint32_t)(uintptr_t)&s1_smp_worker_entry;
     uint32_t my_stksz = pool->stack_size;
     uint32_t my_stk0  = (uint32_t)(uintptr_t)pool->stacks_base;
     uint32_t my_stk1  = my_stk0 + my_stksz;
@@ -272,6 +301,7 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
         pool->workers   = 0u;
         pool->state     = 2u;
         pool->fail_code = (uint8_t)'c';
+        __sync_lock_release(&pool->init_lock);
         return;
     }
 
@@ -315,6 +345,7 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     pool->workers   = (uint8_t)created;
     pool->state     = (created > 0u) ? 1u : 2u;
     pool->fail_code = (created > 0u) ? 0u : last_err;
+    __sync_lock_release(&pool->init_lock);
 }
 
 /* Proactively create dormant SMP workers once the camera is booted (e.g. when Status opens)

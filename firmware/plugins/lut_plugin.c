@@ -564,6 +564,11 @@ static void sync_photo_active(int active) {
         (void)s_api->photo_set_active(s_photo_h, active ? 1 : 0);
 }
 
+static volatile uint32_t s_last_bake_ms = 0u;
+#ifndef S1_HOST_TEST
+static volatile uint32_t s_est_bake_ms  = 0u;
+#endif
+
 static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     (void)ctx;
     if (!pass || !s_enabled || !s_comp_ready || !s_mem)
@@ -582,8 +587,23 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         bake_grid = 17u;
         bake_lut  = s_mem->comp_ycbcr17;
     }
+#ifndef S1_HOST_TEST
+    uint32_t t0 = s1_smp_tick_ms();
+#endif
     s1_lut_bake_pass(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
                      dmode, s_mem->y17_hot, bake_lut, s_mem->bounce);
+#ifndef S1_HOST_TEST
+    if (pass->w >= 2560u) {
+        uint32_t dt = (uint32_t)(s1_smp_tick_ms() - t0);
+        if (pass->is_est) {
+            s_est_bake_ms = dt;
+        } else {
+            uint32_t tot = dt + ((pass->skip_step > 1u) ? s_est_bake_ms : 0u);
+            s_est_bake_ms  = 0u;
+            s_last_bake_ms = (tot > 0u) ? tot : 1u;
+        }
+    }
+#endif
     if (!pass->is_est)
         s_baked_shots++;
 }
@@ -1462,15 +1482,11 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
         p = append_u32(buf, p, cap, s_comp_grid);
         p = append_str(buf, p, cap, "^3");
         if (s_comp_is_mono) p = append_str(buf, p, cap, "M");
-        p = append_str(buf, p, cap, " LV:");
-        p = append_u32(buf, p, cap, s_lv.apply_hits);
         p = append_str(buf, p, cap, " SH:");
         p = append_u32(buf, p, cap, s_baked_shots);
         if (s_api && s_api->photo_get_stats) {
             S1PhotoStats pst;
             s_api->photo_get_stats(&pst);
-            p = append_str(buf, p, cap, "/");
-            p = append_u32(buf, p, cap, pst.cdu_calls);
             if (pst.err_addr > 0u || pst.err_geom > 0u) {
                 p = append_str(buf, p, cap, " E:");
                 p = append_u32(buf, p, cap, pst.err_addr);
@@ -1496,6 +1512,11 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
             buf[p++] = ':';
             buf[p++] = (char)s_smp.fail_code;
             buf[p]   = '\0';
+        }
+        if (s_last_bake_ms > 0u) {
+            p = append_str(buf, p, cap, " ");
+            p = append_u32(buf, p, cap, s_last_bake_ms);
+            p = append_str(buf, p, cap, "ms");
         }
 #ifndef S1_HOST_TEST
         if (s_api && s_api->heap_get_stats) {

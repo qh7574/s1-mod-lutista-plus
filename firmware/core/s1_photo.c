@@ -1311,6 +1311,17 @@ int s1_photo_set_active(S1PhotoHandle h, int active) {
     return 0;
 }
 
+void s1_photo_shutdown(void) {
+    cdu_lock_acquire(&s_cdu_lock);
+    for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i)
+        s_slots[i].active = 0u;
+    s_active_count    = 0u;
+    s_dag_refcount    = 0u;
+    s_hooks_installed = 0u;
+    photo_dmb();
+    cdu_lock_release(&s_cdu_lock);
+}
+
 void s1_photo_bump_cfg_gen(void) {
     (void)photo_atomic_fetch_add(&s_cfg_gen, 1u);
 }
