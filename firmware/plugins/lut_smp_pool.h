@@ -61,7 +61,8 @@ typedef struct S1SmpPool {
     uint32_t        stack_size;
     uint8_t         state;      /* 0=uninit, 1=ready, 2=single-core */
     uint8_t         workers;
-    uint8_t         pad[2];
+    uint8_t         fail_code;  /* 0=ok, 'r'=rtos, 's'=stk, 'c'=conflict, 'f'=notid, 'k'=cre, 'a'=aff, 'j'=join */
+    uint8_t         pad;
     int32_t         w_tid[2];
     const volatile uint32_t *w_tcb[2];
     uint32_t        w_aff[2];
@@ -183,19 +184,24 @@ static void s1_smp_worker_entry(uint32_t arg) {
 
 static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     if (!pool || pool->state == 2u) return;
-    if (!s1_smp_rtos_is_live(cur_core) || !pool->stacks_base || pool->stack_size < 1024u) {
-        pool->state = 2u;
-        pool->workers = 0u;
+    if (!s1_smp_rtos_is_live(cur_core)) {
+        pool->state     = 2u;
+        pool->workers   = 0u;
+        pool->fail_code = (uint8_t)'r';
+        return;
+    }
+    if (!pool->stacks_base || pool->stack_size < 1024u) {
+        pool->state     = 2u;
+        pool->workers   = 0u;
+        pool->fail_code = (uint8_t)'s';
         return;
     }
 
+    /* NOTE: NEVER gate SMP on a single sample of _tx_thread_current_ptr[other]!
+     * On real 3-core ThreadX SMP (0x006C1B30), cur_ptr[sibling] is transiently 0 during
+     * every context switch; sampling 0 once would permanently lock the pool to 1C!
+     * s1_smp_rtos_is_live(cur_core) + set_tsk_affinity(mask) already handle single-core QEMU. */
     uint32_t other[2] = { (cur_core + 1u) % 3u, (cur_core + 2u) % 3u };
-    const volatile uint32_t *cur_ptr = (const volatile uint32_t *)(uintptr_t)S1_VA_TX_CUR_PTR;
-    if (cur_ptr[other[0]] < 0x00130000u || cur_ptr[other[0]] >= 0x16100000u) {
-        pool->state = 2u;
-        pool->workers = 0u;
-        return;
-    }
     s1_rtos_set_aff_fn fn_aff = (s1_rtos_set_aff_fn)(uintptr_t)(S1_FW_RTOS_SET_AFF | 1u);
     if (pool->state == 1u) {
         for (uint32_t i = 0u; i < pool->workers; ++i) {
@@ -217,7 +223,9 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     uint32_t my_stk1  = my_stk0 + my_stksz;
     uint32_t my_end   = my_stk1 + my_stksz;
 
-    /* Pass 1: Reuse exact dormant TCBs across reload (0 TID leak) */
+    /* Pass 1: Reuse exact dormant TCBs across reload (0 TID leak).
+     * Only inspect plugin-arena entries (0x00E40000..0x00EC0000) or valid stack spans so
+     * uninitialized/dummy stock TCB fields can never trigger a false stack-overlap conflict. */
     int32_t reused_tid[2] = { 0, 0 };
     const volatile uint32_t *reused_tcb[2] = { 0, 0 };
     int conflict_tcb = 0;
@@ -249,29 +257,37 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
                 continue;
             }
         }
-        uint32_t stk_end = (stk_va <= 0xFFFFFFFFu - stk_sz) ? (stk_va + stk_sz) : 0xFFFFFFFFu;
-        if ((stk_va < my_end && stk_end > my_stk0) || (!dormant && entry_fn == my_entry))
-            conflict_tcb = 1;
+        if (entry_fn >= 0x00E40000u && entry_fn < 0x00EC0000u) {
+            if (!dormant && entry_fn == my_entry)
+                conflict_tcb = 1;
+            if (stk_va >= 0x00130000u && stk_sz > 0u && stk_sz <= 0x01000000u) {
+                uint32_t stk_end = (stk_va <= 0xFFFFFFFFu - stk_sz) ? (stk_va + stk_sz) : 0xFFFFFFFFu;
+                if (stk_va < my_end && stk_end > my_stk0)
+                    conflict_tcb = 1;
+            }
+        }
     }
 
     if (conflict_tcb) {
-        pool->workers = 0u;
-        pool->state   = 2u;
+        pool->workers   = 0u;
+        pool->state     = 2u;
+        pool->fail_code = (uint8_t)'c';
         return;
     }
 
     /* Pass 2: Reuse matched dormant TCBs or create fresh dormant background tasks (pri=213).
      * Always preserve >= 1 spare stock TID! */
     uint32_t created = 0u;
+    uint8_t  last_err = (uint8_t)'f';
     for (uint32_t i = 0u; i < 2u; ++i) {
         int32_t tid = reused_tid[i];
         const volatile uint32_t *tcb = reused_tcb[i];
         if (tid == 0) {
-            if (free_tids < 2u) break;
+            if (free_tids < 2u) { last_err = (uint8_t)'f'; break; }
             for (int32_t cand = (int32_t)max_tid; cand >= 16; --cand) {
                 if (tcb_tbl[cand - 1] == 0) { tid = cand; break; }
             }
-            if (tid == 0) break;
+            if (tid == 0) { last_err = (uint8_t)'f'; break; }
 
             S1RtosCtsk ct;
             ct.tskatr  = 0u;
@@ -280,10 +296,10 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
             ct.itskpri = S1_SMP_BG_WORKER_PRI;
             ct.stksz   = my_stksz;
             ct.stk     = pool->stacks_base + i * my_stksz;
-            if (fn_cre(tid, &ct) != 0) continue;
+            if (fn_cre(tid, &ct) != 0) { last_err = (uint8_t)'k'; continue; }
             free_tids--;
             uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[tid - 1];
-            if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u)) continue;
+            if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u)) { last_err = (uint8_t)'k'; continue; }
             tcb = (const volatile uint32_t *)(uintptr_t)tva;
         }
         uint32_t mask = 1u << other[i];
@@ -292,10 +308,21 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
             pool->w_tcb[created] = tcb;
             pool->w_aff[created] = mask;
             created++;
+        } else {
+            last_err = (uint8_t)'a';
         }
     }
-    pool->workers = (uint8_t)created;
-    pool->state   = (created > 0u) ? 1u : 2u;
+    pool->workers   = (uint8_t)created;
+    pool->state     = (created > 0u) ? 1u : 2u;
+    pool->fail_code = (created > 0u) ? 0u : last_err;
+}
+
+/* Proactively create dormant SMP workers once the camera is booted (e.g. when Status opens)
+ * so UI immediately reports 3C and the first photo has zero cre_tsk overhead. */
+static inline void s1_smp_pool_warmup(S1SmpPool *pool) {
+    if (!pool || pool->state != 0u) return;
+    uint32_t cur_core = s1_smp_read_mpidr() & 3u;
+    s1_smp_ensure_init(pool, cur_core);
 }
 
 /* Reuse dormant worker 0 (TID 297) for mutually-exclusive async menu jobs (e.g. batch LUT cache),
@@ -326,6 +353,8 @@ static inline int s1_smp_pool_launch_aux(S1SmpPool *pool, const S1SdkApi *api,
     s1_rtos_sta_tsk_fn fn_sta = (s1_rtos_sta_tsk_fn)(uintptr_t)(S1_FW_RTOS_STA_TSK | 1u);
     return (fn_sta(pool->w_tid[0], (uint32_t)(uintptr_t)&pool->aux_wctx) == 0) ? 1 : 0;
 }
+#else
+static inline void s1_smp_pool_warmup(S1SmpPool *pool) { (void)pool; }
 #endif
 
 static inline void s1_smp_pool_run(S1SmpPool *pool, const S1SdkApi *api,
@@ -455,8 +484,9 @@ static inline void s1_smp_pool_run(S1SmpPool *pool, const S1SdkApi *api,
         }
         if (!joined) {
             /* Safety fuse: permanently disable SMP fallback to 1-core so camera never hangs */
-            pool->state   = 2u;
-            pool->workers = 0u;
+            pool->state     = 2u;
+            pool->workers   = 0u;
+            pool->fail_code = (uint8_t)'j';
         }
     }
     __asm__ volatile("dsb sy" ::: "memory");

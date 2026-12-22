@@ -119,24 +119,37 @@ static void heap_ensure_pool_unlocked(void) {
         return;
     }
     /* Fallback: allocate a 2 MiB wholesale slab from stock RTOS DRAM pool.
-     * s1_fw_dram_get_addr returns a DMA addr (0x8xxxxxxx) -> convert via 0x004CB980! */
+     * Verified 03_program.bin @ 0x002949D0 / 0x00295D50 / 0x00D18358:
+     *   - flags = 0x0400u selects Pool 3 (id=0x07, DMA 0x86100000..0x960FFFFF ->
+     *     Cached Bank-0 CPU VA 0x06100000..0x160FFFFF, 256 MiB!) first, with automatic
+     *     fallback to Pool 1/2 if full.
+     *   - Using flags = 0u would land in Uncached Pool 1 (VA 0x16100000..), crippling
+     *     y17_hot / comp_ycbcr / bounce[3] / smp_stk performance (~6x slower!). */
     typedef uint32_t (*fw_dram_alloc_fn)(uint32_t size, uint32_t tag, uint32_t flags);
+    typedef void     (*fw_dram_free_fn)(uint32_t hnd);
     typedef uint32_t (*fw_dram_get_addr_fn)(uint32_t hnd);
     typedef uint32_t (*fw_dram_get_size_fn)(uint32_t hnd);
     typedef uint32_t (*fw_dma_to_va_fn)(uint32_t dma_addr);
     fw_dram_alloc_fn    fn_alloc = (fw_dram_alloc_fn)(uintptr_t)(S1_FW_DRAM_ALLOC | 1u);
+    fw_dram_free_fn     fn_free  = (fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u);
     fw_dram_get_addr_fn fn_addr  = (fw_dram_get_addr_fn)(uintptr_t)(S1_FW_DRAM_GET_ADDR | 1u);
     fw_dram_get_size_fn fn_size  = (fw_dram_get_size_fn)(uintptr_t)(S1_FW_DRAM_GET_SIZE | 1u);
     fw_dma_to_va_fn     fn_tova  = (fw_dma_to_va_fn)(uintptr_t)(S1_FW_DMA_TO_CPU_VA | 1u);
-    uint32_t h = fn_alloc(2u * 1024u * 1024u, 1u, 0u);
-    if (h < 0xFFFF0000u) {
-        uint32_t dma = fn_addr(h);
-        uint32_t va  = fn_tova(dma);
-        uint32_t sz  = fn_size(h);
-        int va_ok = ((va >= 0x02000000u && va < 0x70000000u) ||
-                     (va >= 0x82000000u && va < 0xF0000000u));
-        if (va_ok && sz >= 512u * 1024u)
-            heap_reset_pool((uintptr_t)va, sz);
+    static const uint32_t k_try_flags[2] = { 0x0400u, 0u };
+    for (uint32_t ti = 0u; ti < 2u; ++ti) {
+        uint32_t h = fn_alloc(2u * 1024u * 1024u, 1u, k_try_flags[ti]);
+        if (h < 0xFFFF0000u) {
+            uint32_t dma = fn_addr(h);
+            uint32_t va  = fn_tova(dma);
+            uint32_t sz  = fn_size(h);
+            int va_ok = ((va >= 0x02000000u && va < 0x70000000u) ||
+                         (va >= 0x82000000u && va < 0xF0000000u));
+            if (va_ok && sz >= 512u * 1024u) {
+                heap_reset_pool((uintptr_t)va, sz);
+                return;
+            }
+            fn_free(h);
+        }
     }
 #endif
 }

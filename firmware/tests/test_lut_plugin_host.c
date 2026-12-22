@@ -33,8 +33,9 @@ extern const S1UiRuntimeState *s1_ui_get_state(void);
 extern const char *s1_ui_get_toast(uint8_t *out_kind);
 extern uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
 
-/* --- Host VFS adapter over temp directory --- */
+/* --- Host VFS adapter over temp directory (supports both A: and B: card slots!) --- */
 static char g_root_a[256];
+static char g_root_b[256];
 static uint8_t g_kv_a[S1_KV_WIRE_BUF_BYTES];
 static uint32_t g_kv_a_len = 0u;
 static uint8_t g_kv_b[S1_KV_WIRE_BUF_BYTES];
@@ -60,9 +61,13 @@ static int kv_wr(const char *path, const uint8_t *buf, uint32_t len) {
 }
 
 static int map_cam_to_host(const char *cam, char *out, size_t cap) {
-    if (!cam || (cam[0] != 'A' && cam[0] != 'a') || cam[1] != ':' || cam[2] != '\\') return -1;
+    if (!cam || cam[1] != ':' || cam[2] != '\\') return -1;
+    const char *root = 0;
+    if (cam[0] == 'A' || cam[0] == 'a') root = g_root_a;
+    else if (cam[0] == 'B' || cam[0] == 'b') root = g_root_b;
+    if (!root || root[0] == '\0') return -1;
     size_t p = 0u;
-    for (const char *s = g_root_a; *s && p + 2u < cap; ++s) out[p++] = *s;
+    for (const char *s = root; *s && p + 2u < cap; ++s) out[p++] = *s;
     out[p++] = '/';
     for (const char *s = cam + 3; *s && p + 1u < cap; ++s) out[p++] = (*s == '\\') ? '/' : *s;
     out[p] = '\0';
@@ -487,6 +492,76 @@ static void test_still_dag_and_mmu(void) {
     assert(*(const uint32_t *)(const void *)(cfg + 0x1F0u) == pos_rsz);
     assert(*(const uint32_t *)(const void *)(cfg + 0x1F4u) == 2u); /* Bitflags UNTOUCHED! */
 
+    /* 3. Coupled super-node preservation (0x0025DD4E trig==2/3 & 0x0026785C Resizer +0x40!=0):
+     *    Stages 3 (paired Resizer A, +0x40=1, shared Y), 4 (paired Resizer B, trig=3), and
+     *    5 (follow-up stage, trig=2) MUST move as ONE atomic contiguous block ahead of CDU 2! */
+    uint8_t stages7[7u * S1_DAG_STAGE_STRIDE];
+    memset(stages7, 0, sizeof(stages7));
+    memset(cfg, 0, sizeof(cfg));
+    *(uint8_t **)(ctx_buf + 0x14u) = stages7;
+    *(uint8_t **)(ctx_buf + 0x24u) = cfg;
+
+    const uint32_t k7[7]    = { 0u, 2u, 4u, 1u, 1u, 4u, 4u };
+    const uint32_t trig7[7] = { 0u, 4u, 4u, 4u, 3u, 2u, 4u };
+    const uint32_t dep7[7]  = { 0u, 1u, 1u, 1u, 1u, (1u << 4), (1u << 3) };
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        uint8_t *st = stages7 + i * S1_DAG_STAGE_STRIDE;
+        *(uint32_t *)(void *)(st + 0x00u)             = 0x200u + i;
+        *(uint32_t *)(void *)(st + 0x04u)             = trig7[i];
+        *(uint32_t *)(void *)(st + S1_DAG_OFF_DEP)    = dep7[i];
+        *(uint32_t *)(void *)(st + S1_DAG_OFF_KIND)   = k7[i];
+        if (i == 3u) *(uint32_t *)(void *)(st + 0x40u) = 1u; /* Paired Resizer! */
+        if (i == 2u || i == 3u)
+            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_shared;
+        else if (i >= 4u)
+            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_other;
+    }
+    *(uint32_t *)(void *)(cfg + 0x1D8u) = 2u;
+    *(uint32_t *)(void *)(cfg + 0x1DCu) = 3u;
+    *(uint32_t *)(void *)(cfg + 0x1E0u) = 4u;
+    *(uint32_t *)(void *)(cfg + 0x1E4u) = 5u;
+    *(uint32_t *)(void *)(cfg + 0x1F4u) = 3u; /* Flags: MUST STAY 3! */
+
+    uint32_t cnt7 = 7u;
+    /* Adds 2 edges: CDU 2 <- Resizer 3 (desc_shared) AND CDU 6 <- Resizer 4 (desc_other) */
+    assert(s1_photo_test_dag_serialize(ctx_buf, &cnt7) == 2u);
+    uint32_t p2 = 99u, p3 = 99u, p4 = 99u, p5 = 99u, p6 = 99u;
+    for (uint32_t i = 0u; i < 7u; ++i) {
+        const uint8_t *st = stages7 + i * S1_DAG_STAGE_STRIDE;
+        uint32_t tag = *(const uint32_t *)(const void *)(st + 0x00u);
+        uint32_t dep = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_DEP);
+        uint32_t allowed = (i == 0u) ? 0u : ((1u << i) - 1u);
+        assert((dep & ~allowed) == 0u);
+        if (tag == 0x202u) p2 = i;
+        if (tag == 0x203u) p3 = i;
+        if (tag == 0x204u) p4 = i;
+        if (tag == 0x205u) p5 = i;
+        if (tag == 0x206u) p6 = i;
+    }
+    assert(p3 < p2 && p4 < p6);
+    assert(p4 == p3 + 1u && p5 == p4 + 1u); /* Atomic super-node contiguity preserved! */
+    assert((*(const uint32_t *)(const void *)(stages7 + p6 * S1_DAG_STAGE_STRIDE + S1_DAG_OFF_DEP) & (1u << p4)) != 0u);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1D8u) == p2);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1DCu) == p3);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1E0u) == p4);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1E4u) == p5);
+    assert(*(const uint32_t *)(const void *)(cfg + 0x1F4u) == 3u);
+
+    /* 4. Intra-chain cycle guard: if CDU (idx 2) is coupled immediately before Resizer (idx 3, trig=3),
+     *    adding CDU<-Resizer would break hardware coupling -> MUST safely refuse (added==0)! */
+    memset(stages7, 0, sizeof(stages7));
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint8_t *st = stages7 + i * S1_DAG_STAGE_STRIDE;
+        *(uint32_t *)(void *)(st + 0x00u)          = 0x300u + i;
+        *(uint32_t *)(void *)(st + 0x04u)          = (i == 3u) ? 3u : 4u;
+        *(uint32_t *)(void *)(st + S1_DAG_OFF_DEP) = (i > 0u) ? 1u : 0u;
+        *(uint32_t *)(void *)(st + S1_DAG_OFF_KIND)= (i == 0u) ? 0u : ((i == 2u) ? 4u : 1u);
+        if (i == 2u || i == 3u)
+            *(const uint8_t **)(void *)(st + S1_DAG_OFF_SRC_DESC) = (const uint8_t *)desc_shared;
+    }
+    uint32_t cnt4 = 4u;
+    assert(s1_photo_test_dag_serialize(ctx_buf, &cnt4) == 0u);
+
     printf("[PASS] test_still_dag_and_mmu\n");
 }
 
@@ -664,6 +739,58 @@ static void test_cdu_lru_exact_once_planner(void) {
 
     S1PhotoStats pst;
     s1_photo_get_stats(&pst);
+    assert(pst.err_addr == 0u && pst.err_geom == 0u);
+
+    /* 10-shot continuous burst simulation: interleaved CH0 6000x4000 Main + CH1 1920x1280 RW2 preview +
+     * CH1 160x120 EXIF thumbs across rotating Pool 0x2C ring buffers.
+     * Verifies lock-free EXIF thumb fast-skip, zero double-bakes, and zero geometry/addr errors! */
+    s1_photo_test_reset();
+    s1_photo_test_set_fp_cb(host_fp_cb, &pt);
+    h = s1_photo_register(&spec);
+    assert(h >= 0 && s1_photo_set_active(h, 1) == 0);
+    for (uint32_t shot = 0u; shot < 10u; ++shot) {
+        memset(&pt, 0, sizeof(pt));
+        pt.fp_val = 0x10000000u + shot;
+        uint32_t base_main = 0x10000000u + (shot % 8u) * 0x06800000u; /* Rotating Pool 0x2C slots */
+        uint32_t y_m = base_main + 16u;
+        uint32_t c_m = y_m + 4096u * YS_BANK;
+        uint32_t y_r = 0x62000000u + (shot % 4u) * 0x00800000u;      /* CH1 1920x1280 RW2 preview */
+        uint32_t c_r = y_r + 1280u * 1920u;
+
+        /* Pass 1: CH0 decimated estimate -> SKIP_EST */
+        fill_cdu_param(p, y_m, c_m, W, 1336u, YS_BANK * 3u, YS_BANK * 3u, 1u, 0xFFFFFFFFu);
+        s1_photo_test_dispatch_cdu(p);
+        assert(pt.call_cnt == 0u);
+
+        /* Interleaved CH1 160x120 EXIF thumb -> lock-free fast-skip before s_cdu_lock! */
+        fill_cdu_param(p, 0x68000000u + shot * 0x10000u, 0x68008000u + shot * 0x10000u, 160u, 120u, 256u, 256u, 1u, 32768u);
+        s1_photo_test_dispatch_cdu(p);
+        assert(pt.call_cnt == 0u);
+
+        /* Pass 2: CH0 full 6000x4000 Main JPEG -> BAKE_FULL */
+        fill_cdu_param(p, y_m, c_m, W, H, YS_BANK, YS_BANK, 1u, 12000000u);
+        s1_photo_test_dispatch_cdu(p);
+        assert(pt.call_cnt == 1u);
+        for (uint32_t r = 0u; r < H; ++r) assert(pt.visit[r] == 1u);
+
+        /* Pass 3: CH1 1920x1280 RW2 embedded preview -> BAKE_FULL */
+        memset(pt.visit, 0, sizeof(pt.visit));
+        pt.fp_val = 0x20000000u + shot;
+        fill_cdu_param(p, y_r, c_r, 1920u, 1280u, 1920u, 1920u, 1u, 1000000u);
+        s1_photo_test_dispatch_cdu(p);
+        assert(pt.call_cnt == 2u);
+        for (uint32_t r = 0u; r < 1280u; ++r) assert(pt.visit[r] == 1u);
+
+        /* Interleaved CH1 160x120 EXIF thumb + CH0 Main retry -> SKIP_DUP (LRU intact!) */
+        fill_cdu_param(p, 0x68000000u + shot * 0x10000u, 0x68008000u + shot * 0x10000u, 160u, 120u, 256u, 256u, 1u, 32768u);
+        s1_photo_test_dispatch_cdu(p);
+        pt.fp_val = 0xCAFEBABEu;
+        fill_cdu_param(p, y_m, c_m, W, H, YS_BANK, YS_BANK, 1u, 12000000u);
+        s1_photo_test_dispatch_cdu(p);
+        assert(pt.call_cnt == 2u);
+    }
+    s1_photo_get_stats(&pst);
+    assert(pst.bakes_run == 20u && pst.skip_dup == 10u && pst.skip_est == 10u);
     assert(pst.err_addr == 0u && pst.err_geom == 0u);
 
     /* Unused C_DMA silence */
@@ -1041,10 +1168,49 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
     on_prec_chg(0);
     assert(s_comp_ready == 1u && s_comp_grid == 17u);
 
+    /* Regression test for Slot-2-only SD card (A: empty, B: populated) + repeated act_rescan_luts():
+     * Must NEVER lose cached .CUBE LUTs or trigger LUT_ERR_NO_CACHE after rescanning! */
+    g_root_a[0] = '\0';
+    strncpy(g_root_b, work_root, sizeof(g_root_b) - 1u);
+    g_root_b[sizeof(g_root_b) - 1u] = '\0';
+    s1_fs_host_set_roots(0, g_root_b);
+    for (uint32_t round = 0u; round < 5u; ++round) {
+        assert(act_rescan_luts(0) == 0);
+        assert(s_cat_cnt == 13u && s_cat_cnt_a == 0u && s_cat_cnt_b == 13u && s_cat_cnt_c == 0u);
+        assert(s_last_apply_rc == 0 && s_lut_parse_scratch.last_cache_rc == 0);
+        assert(s_comp_ready == 1u && s_beef_ready == 1u);
+        uint8_t tk = 0u;
+        const char *tm = s1_ui_get_toast(&tk);
+        assert(tm != 0 && tk == S1_UI_TOAST_OK && strstr(tm, "已刷新 LUT 列表") != 0);
+    }
+    /* Switch across all 13 LUTs on Slot B: after rescan -> 100% cache hits! */
+    for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
+        on_free_l1_chg((int32_t)(i + 1u));
+        assert(s_last_apply_rc == 0 && s_comp_ready == 1u && s_beef_ready == 1u);
+    }
+    /* Delete cache for active .cube LUT -> act_rescan_luts() MUST preserve NOCACHE toast & report NOCACHE(-1)! */
+    on_free_l1_chg(2); /* Filmlike-V2.cube */
+    assert(s_comp_ready == 1u);
+    {
+        char cn[16], cp[96], stbuf[128];
+        lut_make_cache_name("Filmlike-V2.cube", S1_LUT_FMT_CUBE, cn);
+        lut_build_path(cp, sizeof(cp), 1u, "CACHE", cn);
+        assert(s1_fs_unlink(cp) == 0);
+        assert(act_rescan_luts(0) == 0);
+        assert(s_last_apply_rc == LUT_ERR_NO_CACHE && s_lut_parse_scratch.last_cache_rc == -1);
+        assert(s_comp_ready == 0u);
+        uint8_t tk = 0u;
+        const char *tm = s1_ui_get_toast(&tk);
+        assert(tm != 0 && tk == S1_UI_TOAST_WARN && strstr(tm, "当前LUT还没有高速缓存") != 0);
+        fmt_lut_status(stbuf, sizeof(stbuf));
+        assert(strstr(stbuf, "NOCACHE(-1)") != 0);
+    }
+    g_root_b[0] = '\0';
+
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", work_root);
     sys_rc = system(cmd);
     assert(sys_rc == 0);
-    printf("[PASS] test_real_sd_lut_batch_all (13/13 real SD LUTs cached & verified)\n");
+    printf("[PASS] test_real_sd_lut_batch_all (13/13 real SD LUTs cached, Slot-B rescan & precision verified)\n");
 }
 
 int main(int argc, char **argv) {

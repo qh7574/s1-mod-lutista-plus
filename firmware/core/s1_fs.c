@@ -268,7 +268,8 @@ int s1_fs_dir_list(const char *dir_path, s1_dir_cb_fn cb, void *ctx) {
     spec.cb_ctx    = &br;
 
     uint32_t rc = FW_FS_FIND_FIRST(drv, &spec, &hnd, 0, &found, 0, &extra);
-    (void)FW_FS_FIND_CLOSE(hnd, extra);
+    if (hnd != 0u || extra != 0u)
+        (void)FW_FS_FIND_CLOSE(hnd, extra);
     __sync_lock_release(&s_dir_busy);
 
     if (rc != 0u && rc != 0xA508u) return -1;
@@ -312,7 +313,8 @@ int s1_fs_dir_exists(const char *dir_path) {
     spec.cb_ctx    = 0;
 
     uint32_t rc = FW_FS_FIND_FIRST(drv, &spec, &hnd, s_stat_raw128, &found, 0, &extra);
-    (void)FW_FS_FIND_CLOSE(hnd, extra);
+    if (hnd != 0u || extra != 0u)
+        (void)FW_FS_FIND_CLOSE(hnd, extra);
     int is_dir = ((rc == 0u || rc == 0xA508u) && found != 0u &&
                   (fs_rd32(s_stat_raw128 + 0x58u) & S1_FS_ATTR_DIR) != 0u) ? 1 : 0;
     __sync_lock_release(&s_dir_busy);

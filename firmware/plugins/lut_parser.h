@@ -228,6 +228,7 @@ typedef struct S1LutParseScratch {
     uint32_t     hnd[8];
     S1LHeader    hdr;
     S1LCacheMeta cmeta;
+    int32_t      last_cache_rc;
 } S1LutParseScratch;
 
 static S1LutParseScratch s_lut_parse_scratch;
@@ -573,6 +574,7 @@ static __attribute__((noinline)) int lut_load_entry_ex(const S1SdkApi *api, cons
     lut_build_path(sc->path, sizeof(sc->path), ent->drv, 0, ent->fname);
 
     if (ent->fmt == S1_LUT_FMT_S1L) {
+        sc->last_cache_rc = 0;
         return lut_load_s1l_file(api, sc->path, io_buf, io_cap, 0, out_ycbcr, out_grid, 0);
     }
 
@@ -588,7 +590,17 @@ static __attribute__((noinline)) int lut_load_entry_ex(const S1SdkApi *api, cons
     uint32_t head_crc = lut_crc32_buf(io_buf, head_n);
     uint32_t tail_crc = head_crc;
     if ((uint64_t)fsz > S1_LUT_IO_CHUNK) {
-        (void)api->vfs_seek64(sc->hnd, fsz - (int64_t)S1_LUT_IO_CHUNK, S1_FS_SEEK_SET);
+        int64_t want_off = fsz - (int64_t)S1_LUT_IO_CHUNK;
+        int64_t sk = api->vfs_seek64(sc->hnd, want_off, S1_FS_SEEK_SET);
+        if (sk != want_off) {
+            if (api->yield_ms) api->yield_ms(2u);
+            sk = api->vfs_seek64(sc->hnd, want_off, S1_FS_SEEK_SET);
+        }
+        if (sk != want_off) {
+            sc->last_cache_rc = -8;
+            api->vfs_close64(sc->hnd);
+            return -2;
+        }
         int32_t tr = lut_vfs_read_dma(api, sc->hnd, io_buf, S1_LUT_IO_CHUNK);
         if (tr != (int32_t)S1_LUT_IO_CHUNK) { api->vfs_close64(sc->hnd); return -2; }
         tail_crc = lut_crc32_buf(io_buf, S1_LUT_IO_CHUNK);
@@ -601,10 +613,16 @@ static __attribute__((noinline)) int lut_load_entry_ex(const S1SdkApi *api, cons
     sc->cmeta.tail_crc = tail_crc;
     sc->cmeta.src_grid = 0u;
 
-    /* Fast path: check persistent CACHE\<id>.S1L */
+    /* Fast path: check persistent CACHE\<id>.S1L (retry once on transient dfs open/read error) */
     lut_make_cache_name(ent->fname, ent->fmt, sc->cname);
     lut_build_path(sc->cpath, sizeof(sc->cpath), ent->drv, "CACHE", sc->cname);
-    if (lut_load_s1l_file(api, sc->cpath, io_buf, io_cap, &sc->cmeta, out_ycbcr, out_grid, 0) == 0)
+    int cache_rc = lut_load_s1l_file(api, sc->cpath, io_buf, io_cap, &sc->cmeta, out_ycbcr, out_grid, 0);
+    if (cache_rc == -1 || cache_rc == -2) {
+        if (api->yield_ms) api->yield_ms(2u);
+        cache_rc = lut_load_s1l_file(api, sc->cpath, io_buf, io_cap, &sc->cmeta, out_ycbcr, out_grid, 0);
+    }
+    sc->last_cache_rc = cache_rc;
+    if (cache_rc == 0)
         return 0;
 
     if (!allow_bake)

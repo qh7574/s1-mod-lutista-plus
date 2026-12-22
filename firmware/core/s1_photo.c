@@ -105,11 +105,20 @@ static void cdu_lock_release(S1CduLock *lk) {
     photo_dsb();
 }
 
-/* --- Still-Pipeline Hardware Stage DAG Serialization (DC-S1 V2.40, 0x110B Stages) --- */
+/* --- Still-Pipeline Hardware Stage DAG Serialization (DC-S1 V2.40, 0x110B Stages) ---
+ * Verified adjacency couplings in 03_program.bin:
+ *   1) 0x0025DD4E (dag_submit TBB): stage+0x04 == 2 or 3 triggers iff stage[i-1].state == trigger_mode
+ *   2) 0x0026785C (Resizer_done):   kind==1 && stage+0x40 != 0 marks stage[i+1].state = 4 (DONE)
+ * Contiguous coupled chains are contracted into atomic super-nodes so topological reordering
+ * NEVER splits paired Resizers or adjacent-trigger stages! */
+#define S1_DAG_OFF_TRIG      0x04u
+#define S1_DAG_OFF_RSZ_PAIR  0x40u
 
 static uint32_t dag_add_edges(uint32_t *dep_arr, const uint8_t *kind_arr,
-                              const uint32_t *y_arr, uint32_t count) {
-    if (!dep_arr || !kind_arr || !y_arr || count < 2u || count > S1_DAG_MAX_STAGES)
+                              const uint32_t *y_arr, const uint8_t *stage_grp,
+                              uint32_t *grp_dep, uint32_t grp_cnt, uint32_t count) {
+    if (!dep_arr || !kind_arr || !y_arr || !stage_grp || !grp_dep ||
+        count < 2u || count > S1_DAG_MAX_STAGES || grp_cnt < 1u || grp_cnt > count)
         return 0u;
 
     uint32_t added = 0u;
@@ -121,33 +130,46 @@ static uint32_t dag_add_edges(uint32_t *dep_arr, const uint8_t *kind_arr,
                 continue;
             if ((dep_arr[e] & (1u << r)) != 0u)
                 continue;
-            /* Transitive reachability from r to guarantee cycle-free edge (e <- r) */
-            uint32_t reach = dep_arr[r];
-            for (uint32_t iter = 0u; iter < count; ++iter) {
+            uint32_t ge = stage_grp[e];
+            uint32_t gr = stage_grp[r];
+            if (ge == gr) {
+                /* Inside an atomic coupled chain: only allow already-forward edge r < e */
+                if (r > e) continue;
+                dep_arr[e] |= (1u << r);
+                added++;
+                continue;
+            }
+            /* Transitive super-node reachability from gr to guarantee cycle-free edge (ge <- gr) */
+            uint32_t reach = grp_dep[gr];
+            for (uint32_t iter = 0u; iter < grp_cnt; ++iter) {
                 uint32_t prev = reach;
-                for (uint32_t k = 0u; k < count; ++k) {
+                for (uint32_t k = 0u; k < grp_cnt; ++k) {
                     if ((reach & (1u << k)) != 0u)
-                        reach |= dep_arr[k];
+                        reach |= grp_dep[k];
                 }
                 if (reach == prev)
                     break;
             }
-            if ((reach & (1u << e)) != 0u)
+            if ((reach & (1u << ge)) != 0u)
                 continue;
-            dep_arr[e] |= (1u << r);
+            dep_arr[e]  |= (1u << r);
+            grp_dep[ge] |= (1u << gr);
             added++;
         }
     }
     return added;
 }
 
-/* Stable Kahn topological sort enforcing single-pass forward-scan invariant (bit b < i).
+/* Stable super-node Kahn topological sort enforcing BOTH single-pass forward-scan invariant
+ * (bit b < i) AND strict contiguity/order of coupled hardware stage chains.
  * Returns: 0 = cyclic/invalid, 1 = reordered, 2 = already strictly ordered. */
-static int dag_topo_order(uint32_t *dep_arr, uint32_t count,
-                          uint8_t out_new_to_old[S1_DAG_MAX_STAGES],
-                          uint8_t out_old_to_new[S1_DAG_MAX_STAGES]) {
-    if (!dep_arr || !out_new_to_old || !out_old_to_new ||
-        count < 1u || count > S1_DAG_MAX_STAGES)
+static __attribute__((noinline)) int dag_topo_order(uint32_t *dep_arr, uint32_t count,
+                                                    const uint8_t *grp_start, const uint8_t *grp_len,
+                                                    const uint32_t *grp_dep, uint32_t grp_cnt,
+                                                    uint8_t out_new_to_old[S1_DAG_MAX_STAGES],
+                                                    uint8_t out_old_to_new[S1_DAG_MAX_STAGES]) {
+    if (!dep_arr || !grp_start || !grp_len || !grp_dep || !out_new_to_old || !out_old_to_new ||
+        count < 1u || count > S1_DAG_MAX_STAGES || grp_cnt < 1u || grp_cnt > count)
         return 0;
 
     int already_ok = 1;
@@ -166,24 +188,36 @@ static int dag_topo_order(uint32_t *dep_arr, uint32_t count,
         return 2;
     }
 
-    uint32_t valid_mask = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
-    uint32_t placed = 0u;
-    for (uint32_t new_i = 0u; new_i < count; ++new_i) {
+    uint32_t valid_grp  = (grp_cnt == 32u) ? 0xFFFFFFFFu : ((1u << grp_cnt) - 1u);
+    uint32_t valid_mask = (count == 32u)   ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    uint32_t placed_grp = 0u;
+    uint32_t out_pos    = 0u;
+    for (uint32_t step = 0u; step < grp_cnt; ++step) {
         int32_t pick = -1;
-        for (uint32_t u = 0u; u < count; ++u) {
-            if ((placed & (1u << u)) != 0u)
+        for (uint32_t g = 0u; g < grp_cnt; ++g) {
+            if ((placed_grp & (1u << g)) != 0u)
                 continue;
-            if (((dep_arr[u] & valid_mask) & ~placed) == 0u) {
-                pick = (int32_t)u;
+            if (((grp_dep[g] & valid_grp) & ~placed_grp) == 0u) {
+                pick = (int32_t)g;
                 break;
             }
         }
         if (pick < 0)
             return 0;
-        out_new_to_old[new_i] = (uint8_t)pick;
-        out_old_to_new[pick]  = (uint8_t)new_i;
-        placed |= (1u << (uint32_t)pick);
+        uint32_t gs = grp_start[pick];
+        uint32_t gl = grp_len[pick];
+        for (uint32_t k = 0u; k < gl; ++k) {
+            uint32_t u = gs + k;
+            if (out_pos >= count || u >= count)
+                return 0;
+            out_new_to_old[out_pos] = (uint8_t)u;
+            out_old_to_new[u]       = (uint8_t)out_pos;
+            out_pos++;
+        }
+        placed_grp |= (1u << (uint32_t)pick);
     }
+    if (out_pos != count)
+        return 0;
 
     uint32_t new_dep[S1_DAG_MAX_STAGES];
     for (uint32_t new_i = 0u; new_i < count; ++new_i) {
@@ -193,6 +227,9 @@ static int dag_topo_order(uint32_t *dep_arr, uint32_t count,
             if ((old_m & (1u << b)) != 0u)
                 remapped |= (1u << out_old_to_new[b]);
         }
+        uint32_t allowed = (new_i == 0u) ? 0u : ((1u << new_i) - 1u);
+        if ((remapped & ~allowed) != 0u)
+            return 0; /* Defensive: never emit a non-forward dependency */
         new_dep[new_i] = remapped;
     }
     for (uint32_t i = 0u; i < count; ++i)
@@ -223,12 +260,19 @@ static uint32_t dag_serialize_cdu(void *ctx, uint32_t *out_count) {
     uint8_t  kind_arr[S1_DAG_MAX_STAGES];
     uint32_t y_arr[S1_DAG_MAX_STAGES];
     uint32_t dep_arr[S1_DAG_MAX_STAGES];
+    uint32_t coupled_mask = 0u; /* bit k set => stages (k, k+1) MUST remain contiguous! */
 
     for (uint32_t i = 0u; i < count; ++i) {
         const uint8_t *st = stages + i * S1_DAG_STAGE_STRIDE;
+        uint32_t trig = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_TRIG);
         dep_arr[i] = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_DEP);
         uint32_t k = *(const uint32_t *)(const void *)(st + S1_DAG_OFF_KIND);
         kind_arr[i] = (k <= 255u) ? (uint8_t)k : 0xFFu;
+        if (i > 0u && (trig == 2u || trig == 3u))
+            coupled_mask |= (1u << (i - 1u));
+        if (k == 1u && i + 1u < count &&
+            *(const uint32_t *)(const void *)(st + S1_DAG_OFF_RSZ_PAIR) != 0u)
+            coupled_mask |= (1u << i);
         uint32_t y = 0u;
         if (k == 1u || k == 4u || k == 5u) {
 #ifdef S1_HOST_TEST
@@ -246,13 +290,42 @@ static uint32_t dag_serialize_cdu(void *ctx, uint32_t *out_count) {
         y_arr[i] = y;
     }
 
-    uint32_t added = dag_add_edges(dep_arr, kind_arr, y_arr, count);
+    /* Partition 0..count-1 into contiguous atomic super-nodes */
+    uint8_t  stage_grp[S1_DAG_MAX_STAGES];
+    uint8_t  grp_start[S1_DAG_MAX_STAGES];
+    uint8_t  grp_len[S1_DAG_MAX_STAGES];
+    uint32_t grp_dep[S1_DAG_MAX_STAGES];
+    uint32_t grp_cnt = 0u;
+    for (uint32_t i = 0u; i < count; ) {
+        uint32_t s = i;
+        while (i + 1u < count && (coupled_mask & (1u << i)) != 0u)
+            i++;
+        uint32_t len = (i - s) + 1u;
+        grp_start[grp_cnt] = (uint8_t)s;
+        grp_len[grp_cnt]   = (uint8_t)len;
+        grp_dep[grp_cnt]   = 0u;
+        for (uint32_t u = s; u < s + len; ++u)
+            stage_grp[u] = (uint8_t)grp_cnt;
+        grp_cnt++;
+        i++;
+    }
+    for (uint32_t u = 0u; u < count; ++u) {
+        uint32_t gu = stage_grp[u];
+        uint32_t dm = dep_arr[u];
+        for (uint32_t b = 0u; b < count; ++b) {
+            if ((dm & (1u << b)) != 0u && stage_grp[b] != gu)
+                grp_dep[gu] |= (1u << stage_grp[b]);
+        }
+    }
+
+    uint32_t added = dag_add_edges(dep_arr, kind_arr, y_arr, stage_grp, grp_dep, grp_cnt, count);
     if (added == 0u)
         return 0u;
 
     uint8_t new_to_old[S1_DAG_MAX_STAGES];
     uint8_t old_to_new[S1_DAG_MAX_STAGES];
-    int ord = dag_topo_order(dep_arr, count, new_to_old, old_to_new);
+    int ord = dag_topo_order(dep_arr, count, grp_start, grp_len, grp_dep, grp_cnt,
+                             new_to_old, old_to_new);
     if (ord == 0)
         return 0u;
 
@@ -861,6 +934,9 @@ typedef struct {
 static S1PhotoSlot       s_slots[S1_PHOTO_MAX_EFFECTS];
 static volatile uint32_t s_active_count   = 0u;
 static volatile uint32_t s_dag_refcount   = 0u;
+static volatile uint32_t s_eff_min_w      = 1024u;
+static volatile uint32_t s_eff_min_h      = 512u;
+static volatile uint32_t s_eff_any_nv12   = 0u;
 static volatile uint32_t s_cdu_calls      = 0u;
 static volatile uint32_t s_bakes_run      = 0u;
 static volatile uint32_t s_dag_ser_hits   = 0u;
@@ -898,14 +974,23 @@ static S1CduPlan         s_cdu_plan;
 static S1PhotoPass       s_pass;
 
 static void recalc_counts_locked(void) {
-    uint32_t act = 0u, dag = 0u;
+    uint32_t act = 0u, dag = 0u, min_w = 0xFFFFu, min_h = 0xFFFFu, any_nv12 = 0u;
     for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
         if (!s_slots[i].used || !s_slots[i].active || !s_slots[i].spec.process)
             continue;
         act++;
+        uint32_t mw = s_slots[i].spec.min_w ? (uint32_t)s_slots[i].spec.min_w : 1024u;
+        uint32_t mh = s_slots[i].spec.min_h ? (uint32_t)s_slots[i].spec.min_h : 512u;
+        if (mw < min_w) min_w = mw;
+        if (mh < min_h) min_h = mh;
+        if ((s_slots[i].spec.flags & S1_PHOTO_FLAG_NV12) != 0u) any_nv12 = 1u;
         if ((s_slots[i].spec.flags & S1_PHOTO_FLAG_NO_DAG_SERIAL) == 0u)
             dag++;
     }
+    s_eff_min_w    = act ? min_w : 1024u;
+    s_eff_min_h    = act ? min_h : 512u;
+    s_eff_any_nv12 = any_nv12;
+    photo_dmb();
     s_active_count = act;
     s_dag_refcount = dag;
     photo_dmb();
@@ -915,6 +1000,21 @@ static void photo_dispatch_cdu(void *param) {
     s_cdu_calls++;
     if (!param || s_active_count == 0u)
         return;
+
+    /* Lock-free fast-filter BEFORE s_cdu_lock:
+     * CH1 160x120 EXIF thumbnails & small/unsupported passes MUST return immediately
+     * without waiting behind CH0's 24MP Main JPEG bake (prevents .RW2 writer timeout
+     * / 0-byte .RW2 corruption during burst shooting!). */
+    {
+        const uint8_t *rp = (const uint8_t *)param;
+        uint32_t rw      = photo_rd_u32le(rp + 0x20u);
+        uint32_t rh      = photo_rd_u32le(rp + 0x24u);
+        uint32_t rpacked = photo_rd_u32le(rp + 0x3Cu);
+        uint32_t rfmt48  = photo_rd_u32le(rp + 0x48u);
+        if (rpacked != 0u || rw < s_eff_min_w || rh < s_eff_min_h ||
+            (rfmt48 == 0u && s_eff_any_nv12 == 0u))
+            return;
+    }
 
     cdu_lock_acquire(&s_cdu_lock);
 
@@ -1121,6 +1221,9 @@ int s1_photo_init(void) {
     s_cdu_lock.now  = 0u;
     s_active_count  = 0u;
     s_dag_refcount  = 0u;
+    s_eff_min_w     = 1024u;
+    s_eff_min_h     = 512u;
+    s_eff_any_nv12  = 0u;
     s_cdu_calls     = 0u;
     s_bakes_run     = 0u;
     s_dag_ser_hits  = 0u;
@@ -1248,12 +1351,33 @@ void s1_photo_test_dispatch_cdu(void *param) {
 
 uint32_t s1_photo_test_dag_add_edges(uint32_t *dep_arr, const uint8_t *kind_arr,
                                      const uint32_t *y_arr, uint32_t count) {
-    return dag_add_edges(dep_arr, kind_arr, y_arr, count);
+    if (!dep_arr || count < 2u || count > S1_DAG_MAX_STAGES)
+        return 0u;
+    uint8_t  stage_grp[S1_DAG_MAX_STAGES];
+    uint32_t grp_dep[S1_DAG_MAX_STAGES];
+    uint32_t valid = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    for (uint32_t i = 0u; i < count; ++i) {
+        stage_grp[i] = (uint8_t)i;
+        grp_dep[i]   = dep_arr[i] & valid;
+    }
+    return dag_add_edges(dep_arr, kind_arr, y_arr, stage_grp, grp_dep, count, count);
 }
 
 int s1_photo_test_dag_topo_order(uint32_t *dep_arr, uint32_t count,
                                  uint8_t out_new_to_old[32], uint8_t out_old_to_new[32]) {
-    return dag_topo_order(dep_arr, count, out_new_to_old, out_old_to_new);
+    if (!dep_arr || count < 1u || count > S1_DAG_MAX_STAGES)
+        return 0;
+    uint8_t  grp_start[S1_DAG_MAX_STAGES];
+    uint8_t  grp_len[S1_DAG_MAX_STAGES];
+    uint32_t grp_dep[S1_DAG_MAX_STAGES];
+    uint32_t valid = (count == 32u) ? 0xFFFFFFFFu : ((1u << count) - 1u);
+    for (uint32_t i = 0u; i < count; ++i) {
+        grp_start[i] = (uint8_t)i;
+        grp_len[i]   = 1u;
+        grp_dep[i]   = dep_arr[i] & valid;
+    }
+    return dag_topo_order(dep_arr, count, grp_start, grp_len, grp_dep, count,
+                          out_new_to_old, out_old_to_new);
 }
 
 uint32_t s1_photo_test_dag_serialize(void *ctx, uint32_t *out_count) {

@@ -111,6 +111,7 @@ static uint32_t        s_comp_grid     = 17u;
 static uint8_t         s_comp_ready    = 0u;
 static uint8_t         s_comp_is_mono  = 0u;
 static uint8_t         s_beef_ready    = 0u;
+static int32_t         s_last_apply_rc = 0;
 static char            s_loaded_l1[64];
 static char            s_loaded_l2[64];
 
@@ -403,7 +404,8 @@ static void lut_scan_catalog(void) {
     uint32_t man_b = s_cat_cnt - man_a;
     uint32_t dir_start = s_cat_cnt;
 
-    /* Layer 2: Native directory enumeration (zero-config 8.3 .CUB/.VLT/.S1L on exFAT, all names on FAT32) */
+    /* Layer 2: Native directory enumeration (zero-config 8.3 .CUB/.VLT/.S1L on exFAT, all names on FAT32).
+     * Only probe real DC-S1 card slots A: (CFexpress) and B: (SD) — NEVER probe internal drive C:! */
     ScanCtx sc0 = { 0u };
     s_scan_rc_a = s_api->fs_dir_list("A:\\LUT", on_dir_entry, &sc0);
     uint32_t dir_a = s_cat_cnt - dir_start;
@@ -412,9 +414,8 @@ static void lut_scan_catalog(void) {
     s_scan_rc_b = s_api->fs_dir_list("B:\\LUT", on_dir_entry, &sc1);
     uint32_t dir_b = s_cat_cnt - dir_start - dir_a;
 
-    ScanCtx sc2 = { 2u };
-    s_scan_rc_c = s_api->fs_dir_list("C:\\LUT", on_dir_entry, &sc2);
-    s_cat_cnt_c = s_cat_cnt - dir_start - dir_a - dir_b;
+    s_scan_rc_c = -1;
+    s_cat_cnt_c = 0u;
 
     s_cat_cnt_a = man_a + dir_a;
     s_cat_cnt_b = man_b + dir_b;
@@ -597,6 +598,7 @@ static void lut_apply_all(int allow_style_switch) {
     s_reconfig_busy = 1u;
 #endif
 
+    s_last_apply_rc = 0;
     lut_ensure_catalog();
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
@@ -632,18 +634,21 @@ static void lut_apply_all(int allow_style_switch) {
         rc1 = lut_ensure_slot_loaded(l1, s_loaded_l1, s_mem->lut1_raw, &s_lut1_grid);
     else { s_loaded_l1[0] = '\0'; s_lut1_grid = 0u; }
 
-    if (l2[0] != '\0' && s2 > 0)
+    if (rc1 != LUT_ERR_NO_CACHE && l2[0] != '\0' && s2 > 0)
         rc2 = lut_ensure_slot_loaded(l2, s_loaded_l2, s_mem->lut2_raw, &s_lut2_grid);
-    else { s_loaded_l2[0] = '\0'; s_lut2_grid = 0u; }
+    else if (l2[0] == '\0' || s2 <= 0) { s_loaded_l2[0] = '\0'; s_lut2_grid = 0u; }
 
     /* Refuse live preview & SOOC whenever any active LUT lacks a prebuilt high-speed cache! */
     if (rc1 == LUT_ERR_NO_CACHE || rc2 == LUT_ERR_NO_CACHE) {
+        s_last_apply_rc = LUT_ERR_NO_CACHE;
         s_comp_ready = 0u;
         s_beef_ready = 0u;
         sync_photo_active(0);
         s1_lv_avio_sync(&s_lv, 0);
         goto out_unlock;
     }
+    if (rc1 != 0 || rc2 != 0)
+        s_last_apply_rc = (rc1 != 0) ? rc1 : rc2;
 
     const uint32_t *p1 = (s_lut1_grid != 0u && s1 > 0) ? s_mem->lut1_raw : 0;
     const uint32_t *p2 = (s_lut2_grid != 0u && s2 > 0) ? s_mem->lut2_raw : 0;
@@ -1393,11 +1398,29 @@ static int act_build_lut_cache(void *ctx) {
 
 static int act_rescan_luts(void *ctx) {
     (void)ctx;
+    if (!s_api) return -1;
+#ifndef S1_HOST_TEST
+    if (__sync_lock_test_and_set(&s_reconfig_busy, 1u) != 0u)
+        return -1;
+#else
+    if (s_reconfig_busy != 0u)
+        return -1;
+    s_reconfig_busy = 1u;
+#endif
+    /* Drain any active CDU bake BEFORE lut_scan_manifest() reuses s_mem->lut1_raw & catalog[]! */
+    s_comp_ready = 0u;
+    sync_photo_active(0);
     s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
     s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
     lut_scan_catalog();
+#ifndef S1_HOST_TEST
+    __sync_lock_release(&s_reconfig_busy);
+#else
+    s_reconfig_busy = 0u;
+#endif
     lut_apply_all(0);
-    if (s_api && s_api->ui_show_toast)
+    /* Preserve any LUT_ERR_NO_CACHE / read-error toast emitted by lut_apply_all(0)! */
+    if (s_last_apply_rc == 0 && s_api->ui_show_toast)
         s_api->ui_show_toast(s_cat_cnt > 0u ? "已刷新 LUT 列表|LUTs Refreshed" : "LUT 目录无可用文件|No LUTs Found",
                              s_cat_cnt > 0u ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return 0;
@@ -1433,6 +1456,8 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
         p = append_str(buf, p, cap, s_scan_rc_c < 0 ? "-" : "+");
         (void)append_str(buf, p, cap, ")");
     } else if (s_enabled && s_comp_ready) {
+        if (s_smp.state == 0u)
+            s1_smp_pool_warmup(&s_smp);
         p = append_str(buf, p, cap, " ");
         p = append_u32(buf, p, cap, s_comp_grid);
         p = append_str(buf, p, cap, "^3");
@@ -1466,7 +1491,26 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
         }
         p = append_str(buf, p, cap, " ");
         p = append_u32(buf, p, cap, (uint32_t)(1u + s_smp.workers));
-        (void)append_str(buf, p, cap, "C");
+        p = append_str(buf, p, cap, "C");
+        if (s_smp.workers == 0u && s_smp.fail_code != 0u && p + 2u < cap) {
+            buf[p++] = ':';
+            buf[p++] = (char)s_smp.fail_code;
+            buf[p]   = '\0';
+        }
+#ifndef S1_HOST_TEST
+        if (s_api && s_api->heap_get_stats) {
+            S1HeapStats hst;
+            s_api->heap_get_stats(&hst);
+            if (hst.pool_base >= 0x16100000u)
+                (void)append_str(buf, p, cap, "U");
+        }
+#endif
+    } else if (s_enabled && s_last_apply_rc == LUT_ERR_NO_CACHE && s_lut_parse_scratch.last_cache_rc != 0) {
+        p = append_str(buf, p, cap, " NOCACHE(");
+        int32_t cr = s_lut_parse_scratch.last_cache_rc;
+        if (cr < 0) { p = append_str(buf, p, cap, "-"); cr = -cr; }
+        p = append_u32(buf, p, cap, (uint32_t)cr);
+        (void)append_str(buf, p, cap, ")");
     } else {
         (void)append_str(buf, p, cap, " BYPASS");
     }
