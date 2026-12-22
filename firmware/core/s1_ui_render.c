@@ -75,6 +75,7 @@ extern void        s1_ui_close(void);
 #define VG_PATH_DATATYPE_S_16  1u
 
 #define F32_0_0                0x00000000u
+#define F32_0_5                0x3F000000u
 #define F32_1_0                0x3F800000u
 #define F32_NEG_1_0            0xBF800000u
 #define F32_2_0                0x40000000u
@@ -144,6 +145,7 @@ static volatile int32_t  s_last_surf_w = 0;
 static volatile int32_t  s_last_surf_h = 0;
 static volatile int32_t  s_last_vp_w = 0;
 static volatile int32_t  s_last_vp_h = 0;
+static uint8_t           s_evf_half_y = 0u; /* 1 = EVF 120fps 1600x600 half-height anamorphic scanout */
 
 static fn_u32_uu s_next_swap_main = 0;
 static fn_u32_uu s_next_swap_alt = 0;
@@ -251,8 +253,22 @@ static void set_paint_rgba(uint32_t paint, uint32_t rgba) {
     FW_VG_SET_PARAM_FV(paint, VG_PAINT_COLOR, 4, fv);
 }
 
+/* Base OpenVG PATH_U2S transform:
+ *   - Normal (LCD 1024x682, EVF 60fps 1600x1200, HDMI): Identity.
+ *   - EVF 120fps (1600x600 active top half of 1600x1200 surface, 2x HW vertical stretch):
+ *       y_out = surf_h/2 + 0.5 * y_in -> maps logical top-down y in [0..1200] (y_in = 1200 - y)
+ *       directly onto OpenVG framebuffer rows [600..1200], restoring exact 1:1 full-screen 4:3! */
+static void load_base_path_matrix(int32_t surf_h) {
+    FW_VG_LOAD_ID();
+    if (s_evf_half_y) {
+        FW_VG_TRANSLATE(F32_0_0, i32_to_f32(surf_h / 2));
+        FW_VG_SCALE(F32_1_0, F32_0_5);
+    }
+}
+
 static void draw_rect(int32_t surf_h, int32_t x, int32_t y, int32_t w, int32_t h, uint32_t rgba, uint32_t mode) {
     if (w <= 0 || h <= 0) return;
+    if (s_evf_half_y && h == 1) h = 2; /* Keep 1px hairlines crisp (1 full FB row) under 0.5x Y scale */
     set_paint_rgba((mode == VG_STROKE_PATH) ? s_paint_stroke : s_paint_fill, rgba);
     int16_t x0 = (int16_t)x, x1 = (int16_t)(x + w);
     int16_t y0 = (int16_t)(surf_h - y - h), y1 = (int16_t)(surf_h - y);
@@ -352,12 +368,12 @@ static void draw_text_ex(int32_t surf_h, int32_t x, int32_t y_pos, uint8_t sz,
     uint32_t path = centered ? FW_TXT_CREATE_CTR(desc, txt) : FW_TXT_CREATE_LEFT(desc, txt);
     if (!path) return;
     FW_VG_SETI(VG_MATRIX_MODE, (int32_t)VG_MATRIX_PATH_U2S);
-    FW_VG_LOAD_ID();
+    load_base_path_matrix(surf_h);
     FW_VG_TRANSLATE(i32_to_f32(x), i32_to_f32(surf_h - y_pos));
     FW_VG_SCALE(F32_1_0, F32_NEG_1_0);
     (void)FW_TXT_DRAW(desc, path, rgba);
     FW_TXT_RELEASE(path);
-    FW_VG_LOAD_ID();
+    load_base_path_matrix(surf_h);
     FW_VG_SET_PAINT(s_paint_fill, VG_FILL_PATH);
     FW_VG_SET_PAINT(s_paint_stroke, VG_STROKE_PATH);
 }
@@ -429,11 +445,13 @@ static void draw_brand_mark_centered(int32_t surf_h, int32_t box_x, int32_t box_
 }
 
 static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
-    /* Opaque clear strictly inside active LCD/EVF viewport (OpenVG Y=0 is bottom!) */
+    /* Opaque clear strictly inside active raw framebuffer viewport (OpenVG Y=0 is bottom!).
+     * On EVF 120fps (s_evf_half_y=1), logical vp_h=1200 maps onto top 600 framebuffer rows. */
     uint32_t clr[4];
+    int32_t clr_h = s_evf_half_y ? (vp_h / 2) : vp_h;
     rgba8_to_f32v(COL_BG_DARK, clr);
     FW_VG_SETFV(VG_CLEAR_COLOR, 4, clr);
-    FW_VG_CLEAR(0, surf_h - vp_h, vp_w, vp_h);
+    FW_VG_CLEAR(0, surf_h - clr_h, vp_w, clr_h);
 
     int hi = (vp_h >= 900);
     /* Full-bleed edge-to-edge layout: zero wasted outer border margin */
@@ -1156,41 +1174,73 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     FW_VG_SET_PAINT(s_paint_fill, VG_FILL_PATH);
     FW_VG_SET_PAINT(s_paint_stroke, VG_STROKE_PATH);
 
-    /* Query official Panasonic PB1 live viewport table (0x00F6E700 / 0x00F6EBCC):
-     *   mode 0 (Rear LCD) -> 1024x682 at top-left (0,0) of 1600x1200 EGL surface
-     *   mode 1 (OLED EVF) -> 1600x1200 full 4:3
-     *   HDMI / other      -> full eglQuerySurface dimensions (clamped safely) */
+    /* Resolve active LCD / EVF 60fps / EVF 120fps / HDMI viewport from PB1 primary GUI OSD
+     * descriptors (0x049363A0[0..1], exact EGLSurface match) + active output mode (0x047952D4):
+     *   mode 0  (Rear LCD)   -> 1024x682  at top-left of 1600x1200 surface (scale_y = 1.0)
+     *   mode 1  (EVF 60fps)  -> 1600x1200 full 4:3                        (scale_y = 1.0)
+     *   mode 12 (EVF 120fps) -> 1600x600  raw band (scale_y = 0.5 -> logical 1600x1200!)
+     *   HDMI / other         -> exact desc win_w x win_h or eglQuerySurface dimensions */
     int32_t vp_w = surf_w;
     int32_t vp_h = surf_h;
-    if (surf_w == 1600 && surf_h == 1200) {
-        if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
-            uint32_t dmode = *(const volatile uint32_t *)(uintptr_t)S1_PB1_DISP_MODE_VA;
-            if (dmode <= 1u) {
-                const volatile uint32_t *ent =
-                    (const volatile uint32_t *)(uintptr_t)(S1_PB1_DISP_TBL_VA + dmode * 20u);
-                int32_t tw = (int32_t)ent[1];
-                int32_t th = (int32_t)ent[2];
-                if (tw >= 320 && tw <= surf_w && th >= 240 && th <= surf_h) {
-                    vp_w = tw;
-                    vp_h = th;
-                } else {
-                    vp_w = (dmode == 0u) ? 1024 : 1600;
-                    vp_h = (dmode == 0u) ? 682  : 1200;
+    uint8_t half_y = 0u;
+    int matched_desc = 0;
+
+    if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
+        for (uint32_t k = 0u; k < 2u; ++k) {
+            const volatile uint32_t *desc =
+                (const volatile uint32_t *)(uintptr_t)(S1_PB1_OSD_DESC_VA + k * S1_PB1_OSD_DESC_STRIDE);
+            uint32_t srec_va = desc[0x2Cu / 4u];
+            if (srec_va >= 0x04790000u && srec_va < 0x05000000u && (srec_va & 3u) == 0u) {
+                uint32_t rec_surf = *(const volatile uint32_t *)(uintptr_t)(srec_va + 4u);
+                if (rec_surf == surf) {
+                    int32_t  dw  = (int32_t)desc[0x18u / 4u];
+                    int32_t  dh  = (int32_t)desc[0x1Cu / 4u];
+                    uint32_t psy = desc[0x0Cu / 4u];
+                    if (dw >= 320 && dw <= surf_w && dh >= 240 && dh <= surf_h) {
+                        vp_w = dw;
+                        vp_h = dh;
+                        if (psy == F32_0_5 && dh * 2 <= surf_h) {
+                            half_y = 1u;
+                            vp_h   = dh * 2;
+                        }
+                        matched_desc = 1;
+                    }
+                    break;
                 }
-            } else {
-                vp_w = 1024;
-                vp_h = 682;
             }
-        } else {
-            vp_w = 1024;
-            vp_h = 682;
         }
+        if (!matched_desc && surf_w == 1600 && surf_h == 1200) {
+            uint32_t gmode = *(const volatile uint32_t *)(uintptr_t)S1_PB1_GUI_OUT_MODE_VA;
+            if (gmode == 1u) {
+                vp_w = 1600; vp_h = 1200; half_y = 0u;
+            } else if (gmode == 12u) {
+                vp_w = 1600; vp_h = 1200; half_y = 1u;
+            } else if (gmode == 0u) {
+                vp_w = 1024; vp_h = 682;  half_y = 0u;
+            } else {
+                const volatile uint32_t *d0 = (const volatile uint32_t *)(uintptr_t)S1_PB1_OSD_DESC_VA;
+                int32_t  dw  = (int32_t)d0[0x18u / 4u];
+                int32_t  dh  = (int32_t)d0[0x1Cu / 4u];
+                uint32_t psy = d0[0x0Cu / 4u];
+                if (dw >= 320 && dw <= surf_w && dh >= 240 && dh <= surf_h) {
+                    vp_w = dw; vp_h = dh;
+                    if (psy == F32_0_5 && dh * 2 <= surf_h) { half_y = 1u; vp_h = dh * 2; }
+                } else {
+                    vp_w = 1024; vp_h = 682; half_y = 0u;
+                }
+            }
+        }
+    } else if (surf_w == 1600 && surf_h == 1200) {
+        vp_w = 1024;
+        vp_h = 682;
     } else if (surf_w == 1024 && surf_h == 768) {
         vp_w = 960;
         vp_h = 640;
     }
-    s_last_vp_w = vp_w;
-    s_last_vp_h = vp_h;
+    s_evf_half_y = half_y;
+    s_last_vp_w  = vp_w;
+    s_last_vp_h  = vp_h;
+    load_base_path_matrix(surf_h);
 
     if (s1_ui_get_progress(0)) {
         render_progress_modal(surf_h, vp_w, vp_h);

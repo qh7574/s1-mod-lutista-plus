@@ -97,6 +97,7 @@ static S1HookId        s_hid_lv_apply    = S1_HOOK_INVALID_ID;
 typedef void (*s1_ui_hb_fn)(void);
 static s1_ui_hb_fn     s_next_ui_hb      = 0;
 static S1HookId        s_hid_ui_hb       = S1_HOOK_INVALID_ID;
+static S1SchedId       s_sched_hb_id     = S1_SCHED_INVALID_ID;
 
 /* Zero-blocking debounced Live View switching (coalesces rapid wheel spins & slider drags!) */
 #define LUT_SWITCH_DEBOUNCE_MS    70u /* ~5.4 ticks @ 77.16 Hz */
@@ -797,8 +798,13 @@ static void lut_heartbeat_tick(void) {
     }
 }
 
+static void lut_sched_hb_cb(void *ctx) {
+    (void)ctx;
+    lut_heartbeat_tick();
+}
+
 static void hook_ui_heartbeat(void) {
-    /* Paint updated Float title / slider bar FIRST (zero perceived UI lag!), then service deferred load */
+    /* Legacy v2.2 fallback when Core v2.3 unified s1_sched is unavailable */
     if (s_next_ui_hb) s_next_ui_hb();
     lut_heartbeat_tick();
 }
@@ -1906,16 +1912,26 @@ int plugin_init(const S1SdkApi *api) {
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
 
-    /* Install verified %4 == 0 AVIO Live View 9^3 LUT & uiTSK heartbeat BL hooks */
+    /* Install verified %4 == 0 AVIO Live View 9^3 LUT BL hooks & uiTSK scheduler tick */
     s_defer_mode_en  = 0u;
     s_defer_apply    = 0u;
     s_defer_style    = 0u;
     s_defer_hb_ticks = 0u;
+    s_sched_hb_id    = S1_SCHED_INVALID_ID;
     if (api->hook_bl) {
         (void)api->hook_bl(S1_SITE_LV_STYLE_GATE, (void *)hook_lv_style_gate,
                            &s_hid_style_gate, (void **)&s_next_style_gate);
         (void)api->hook_bl(S1_SITE_LV_LUT_APPLY, (void *)hook_lv_lut_apply,
                            &s_hid_lv_apply, (void **)&s_next_lv_apply);
+    }
+    if (api->abi_minor >= 3u && api->sched_add_timer) {
+        s_sched_hb_id = api->sched_add_timer(0u, lut_sched_hb_cb, 0);
+        if (s_sched_hb_id != S1_SCHED_INVALID_ID) {
+#ifndef S1_HOST_TEST
+            s_defer_mode_en = 1u;
+#endif
+        }
+    } else if (api->hook_bl) {
         if (api->hook_bl(S1_SITE_UI_HEARTBEAT, (void *)hook_ui_heartbeat,
                          &s_hid_ui_hb, (void **)&s_next_ui_hb) == S1_HOOK_OK) {
 #ifndef S1_HOST_TEST

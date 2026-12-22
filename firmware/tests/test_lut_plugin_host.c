@@ -123,7 +123,7 @@ static S1SdkApi build_host_api(void) {
     S1SdkApi api;
     memset(&api, 0, sizeof(api));
     api.abi_major          = 2u;
-    api.abi_minor          = 2u;
+    api.abi_minor          = 3u;
     api.struct_size        = (uint32_t)sizeof(api);
     api.hook_bl            = s1_hook_bl;
     api.dcache_clean       = host_noop_cache;
@@ -173,6 +173,10 @@ static S1SdkApi build_host_api(void) {
     api.photo_get_stats    = s1_photo_get_stats;
     api.yield_ms           = s1_photo_yield_ms;
     api.ui_set_progress    = s1_ui_set_progress;
+    api.deinit_register    = s1_deinit_register;
+    api.sched_add_timer    = s1_sched_add_timer;
+    api.sched_del_timer    = s1_sched_del_timer;
+    api.sched_post_deferred = s1_sched_post_deferred;
     return api;
 }
 
@@ -280,6 +284,8 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     g_kv_a_len = 0u; g_kv_b_len = 0u;
 
     s1_hook_init(0);
+    s1_deinit_init();
+    assert(s1_sched_init() == 0);
     s1_heap_init();
     s1_photo_test_reset();
     s1_kv_host_set_io(kv_rd, kv_wr);
@@ -1284,6 +1290,8 @@ static void test_zero_blocking_live_switch(const char *sample_sd_root) {
     g_kv_a_len = 0u; g_kv_b_len = 0u;
 
     s1_hook_init(0);
+    s1_deinit_init();
+    assert(s1_sched_init() == 0);
     s1_heap_init();
     s1_photo_test_reset();
     s1_kv_host_set_io(kv_rd, kv_wr);
@@ -1358,8 +1366,9 @@ static void test_zero_blocking_live_switch(const char *sample_sd_root) {
     s_host_bake_tick_ms = 5090u; lut_heartbeat_tick(); /* 55 ms < 70 ms */
     assert(s_defer_apply == 1u && g_vfs_open_s1l == 0u);
 
-    /* Finger pauses >= 70 ms -> single heartbeat applies ONLY the final LUT (VLOG709.CUB)! */
-    s_host_bake_tick_ms = 5105u; lut_heartbeat_tick(); /* 70 ms >= 70 ms */
+    /* Finger pauses >= 70 ms -> Core s1_sched tick applies ONLY the final LUT (VLOG709.CUB)! */
+    assert(s_sched_hb_id != S1_SCHED_INVALID_ID);
+    s_host_bake_tick_ms = 5105u; s1_sched_host_tick(5105u); /* 70 ms >= 70 ms via Core v2.3 scheduler! */
     assert(s_defer_apply == 0u);
     assert(g_vfs_open_src_cube == 0u && g_vfs_open_s1l == 1u);
     assert(s_comp_ready == 1u && s_beef_ready == 1u);

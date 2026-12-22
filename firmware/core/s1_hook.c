@@ -126,6 +126,17 @@ static int addr_is_protected(uint32_t addr, uint32_t len) {
 #endif
     }
 
+    /* Permit 07_postboot3 code (0x013F0020..0x01890300, strictly before s1_heap @ 0x018B0000)
+     * ONLY if both "LOAD" header and .data VMA sentinel are live! */
+    if (addr >= 0x013F0020u && end <= S1_PB3_CODE_END) {
+#ifdef S1_HOST_TEST
+        return 0;
+#else
+        return (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB3_BASE != S1_DOMAIN_PB3_MAGIC ||
+                *(const volatile uint32_t *)(uintptr_t)S1_PB3_DATA_VMA_CHECK != S1_PB3_DATA_VMA_MAGIC);
+#endif
+    }
+
     /* Block vectors, early boot, live EEPROM RAM (0x00130000..0x001D0000),
      * and .data LMA + tail cave (>= 0x00DB5000). */
     if (addr < 0x001D0000u || end > 0x00DB5000u) return 1;
@@ -219,6 +230,27 @@ static int thumb32_is_reloc_safe(uint16_t hw1, uint16_t hw2) {
     if ((hw1 & 0xFE0Fu) == 0xEA0Fu && (hw1 & 0xFFC0u) != 0xEA40u) return 0;
     if ((hw1 & 0xFBEFu) == 0xF10Fu || (hw1 & 0xFBEFu) == 0xF1AFu) return 0;
     if ((hw1 & 0xFFE0u) == 0xEA40u && (hw2 & 0x000Fu) == 0x000Fu) return 0;
+    return 1;
+}
+
+/* Verify a 16-bit Thumb-1 instruction can be safely relocated to a trampoline:
+ * rejects all PC-relative loads/ADR, branches, BX/BLX, CBZ/CBNZ, IT, BKPT, POP {pc},
+ * and high-register ADD/CMP/MOV referencing PC (r15). */
+static int thumb16_is_reloc_safe(uint16_t hw) {
+    if (is_thumb32_first_hw(hw)) return 0;
+    if ((hw & 0xF800u) == 0x4800u) return 0; /* LDR Rt, [PC, #imm] */
+    if ((hw & 0xF800u) == 0xA000u) return 0; /* ADR Rd, label */
+    if ((hw & 0xFC00u) == 0x4400u) {
+        if ((hw & 0xFF00u) == 0x4700u) return 0; /* BX / BLX */
+        uint32_t rm = (hw >> 3) & 0xFu;
+        uint32_t rd = (hw & 7u) | ((hw >> 4) & 8u);
+        if (rm == 15u || rd == 15u) return 0;    /* High-reg op touching PC */
+    }
+    if ((hw & 0xF500u) == 0xB100u) return 0; /* CBZ / CBNZ */
+    if ((hw & 0xFF00u) == 0xBD00u) return 0; /* POP {..., pc} */
+    if ((hw & 0xFF00u) == 0xBE00u) return 0; /* BKPT */
+    if ((hw & 0xFF00u) == 0xBF00u && (hw & 0x000Fu) != 0u) return 0; /* IT block */
+    if ((hw & 0xF000u) >= 0xD000u) return 0; /* B<cc>, UDF, SVC, B, Thumb-32 */
     return 1;
 }
 #endif
@@ -458,7 +490,10 @@ static int hook_inline_unlocked(uint32_t func_addr, void *replacement, S1HookId 
     uint32_t orig_w = *(const volatile uint32_t *)(uintptr_t)target;
     uint16_t hw1 = (uint16_t)(orig_w & 0xFFFFu);
     uint16_t hw2 = (uint16_t)(orig_w >> 16);
-    if (!is_thumb32_first_hw(hw1) || !thumb32_is_reloc_safe(hw1, hw2))
+    int safe = is_thumb32_first_hw(hw1)
+                   ? thumb32_is_reloc_safe(hw1, hw2)
+                   : (thumb16_is_reloc_safe(hw1) && thumb16_is_reloc_safe(hw2));
+    if (!safe)
         return S1_HOOK_ERR_UNSAFE_PROLOGUE;
 
     int16_t tidx = -1;
@@ -536,8 +571,15 @@ static int hook_remove_unlocked(S1HookId id) {
     n->in_use = 0u;
     if (s->head_node < 0) {
 #ifndef S1_HOST_TEST
-        if (s->target_addr < 0x00F50000u ||
-            *(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
+        int domain_live = 0;
+        if (s->target_addr < 0x00F50000u) {
+            domain_live = 1;
+        } else if (s->target_addr < 0x013F0000u) {
+            domain_live = (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC);
+        } else {
+            domain_live = (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB3_BASE == S1_DOMAIN_PB3_MAGIC);
+        }
+        if (domain_live) {
             *(volatile uint32_t *)(uintptr_t)s->target_addr = s->orig_word;
             sync_code_va(s->target_addr, 4u);
         }

@@ -1,10 +1,10 @@
-/* Lutista+ (DC-S1 V2.40) Stage-2 Core & .S1P Plugin SDK ABI (v2.1).
+/* Lutista+ (DC-S1 V2.40) Stage-2 Core & .S1P Plugin SDK ABI (v2.3).
  *
- * 100% backward-compatible with v2.0 plugins (BACKUP.S1P, KEYMON.S1P, CHAIN.S1P):
- *   - All v2.0 S1SdkApi fields preserve their exact order & offsets.
- *   - v2.1 appends KV, Unified Key, and Lutista+ UI APIs at the tail.
- *   - Plugins using v2.1 APIs should check:
- *       api->abi_major == 2 && (api->abi_minor >= 1 || api->struct_size >= sizeof(S1SdkApi))
+ * 100% backward-compatible with v2.0/v2.1/v2.2 plugins:
+ *   - All v2.0/v2.1/v2.2 S1SdkApi fields preserve their exact order & offsets.
+ *   - v2.3 strictly tail-appends deinit_register + unified uiTSK s1_sched APIs.
+ *   - Plugins using v2.3 APIs should check:
+ *       api->abi_major == 2 && api->abi_minor >= 3
  */
 #ifndef S1_SDK_ABI_H
 #define S1_SDK_ABI_H
@@ -18,9 +18,10 @@
 #include "s1_heap_abi.h"
 #include "s1_style_abi.h"
 #include "s1_photo_abi.h"
+#include "s1_sched_abi.h"
 
 #define S1_SDK_ABI_MAJOR        2u
-#define S1_SDK_ABI_MINOR        2u
+#define S1_SDK_ABI_MINOR        3u
 
 #define S1_CORE_STATE_MAGIC     0x53433153u /* "S1CS" */
 #define S1_PLUGIN_HDR_MAGIC     0x4C503153u /* "S1PL" */
@@ -213,6 +214,12 @@ typedef struct S1SdkApi {
     void          (*yield_ms)(uint32_t ms);
     void          (*ui_set_progress)(int active, uint16_t cur, uint16_t total, uint8_t pct,
                                      const char *title, const char *detail);
+
+    /* --- v2.3 Unified uiTSK Scheduler & Lifecycle Deinit (strictly tail-appended) --- */
+    int           (*deinit_register)(s1_deinit_cb_fn cb, void *ctx);
+    S1SchedId     (*sched_add_timer)(uint32_t period_ms, s1_sched_cb_fn cb, void *ctx);
+    int           (*sched_del_timer)(S1SchedId id);
+    int           (*sched_post_deferred)(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx);
 } S1SdkApi;
 
 typedef int (*s1_plugin_init_fn)(const S1SdkApi *api);

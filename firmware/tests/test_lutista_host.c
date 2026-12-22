@@ -708,6 +708,97 @@ static void test_control_wheel_scrolling(void) {
     printf("[PASS] test_control_wheel_scrolling\n");
 }
 
+static uint32_t g_v23_tick_cnt = 0u;
+static uint32_t g_v23_per_cnt  = 0u;
+static uint32_t g_v23_job_cnt  = 0u;
+static uint32_t g_v23_repost_cnt = 0u;
+static int      g_v23_deinit_log[8];
+static uint32_t g_v23_deinit_n = 0u;
+
+static void v23_every_tick_cb(void *ctx) { (void)ctx; g_v23_tick_cnt++; }
+static void v23_periodic_cb(void *ctx)   { (void)ctx; g_v23_per_cnt++; }
+static void v23_oneshot_cb(void *ctx)    { (void)ctx; g_v23_job_cnt++; }
+static void v23_repost_cb(void *ctx) {
+    (void)ctx;
+    g_v23_repost_cnt++;
+    if (g_v23_repost_cnt == 1u)
+        assert(s1_sched_post_deferred(50u, v23_repost_cb, 0) == 0);
+}
+static void v23_deinit_cb(void *ctx, uint32_t reason) {
+    int tag = (int)(intptr_t)ctx;
+    g_v23_deinit_log[g_v23_deinit_n++] = tag * 10 + (int)reason;
+}
+static int v23_dummy_pb3_hook(void) { return 0; }
+
+static void test_v23_sched_deinit_and_pb3_hooks(void) {
+    s1_hook_init(0);
+    s1_deinit_init();
+    assert(s1_sched_init() == 0);
+
+    /* 1. 07_postboot3 hook domain allowed strictly in 0x013F0020..0x01890300,
+     *    and REJECTED at header (0x013F0000), .text end (0x01890300), and s1_heap (0x018B0000)! */
+    S1HookId hid = S1_HOOK_INVALID_ID;
+    void *nxt = (void *)v23_dummy_pb3_hook;
+    assert(s1_hook_inline(0x013F0000u, (void *)v23_dummy_pb3_hook, &hid, &nxt) == S1_HOOK_ERR_PROTECTED);
+    assert(s1_hook_inline(0x01890300u, (void *)v23_dummy_pb3_hook, &hid, &nxt) == S1_HOOK_ERR_PROTECTED);
+    assert(s1_hook_inline(0x018B0000u, (void *)v23_dummy_pb3_hook, &hid, &nxt) == S1_HOOK_ERR_PROTECTED);
+    assert(s1_hook_inline(0x013F78B0u, (void *)v23_dummy_pb3_hook, &hid, &nxt) == S1_HOOK_OK);
+    assert(s1_hook_remove(hid) == S1_HOOK_OK);
+
+    /* 2. Unified s1_sched timers (period=0 every-tick + periodic) & one-shot re-posting deferred jobs */
+    g_v23_tick_cnt = 0u; g_v23_per_cnt = 0u; g_v23_job_cnt = 0u; g_v23_repost_cnt = 0u;
+    s1_sched_set_loading_owner(0);
+    S1SchedId t0 = s1_sched_add_timer(0u, v23_every_tick_cb, 0);
+    s1_sched_set_loading_owner(1);
+    S1SchedId t1 = s1_sched_add_timer(100u, v23_periodic_cb, 0);
+    assert(t0 >= 0 && t1 >= 0 && s1_sched_host_active_timers() == 2u);
+    assert(s1_sched_post_deferred(50u, v23_oneshot_cb, 0) == 0);
+    assert(s1_sched_post_deferred(30u, v23_repost_cb, 0) == 0);
+    assert(s1_sched_host_pending_jobs() == 2u);
+
+    s1_sched_host_tick(20u);
+    assert(g_v23_tick_cnt == 1u && g_v23_per_cnt == 0u && g_v23_job_cnt == 0u && g_v23_repost_cnt == 0u);
+    s1_sched_host_tick(30u); /* repost_cb fires & schedules itself for 30+50=80ms */
+    assert(g_v23_tick_cnt == 2u && g_v23_repost_cnt == 1u && g_v23_job_cnt == 0u);
+    s1_sched_host_tick(50u);
+    assert(g_v23_tick_cnt == 3u && g_v23_job_cnt == 1u && g_v23_repost_cnt == 1u);
+    s1_sched_host_tick(80u);
+    assert(g_v23_tick_cnt == 4u && g_v23_repost_cnt == 2u && s1_sched_host_pending_jobs() == 0u);
+    s1_sched_host_tick(100u);
+    assert(g_v23_tick_cnt == 5u && g_v23_per_cnt == 1u);
+
+    /* Owner rollback removes ONLY slot 1 timers/jobs, preserving slot 0! */
+    assert(s1_sched_post_deferred(500u, v23_oneshot_cb, 0) == 0);
+    s1_sched_remove_owner(1);
+    assert(s1_sched_host_active_timers() == 1u && s1_sched_host_pending_jobs() == 0u);
+    assert(s1_sched_del_timer(t0) == 0 && s1_sched_host_active_timers() == 0u);
+
+    /* 3. Per-slot rollback & LIFO power-off deinit registry */
+    g_v23_deinit_n = 0u;
+    s1_deinit_set_loading_owner(0);
+    assert(s1_deinit_register(v23_deinit_cb, (void *)(intptr_t)1) >= 0);
+    s1_deinit_set_loading_owner(1);
+    assert(s1_deinit_register(v23_deinit_cb, (void *)(intptr_t)2) >= 0);
+    assert(s1_deinit_register(v23_deinit_cb, (void *)(intptr_t)3) >= 0);
+    s1_deinit_set_loading_owner(0);
+    assert(s1_deinit_register(v23_deinit_cb, (void *)(intptr_t)4) >= 0);
+    assert(s1_deinit_host_count() == 4u);
+
+    /* Rollback slot 1 runs (3, then 2) in LIFO order with S1_DEINIT_ROLLBACK (1) */
+    s1_deinit_run_owner(1, S1_DEINIT_ROLLBACK);
+    assert(g_v23_deinit_n == 2u && g_v23_deinit_log[0] == 31 && g_v23_deinit_log[1] == 21);
+    assert(s1_deinit_host_count() == 2u);
+
+    /* dram_sleep runs remaining (4, then 1) in LIFO order with S1_DEINIT_POWER_OFF (0) */
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(g_v23_deinit_n == 4u && g_v23_deinit_log[2] == 40 && g_v23_deinit_log[3] == 10);
+    assert(s1_deinit_host_count() == 0u);
+
+    s1_sched_shutdown();
+    assert(s1_sched_post_deferred(10u, v23_oneshot_cb, 0) == -1);
+    printf("[PASS] test_v23_sched_deinit_and_pb3_hooks\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_kv_ab_pingpong();
@@ -716,6 +807,7 @@ int main(void) {
     test_v22_heap_style_and_text_input();
     test_toast_wrap_and_touch_ui();
     test_control_wheel_scrolling();
+    test_v23_sched_deinit_and_pb3_hooks();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }

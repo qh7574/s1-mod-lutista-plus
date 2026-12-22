@@ -17,6 +17,7 @@
 #define S1_DOMAIN_PB3_MAGIC        0x44414F4Cu /* "LOAD" at 0x013F0000 once DMA completes */
 #define S1_PB3_DATA_VMA_CHECK      0x049E200Cu /* 4th word of 07_postboot3 .data after 0x002F19BC copy */
 #define S1_PB3_DATA_VMA_MAGIC      0x80801000u /* Non-zero sentinel proving .data LMA->VMA finished */
+#define S1_PB3_CODE_END            0x01890300u /* Strictly before 0x01890304 .text/.rodata end */
 #define S1_PB3_HEAP_BASE           0x018B0000u /* Strictly after 0x01890304 .text/.rodata (reclaimed LMA) */
 #define S1_PB3_HEAP_SIZE           0x00310000u /* 3.06 MiB contiguous RW RAM */
 
@@ -177,10 +178,46 @@
 #define S1_FW_VG_DRAW_PATH_DMP     0x0042CDA8u
 #define S1_FW_VG_CREATE_STD_IMG    0x0042CEB6u
 
-/* --- Native Official Panasonic Display Viewport Table (05_postboot1.bin @ 0x00F6E700/0x00F6EBCC) --- */
-#define S1_PB1_DISP_MODE_VA        0x04795E14u /* Active display mode: 0=LCD (1024x682), 1=EVF (1600x1200) */
-#define S1_PB1_DISP_TBL_VA         0x04960CB0u /* disp_tbl[2], 20B/entry: +0=id, +4=vp_w, +8=vp_h, +12=scale_f32 */
+/* --- Native Official Panasonic Display Viewport Table (05_postboot1.bin) --- */
+#define S1_PB1_DISP_MODE_VA        0x04795E14u /* Secondary PB1 display table mode (legacy) */
+#define S1_PB1_DISP_TBL_VA         0x04960CB0u /* Secondary disp_tbl[2] (legacy) */
 #define S1_FW_GET_DISP_RECT        0x00F6EBCCu /* void(uint32_t out[3]) -> {vp_w, vp_h, scale_f32} */
+/* Primary GUI OSD descriptors (0x00F65A10 / 0x00F65D48 / 0x00F66380 / 0x00F6AEAC verified!):
+ *   mode 0  (Rear LCD)   : 1600x1200 surf, win 1024x682,  phys_scale_y = 1.0f
+ *   mode 1  (EVF 60fps)  : 1600x1200 surf, win 1600x1200, phys_scale_y = 1.0f
+ *   mode 12 (EVF 120fps) : 1600x1200 surf, win 1600x600,  phys_scale_y = 0.5f (2x HW vertical stretch!)
+ *   mode 6/7..10 (HDMI)  : 1280x720 / 1920x1080 / 2048x1080, phys_scale_y = 1.0f */
+#define S1_PB1_GUI_OUT_MODE_VA     0x047952D4u /* Primary GUI active output mode enum (0=LCD, 1=EVF60, 12=EVF120) */
+#define S1_PB1_OSD_DESC_VA         0x049363A0u /* Primary OSD desc[2], stride 0x38: +0x0C=psy, +0x18=w, +0x1C=h, +0x2C=surf_rec* */
+#define S1_PB1_OSD_DESC_STRIDE     0x00000038u
+#define S1_PB1_VG_SCALE_Y_VA       0x04795AD8u /* Live VG phys_scale_y float32 written by 0x00F6AEAC (0x3F000000 = 0.5f) */
+
+/* --- Slot 2 (B:) SD Control via Linux CPU3 dfs IPC (03_program.bin + 30_rootfs1 sdd.ko/dfs) ---
+ * On DC-S1 V2.40, *(0x026D176C) == 0 routes BOTH A: (CFexpress nvmd.ko) and B: (SD sdd.ko)
+ * through Linux CPU3 dfs over IPC channel 0x12000 (0x0048EBD0); RTOS SDD (0x026E09CC) is unused! */
+#define S1_FW_FS_GET_DRV_HANDLE    0x0048F662u /* u32(u32 drv_idx, u32 *out_drv): 0=A:(CFex), 1=B:(SD) */
+#define S1_FW_FS_GET_CARD_MODE     0x0048FF2Au /* u32(u32 drv, u8 *out_bus, u32 *out_err) -> dfs cmd 0x4D (0=DS/HS,1=UHS-I,2=UHS-II; err=ctx[0x3F4]) */
+#define S1_FW_SLOT_VALIDATE        0x002B18CEu /* u32(void *slot_obj, u32 kind): 1 if mounted slot_obj */
+#define S1_FW_SLOT_SET_BUS_MODE    0x002B3004u /* %4==0: u32(void *slot_obj, u32 req_mode) -> dfs cmd 0x4E */
+#define S1_FP_SLOT_SET_BUS_W0      0x460CB570u /* push {r4, r5, r6, lr}; mov r4, r1 (2x16-bit reloc-safe) */
+
+/* --- Video Recording Time-Limit Caps (07_postboot3.bin %4==0 32-bit atomic words!) --- */
+#define S1_VID_CAP_MAIN_VA         0x013F9B48u /* Inner 600s/900s/1799s clamp in 0x013F9972 */
+#define S1_VID_CAP_MAIN_STOCK      0x462CD900u /* bls #0x13f9b4c; mov r4, r5 */
+#define S1_VID_CAP_MAIN_PATCH      0xBF00D900u /* bls #0x13f9b4c; nop */
+#define S1_VID_CAP_REGION_VA       0x013F78B0u /* Outer region 1799s gate in 0x013F7888 */
+#define S1_VID_CAP_REGION_STOCK    0xD1042801u /* cmp r0, #1; bne #0x13f78be */
+#define S1_VID_CAP_REGION_PATCH    0xE0042801u /* cmp r0, #1; b   #0x13f78be */
+#define S1_VID_CAP_C24_VA          0x013F9A08u /* Inner C in {2,4} 900s clamp in 0x013F9972 */
+#define S1_VID_CAP_C24_STOCK       0x4644D900u /* bls #0x13f9a0c; mov r4, r8 */
+#define S1_VID_CAP_C24_PATCH       0xBF00D900u /* bls #0x13f9a0c; nop */
+
+/* 3-Word Pure Dual-Sample Movie-Recorder Idle Guard (03_program.bin 100% verified!).
+ * Unlike Live-View-only 0x029045B0 / 0x026D1894, all 3 words are strictly 0 in Stock Menu,
+ * Live View, Playback, Photo Mode, and Coldboot, and non-zero ONLY during video REC! */
+#define S1_RAM_REC_FLAG_A          0x026D96BCu /* 0x003568E6(1,val): 1 @ 0x34875A start, 0 @ 0x348954 stop */
+#define S1_RAM_REC_FLAG_B          0x026D96C0u /* 0x003568E6(0,val): 1 @ 0x356910 active, 0 @ stop/abort */
+#define S1_RAM_REC_STATE           0x026DC700u /* Movie REC state machine: 0=idle, 1..5=start/rec/stop */
 
 /* --- Native Official Panasonic FDL Vector Font Engine (05_postboot1.bin) --- */
 #define S1_FDL_ENGINE_PTR_VA       0x04795260u /* FDL engine handle */

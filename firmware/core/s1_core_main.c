@@ -1,7 +1,7 @@
-/* Lutista+ (DC-S1 V2.40) Stage-2 Core Runtime (A:\S1_DK.BIN @ 0x00E00000, ABI 2.1).
+/* Lutista+ (DC-S1 V2.40) Stage-2 Core Runtime (A:\S1_DK.BIN @ 0x00E00000, ABI 2.3).
  *
  * 100% compatible with the already-flashed Stage-1 bootloader (S1___V24.bin).
- * Wires: s1_hook + s1_kv + s1_key + s1_ui_mgr + s1_ui_render + .S1P slot loader.
+ * Wires: s1_hook + s1_kv + s1_key + s1_ui_mgr + s1_ui_render + s1_sched + .S1P slot loader.
  */
 #include <stdint.h>
 #include "s1_sdk_abi.h"
@@ -41,6 +41,8 @@ static volatile uint32_t s_shutting_down   = 0u;
 static uint32_t hook_dram_sleep_teardown(void) {
     s1_get_core_id_fn next = s_next_dram_sleep;
     if (__sync_lock_test_and_set(&s_shutting_down, 1u) == 0u) {
+        s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+        s1_sched_shutdown();
         s1_photo_shutdown();
         s1_hook_remove_all();
         if (g_boot_env && g_boot_env->magic == S1_DK_ENV_MAGIC) {
@@ -187,6 +189,8 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     s1_key_set_loading_owner((int32_t)slot);
     s1_ui_set_loading_owner((int32_t)slot, rel_name);
     s1_photo_set_loading_owner((int32_t)slot);
+    s1_sched_set_loading_owner((int32_t)slot);
+    s1_deinit_set_loading_owner((int32_t)slot);
 
     s1_plugin_init_fn entry = (s1_plugin_init_fn)(uintptr_t)hdr.entry_addr;
     int rc = entry(&g_sdk_api);
@@ -196,8 +200,12 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     s1_key_set_loading_owner(-1);
     s1_ui_set_loading_owner(-1, 0);
     s1_photo_set_loading_owner(-1);
+    s1_sched_set_loading_owner(-1);
+    s1_deinit_set_loading_owner(-1);
 
     if (rc != 0) {
+        s1_deinit_run_owner((int32_t)slot, S1_DEINIT_ROLLBACK);
+        s1_sched_remove_owner((int32_t)slot);
         (void)s1_hook_remove_owner((int32_t)slot);
         (void)s1_key_remove_owner((int32_t)slot);
         s1_photo_remove_owner((int32_t)slot);
@@ -280,6 +288,8 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     cs->struct_size = (uint32_t)sizeof(S1CoreState);
 
     s1_hook_init(env);
+    s1_deinit_init();
+    (void)s1_sched_init();
     s1_heap_init();
     s1_kv_init(env->drive_idx);
     (void)s1_key_init();
@@ -355,7 +365,13 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.yield_ms             = s1_photo_yield_ms;
     g_sdk_api.ui_set_progress      = s1_ui_set_progress;
 
-    core_log_str("LUTISTA_CORE_2_2");
+    /* v2.3 Unified uiTSK Scheduler & Lifecycle Deinit extensions */
+    g_sdk_api.deinit_register      = s1_deinit_register;
+    g_sdk_api.sched_add_timer      = s1_sched_add_timer;
+    g_sdk_api.sched_del_timer      = s1_sched_del_timer;
+    g_sdk_api.sched_post_deferred  = s1_sched_post_deferred;
+
+    core_log_str("LUTISTA_CORE_2_3");
 
     char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
     core_load_plugins_from_list(drv);
