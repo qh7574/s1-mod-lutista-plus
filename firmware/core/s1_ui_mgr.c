@@ -413,13 +413,31 @@ int s1_ui_wrap_two_lines(const char *s, uint8_t sz, int32_t max_px,
     if (split == 0u) split = ui_utf8_clen(s, 0u);
     if (split >= cap1) split = last_fit;
 
+    uint32_t l2_start = split;
+    while (s[l2_start] == ' ') l2_start++;
+
     uint32_t l1_end = split;
-    while (l1_end > 0u && s[l1_end - 1u] == ' ') l1_end--;
+    if (s[l2_start]) {
+        /* Trim dangling line-end commas ('，' / ',') & spaces on 2-line splits so line 1 stays optically centered */
+        for (;;) {
+            if (l1_end > 0u && (s[l1_end - 1u] == ' ' || s[l1_end - 1u] == ',')) {
+                l1_end--;
+            } else if (l1_end >= 3u &&
+                       (uint8_t)s[l1_end - 3u] == 0xEFu &&
+                       (uint8_t)s[l1_end - 2u] == 0xBCu &&
+                       (uint8_t)s[l1_end - 1u] == 0x8Cu) {
+                l1_end -= 3u;
+            } else {
+                break;
+            }
+        }
+        if (l1_end == 0u) l1_end = split;
+    } else {
+        while (l1_end > 0u && s[l1_end - 1u] == ' ') l1_end--;
+    }
     for (uint32_t i = 0u; i < l1_end; ++i) line1[i] = s[i];
     line1[l1_end] = '\0';
 
-    uint32_t l2_start = split;
-    while (s[l2_start] == ' ') l2_start++;
     if (!s[l2_start]) return 1;
 
     ui_fit_utf8_line(s + l2_start, sz, max_px, line2, cap2);

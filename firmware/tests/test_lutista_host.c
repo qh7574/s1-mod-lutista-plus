@@ -512,12 +512,13 @@ static void test_toast_wrap_and_touch_ui(void) {
 
     const char *long_zh = "当前LUT还没有高速缓存，请到Lutista+设置中生成";
     assert(s1_ui_wrap_two_lines(long_zh, 33u, 755, l1, sizeof(l1), l2, sizeof(l2)) == 2);
-    assert(strcmp(l1, "当前LUT还没有高速缓存，") == 0);
+    assert(strcmp(l1, "当前LUT还没有高速缓存") == 0);
     assert(strcmp(l2, "请到Lutista+设置中生成") == 0);
 
     const char *long_en = "Current LUT has no fast cache yet, please build cache in Lutista+ menu";
     assert(s1_ui_wrap_two_lines(long_en, 33u, 755, l1, sizeof(l1), l2, sizeof(l2)) == 2);
-    assert(strlen(l1) > 10u && strlen(l2) > 10u);
+    assert(strcmp(l1, "Current LUT has no fast cache yet") == 0);
+    assert(strlen(l2) > 10u);
 
     /* 2. Main Menu Touch Support + 100% Zero-Passthrough */
     mock_fs_reset();
