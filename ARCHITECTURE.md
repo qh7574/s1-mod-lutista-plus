@@ -1,0 +1,167 @@
+# Lutista+ 系统架构与底层技术全景文档
+
+> 适用目标：**Panasonic Lumix DC-S1（MC892 / V2.40）**  
+> SDK ABI 版本：**v2.2**（向下兼容已刷入机内 NAND 的 Stage-1 ABI 2.0 引导底座 `S1___V24.bin`，由 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 构建）  
+> 相关文档：[项目总览 (README.md)](README.md) · [实机部署与操作指南 (USER_GUIDE.md)](USER_GUIDE.md) · [工程维护与排障手册 (MAINTENANCE.md)](MAINTENANCE.md)
+
+本文档详述 `s1-mod-lutista+` 的分层架构、内存与 MMU 映射、核心运行时子系统、`LUT.S1P` 实时监看/直出烘焙管线、电源热唤醒生命周期与双卡槽优先级规则，供后续开发者与维护者查阅。
+
+---
+
+## 1. 总体分层架构
+
+项目采用「**机内极简引导底座 + 卡端核心运行时 + 卡端独立插件**」三层解耦架构：机内 NAND 仅需一次性刷入经过静态门禁验证的 Stage-1 引导器（`S1___V24.bin`），此后所有核心功能升级、UI 迭代与新插件开发**完全在存储卡端完成，零重刷 NAND**。
+
+```mermaid
+flowchart TD
+    NAND["机内 NAND (03_program.bin)<br/>Stage-1 引导底座 @ 0x00DFA000<br/>Safe-Gate @ 0x00DF8000"]
+    STAGE2["卡端 Stage-2 核心 (S1_DK.BIN)<br/>加载至 0x00E00000 (256 KiB RWX)"]
+    PLUGS["卡端插件生态 (.S1P)<br/>Arena 0x00E50000..0x00F50000 (16 × 64 KiB)"]
+    LUT["LUT.S1P (Slot 0 @ 0x00E50000)<br/>AVIO 9³ 实时预览 + 3C SMP 17³/33³ JPEG 烘焙"]
+    BAK["BACKUP.S1P (Slot 2 @ 0x00E70000)<br/>原厂只读加密/数据安全备份"]
+    SLEEP["dram_sleep 电源卸载钩子<br/>0x00384BC4 (%4==0 BL 0x0038730C)"]
+
+    NAND -->|"开机探测 A: -> B:<br/>CRC32 + SHA-256 双校验"| STAGE2
+    STAGE2 -->|"读取 S1_PLUG.LST<br/>按 Slot 隔离加载"| PLUGS
+    PLUGS --> LUT
+    PLUGS --> BAK
+    STAGE2 -->|"关机/待机前原子还原全部 Hook<br/>清空 env->loaded"| SLEEP
+    SLEEP -.->|"下次开机热唤醒重新探测加载<br/>拔卡自动回退纯原厂"| NAND
+```
+
+### 1.1 启动与卸载生命周期
+
+1. **Stage-1 触发**：`uiTSK` 启动后通过原厂按键分发点（`0x00403D68` / `0x00404506`）唤醒 Stage-1 引导器（`0x00DFA000`）。
+2. **卡槽探测与安全回退**：确认 `STORAGE_RPC_READY`（`0x026D1770`）就绪后，按 **Slot 1 (`A:`, CFexpress) → Slot 2 (`B:`, SD)** 顺序查找 `S1_DK.BIN`。若两张卡均无 `S1_DK.BIN` 或连续失败达到 BootGuard 上限（2 次），则直接静默回退纯原厂固件。
+3. **双完整性校验**：Stage-1 使用 15 KiB DMA 弹跳缓冲（`0x00DFC400`）读入 64 字节 `S1DevKitHeader`（`"S1DK"`）与负载，强制校验 **IEEE CRC32 + FIPS 180-4 SHA-256**，清零 `.bss` 并执行 SMP 指令缓存同步（`icache_sync_smp`）后跳转 `s1_core_main(env)`。
+4. **核心初始化 (`s1_core_main`)**：依次初始化 `s1_hook` → `s1_heap` → `s1_kv` → `s1_key` → `s1_ui_mgr` → `s1_ui_render` → `s1_photo`，组装 `S1SdkApi`（v2.2）表，安装 `dram_sleep` 电源卸载钩子（`0x00384BC4`），最后按同卡槽的 `S1_PLUG.LST` 逐一加载并初始化 `.S1P` 插件。
+5. **插件失败隔离**：任意插件 `plugin_init()` 返回非 0 时，`s1_core_main` 立即按 `owner_slot` 自动回滚该插件已注册的所有 Hook、按键监听与 Photo 效果，不影响其他插件与机身稳定性。
+6. **热关机/休眠完整卸载 (`hook_dram_sleep_teardown`)**：DC-S1 拨动电源开关关机进入 LPDDR4 自刷新（`dram_sleep`, `0x00384BAA`）时，`0x00130000..0x00F50000` 会残留在 DRAM 中，而下次开机 `crt0` 会清空原厂 `.bss`、重建 ThreadX TCB 表与内存池并重载 `05_postboot1`/`07_postboot3`。通过在 `0x00384BC4` 挂钩并执行 `s1_photo_shutdown()` + `s1_hook_remove_all()` + 清零 `g_boot_env->loaded` 与 `S1CoreState.magic`，保证每次开关机/换卡均执行全新、干净的重载，**无需抠电池**。
+
+---
+
+## 2. 内存空间与 MMU 映射
+
+### 2.1 `03_program.bin` 尾部 RWX 空洞布局 (`0x00DF6000..0x00F50000`)
+
+所有地址由 `firmware/abi/s1_stage1_abi.h` 与 `firmware/abi/s1_sdk_abi.h` 的 `_Static_assert` 在编译期强制防重叠校验：
+
+| 地址区间 | 大小 | 归属 | 说明 |
+| :--- | ---: | :--- | :--- |
+| `0x00130000..0x00DF5FFF` | ~12.8 MiB | 原厂 `03_program.bin` | 主固件代码、只读常量与部分数据 |
+| `0x00DF8000..0x00DF9FFF` | 8 KiB | NAND Safe-Gate | 机内刷机硬门禁（只读红线保护） |
+| `0x00DFA000..0x00DFBFFF` | 8 KiB | NAND Stage-1 | 最小卡引导器（只读红线保护） |
+| `0x00DFC000..0x00DFC3FF` | 1 KiB | Stage-1 Env/Lock/BootGuard | `S1BootstrapEnv` (`0x00DFC000`), Lock (`+0x100`), BootGuard (`+0x140`) |
+| `0x00DFC400..0x00DFFFFF` | 15 KiB | Stage-1 DMA 弹跳缓冲 | 64B 对齐，与 `VFS_READ64` 交互 |
+| `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 42.8 KiB payload + 62.8 KiB `.bss` = 105.5 KiB（余量 150+ KiB） |
+| `0x00E41000..0x00E41FFF` | 4 KiB | `S1CoreState` | 核心遥测、16 槽位状态与 1 KiB 环形日志 |
+| `0x00E42000..0x00E43FFF` | 8 KiB | Dynamic Trampoline Pool | 256 × 32 B 单调递增跳板池（永不复用，杜绝跨核 UAF） |
+| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 2 = `BACKUP.S1P` (`0x00E70000`) |
+| `0x00F50000..0x013CFFFF` | ~4.5 MiB | 原厂 `05_postboot1.bin` | OpenVG/EGL UI、FDL 字库、触摸映射（需检查 `*[0x00F50000] == "LOAD"`） |
+| `0x013F0000..0x018AFFFF` | ~4.75 MiB | 原厂 `07_postboot3.bin` | `.text/.rodata` 止于 `0x01890304`，其后原为 `.data` LMA |
+| `0x018B0000..0x01BBFFFF` | **3.06 MiB** | **`s1_heap` 回收大内存池** | `07_postboot3` `.data` 拷贝至 `0x049E2000` 后回收的连续 RW RAM（需校验 `*[0x049E200C] == 0x80801000`） |
+
+### 2.2 MC892 静态 MMU 物理/DMA → CPU VA 映射 (`s1_photo.c`)
+
+已由 `02_loader3.bin` (`0x0E74..0x11A4`)、`03_program.bin` (`0x00D18358` 转换函数) 及内存池定义（`0x00295D50`）交叉验证：
+
+| DMA / 输入地址段 | CPU VA 转换规则 | 缓存属性 | 典型用途 |
+| :--- | :--- | :--- | :--- |
+| `0x82000000..0x960FFFFF` | `va = dma - 0x80000000` | **Cached (Bank 0)** | RTOS 常规缓存图像缓冲（烘焙前后需 `DCCIMVAC` / `DCCMVAC`） |
+| `0x96100000..0xEFFFFFFF` | `va = dma - 0x80000000` | Uncached (Bank 0) | 非缓存图像缓冲 |
+| `0x02000000..0x7FFFFFFF` | `va = dma + 0x80000000` | Uncached (Bank 1) | Pool `0x2C` 主图 YUV（覆盖顶部 `0x70000000..0x7FFFFFFF` → `0xF0000000..0xFFFFFFFF`） |
+| `0xF0000000..0xFFFFFFFF` | `va = dma`（恒等） | Uncached (Bank 1 High VA) | Pool `0x04` 等高段 CPU VA 缓冲 |
+
+> **关键细节**：光学畸变/过扫描裁剪会在主图 YUV 起始地址叠加偶数偏移（如 `+0x02`、`+0x10`），因此地址检查强制要求 2 字节对齐（拒绝奇数），且严禁跨 Bank 边界或落入低段 OS RAM (`< 0x02000000`)。
+
+---
+
+## 3. 核心运行时子系统 (`firmware/core/`)
+
+### 3.1 动态 Hook 引擎 (`s1_hook.c`)
+
+- **SMP 原子写入**：严格要求目标地址 `% 4 == 0`（拒绝 `% 4 == 2` 并返回 `S1_HOOK_ERR_UNALIGNED`），仅执行单条 32 位 `STR` 原子改写指令，配合关中断 + 自旋锁 + `DMB/DSB` + `icache_sync_smp`。
+- **双模式挂钩**：
+  - `s1_hook_bl(callsite, replacement, ...)`：验证原指令为 Thumb-2 32 位 `BL`，通过单调跳板池支持多插件链式挂载（LIFO/FIFO 链表 + `next_fn_slot`）。
+  - `s1_hook_inline(func_addr, replacement, ...)`：验证函数入口为安全的 4 字节指令（如 `stmdb sp!, ...`）并生成无 PC 相对冲突的跳板。
+- **硬件红线防火墙 (`addr_is_protected`)**：禁止 Hook 中断向量、EEPROM 实时镜像（`0x00150000..0x001D0000`）、刷机/Channel-4 升级路径、Safe-Gate、SHA-256 引擎、GIC/IRQ 与 Stage-1 自身入口。对 `05_postboot1.bin` 区间仅在 `0x00F50000 == "LOAD"` 时放行。
+
+### 3.2 掉电容灾 KV 存储 (`s1_kv.c`)
+
+- 采用 **A/B 乒乓文件**（`S1_UD_A.BIN` / `S1_UD_B.BIN`，位于 Stage-1 启动卡根目录）。
+- 24 字节小端文件头：`magic="S1KV"` + `version=1` + `mod_count` + 单调递增 `generation` + `payload_len` + `payload_crc32` + `header_crc32`。
+- 开机同时校验 A/B 两份，选取校验通过且 `generation` 更高的一份；写盘时仅覆写旧槽位，断电时另一槽位保证 100% 可回退。
+- 按插件文件名隔离命名空间，支持 `i32`/`u32`/`str`/`blob`；**严禁在渲染线程落盘**，仅在关闭 UI 或主动保存时同步 `s1_kv_flush()`。
+
+### 3.3 实体按键、长按判别与 LCD 触摸管线 (`s1_key.c` + `s1_ui_mgr.c`)
+
+- **双流按键劫持**：挂钩 `KEY_FILTER_A`（`0x00403C8C`, 真实硬件按键流 `is_hw_stream=1`）与 `KEY_FILTER_B`（`0x004044F4`, 脚本/单键注入流 `is_hw_stream=0`），均在所有下游按钮/拨轮/快门分发前运行于 `uiTSK` 线程。
+- **长按延迟判别与短按无损回注**：
+  - 仅在某按键被启用浮窗的插件绑定且当前处于 `LIVEVIEW` 时，按下上升沿暂吞 `trig/held`；
+  - 若持续按住 `>= 520 ms`（DC-S1 实测 `0x026D6E2C` 时钟为 **77.16 Hz ≈ 12.96 ms/tick**，40 ticks ≈ 0.52s），触发 `EV_LONG_PRESS` 打开浮窗；
+  - 若提前松开，向原厂 `pkt[]` 合成回注 1 tick `trig`，完整保留原厂短按 Fn 功能。
+- **硬件开关位保护**：`clear_all_in_pkt()` 严格使用精确用户按键掩码（`B0=0x0FF86FFF` 含控制拨盘 `0x0C000000`, `B1=0x0000400F`, `B2=0x0000001F`），**绝不清除**未映射的电源开关拨杆、模式拨盘、驱动拨盘、AF/MF 拨杆与卡门开关位。
+- **LCD 触摸管线 (`0x005F1654`)**：
+  - 硬件 Cypress TrueTouch I2C2 (`0x0057A948` `TPL_PollTouch`) 将 22 字节触摸包经 `msg 0x00124410` 投递至 `uiTSK` 唯一入口 `0x005F1642`，先 `memcpy` 到 `0x0291C6E0` (`S1FwTouchPkt`)，随后在 `%4 == 0` 的 `0x005F1654` 调用 `free_msg_buf(0x005D5EA8)`。
+  - 核心挂钩 `0x005F1654`（运行在 `uiTSK` 单线程，与 UI 状态机零竞态），先释放消息缓冲防止池泄漏，再将原厂 `640×480` 顶左坐标线性映射为活跃视口坐标（`vx = x1 * vp_w / 640`, `vy = y1 * vp_h / 480`，与原厂 `0x00F6ED64` 比例系数 `1.60` / `1.4208333` 完全一致，纯整数零 FPU）：
+    - **主菜单 / 进度条锁定模态**：支持完整点击/滑块拖动/列表滑动，**100% 消费触摸并清零 `state1/state2/flags` 与原厂 `0x026D5A88+0x0C/0x14` 标志**，彻底杜绝穿透到底层原厂菜单（同步在 `s1_key.c` 空闲包清空 `pkt[19..20]`）。
+    - **Live View 双行浮窗**：点在浮窗矩形内由浮窗交互并消费（支持切 Tab、选档位、拖滑块、右上角 `X` 关闭）；**点在浮窗外返回 `0` 全量透传原厂**（保留 Touch AF/AE 等原生触控）。
+
+### 3.4 Cine Rail UI 管理器与 OpenVG 1.1 渲染器 (`s1_ui_mgr.c` + `s1_ui_render.c`)
+
+- **原生零改 NAND 入口**：挂钩原厂「设置 → 其他 → 在线使用手册」调用点 `0x005CAFD4`（`%4 == 0` `BL 0x006550C6`）。
+- **OpenVG 1.1 渲染安全四重门禁**：
+  1. 挂钩 `05_postboot1.bin` 的两个 `eglSwapBuffers` 调用点（`0x00F6B2DC`, `0x00F72698`）及 `eglTerminate` / `eglDestroyContext`（维护 `egl_epoch` 防止休眠/切换显示后使用悬空 `VGPaint` 句柄）；
+  2. 校验 `eglQueryAPI() == EGL_OPENVG_API`、`eglGetCurrentContext() != 0`、`eglGetCurrentSurface(EGL_DRAW) == surf`；
+  3. 渲染前完整保存 **18 项 OpenVG 状态**（4 个矩阵 + Paint + Masking/Scissor/Blend/LineWidth/ClearColor 等），渲染后逐项还原；
+  4. **纯整数 IEEE-754 float32 位打包**（`i32_to_f32` / `u8_to_f32`），使整个 `S1_DK.BIN` 保持 **100% Zero-FPU (`-mfloat-abi=soft`)**。
+- **视口自适应**：读取原厂 PB1 视口表（`0x04795E14` 模式 + `0x04960CB0` 表），自动对齐后背 LCD (`1024×682`) 与 OLED EVF (`1600×1200`)。
+- **复用原厂 FDL 矢量字库**：根据 `0x0479526C`（`2 = 简中`）自动解析 `"中文|English"` 双语字面量，调用 `0x00F737AC/B0/E6/B4` 渲染抗锯齿矢量文字，零自备字库体积开销。
+- **大字号双行 Toast (`s1_ui_wrap_two_lines` + `noinline render_toast`)**：LCD 33px / EVF 42px 大字号，超宽文本按 UTF-8 字符与中英文标点边界均衡折行（最多 2 行，动态撑高卡片），显示时长 77 ticks（1.0s）。
+- **主菜单与双行浮窗统一导航模型**：
+  - 主菜单顶部 Tab 栏与列表焦点分明（选中 Tab 实心电影橙；进入列表后当前 Tab 顶边橙线自然延伸至列表区）；方向波轮（控制拨盘 `b0 0x04000000 / 0x08000000`）在主菜单全态**恒等同于 `▲ / ▼` 上下按键**；
+  - 双行浮窗采用完全一致的 `TAB`（第一行焦点）↔ `VAL`（第二行焦点）方向键模型，方向波轮**恒等同于 `◀ / ▶` 左右按键**，同时**前后波轮始终保持直达双轴操控**（前波轮切第一行项，后波轮直接调第二行值）。
+
+### 3.5 文件系统与大内存堆 (`s1_fs.c` + `s1_heap.c`)
+
+- **`s1_fs.c`**：封装原厂 64 位 VFS（`0x00554058` 等）与 Linux `dfs` IPC 目录枚举（`0x0048F460` / `0x0048F54E`）。注意在 exFAT 上 `dfs` 目录枚举可能跳过非 ASCII/长文件名，因此 `LUT.S1P` 额外支持可选清单 `LUT\LIST.TXT` 补全全部文件名（支持中文与空格）。
+- **`s1_heap.c`**：回收 `07_postboot3.bin` 尾部 3.06 MiB（`0x018B0000..0x01BBFFFF`），提供 64 字节对齐的空闲链表分配与相邻块合并，用于 `LUT.S1P` 约 ~1.1 MiB 工作集（17³/33³ 复合查找表、目录缓存、SMP 栈等），零占用原厂 RTOS 紧缺内存池。
+
+### 3.6 拍照直出管线服务 (`s1_photo.c`)
+
+核心负责安全拦截每一帧 JPEG 编码而不干扰原厂拍照/连拍：
+
+1. **CDU JPEG 编码器入口 Hook (`0x005E00E0`, `%4==0` inline)**：统一覆盖全部 4 处 CH0/CH1 调用点。
+2. **Still-DAG 硬件阶段序列化 (`0x0025B18C` / `0x0025B158` / `0x0025B178` / `0x0025AB40` / `0x0025A69C`)**：
+   - DC-S1 V2.40 每个 DAG Stage 步长为 **`0x110` (272 B)**（区别于 S5 的 `0xE0`）。
+   - 为避免 CDU 就地改写主图 YUV 时与并行的 Resizer 产生读写竞态，为共享同一 `y_addr` 的 `Resizer(kind=1)` → `CDU(kind=4/5)` 注入依赖边；
+   - **原子超节点归并**：保留 `0x0025DD4E`（`stage+0x04 == 2/3` 相邻触发）与 `0x0026785C`（`kind==1 && stage+0x40 != 0` 成对 Resizer）的相邻耦合块，以稳定 Kahn 拓扑排序确保 `dep_mask` 严格满足原厂单遍前向扫描不变式（`bit < i`），并仅重映射 `ctx->cfg` 的 `0x1D8..0x1F0`（绝不误改 `0x1F4` 位标志）。
+3. **CH1 160×120 EXIF 缩略图无锁快速跳过**：直接放行不抢锁，避免连拍时 CH0/CH1 锁抖动。
+4. **公平 RTOS 让出票据锁 + 8 槽 LRU Exact-Once 规划器**：精确识别 Pass-1 全幅估测（`is_est=1, decimated=0`，Pass-2 跳重）、Pass-1 降采样估测（`decimated=1`）+ Pass-2 余量补全（`skip_step > 1`），保证每个像素在整张照片生命周期内**严格仅烘焙一次**。
+
+---
+
+## 4. `LUT.S1P` 实时调色与直出烘焙架构 (`firmware/plugins/`)
+
+`LUT.S1P` 编译允许使用 Cortex-A7 NEON (`-mfpu=neon-vfpv4 -mfloat-abi=softfp`)，严格限制在 64 KiB 槽位内（当前 55.9 KiB：41.7 KiB payload + 14.2 KiB `.bss`）。
+
+| 模块 | 职责与核心技术 |
+| :--- | :--- |
+| `lut_math.h` | 纯定点 Q8 17³/33³ 四面体插值（0-LSB 恒等精度）、双 LUT 串行复合（LUT1@str1 → LUT2@str2，同时产出 33³ + 17³ 子网格 + 9³ `0xBEEF`）、DC-S1 V2.40 `0x166000` 验证的 729 节点八分体 `s1_beef9_slot_off()` 双射 |
+| `lut_parser.h` | 流式解析标准 `.CUBE`/`.CUB`（支持 `LUT_3D_SIZE` 17/33/65）与紧凑二进制缓存 `CACHE\*.S1L`；实机实时切换直接合并首读 `CACHE\*.S1L`（跳过原 `.cube` 头尾指纹重读，17³ 仅 2 次读卡 + 完整负载 CRC32 校验），缺缓存时弹双行 Toast 拒绝在线卡顿生成；完整原文件指纹校验保留于批量「生成高速缓存」 |
+| `lut_lv_avio.h` | 挂钩 AVIO 硬件 9³ LUT 入口（`0x004A4B24`, `0x004A4C00`），采用 **乒乓双缓冲 (`s_beef_buf[2]`)** + `dcache_clean` 绑定至硬件 Slot 1 (`0x026CE0FC[1]`)；检测回放/自动检视（`0x026D1C64 == 2`）时自动恢复原厂 Slot 1 防止双重叠加 |
+| `lut_smp_pool.h` | **3-Core ThreadX SMP 瞬态工作池**：在 `pri 213`（100% 空闲优先级段，严格高于三核 WFI Idle `217/218/219` 且低于全部实时相机任务）创建 2 个绑定至兄弟核的休眠 uITRON 任务，每次主图烘焙通过 `sta_tsk()` 唤醒并行切分，完成自然退出回 `TTS_DMT`；含 `init_lock`、实时 `tcb_tbl` 有效性核验与 5 秒看门狗防死锁；单核 QEMU 环境自动退化为 `1C` |
+| `lut_bake.h` | NEON 矢量化 NV16 (4:2:2) / NV12 (4:2:0) 原地烘焙内核、单色快速通道、2×2 Bayer 抖动（V-Log `0x0A`/`0x24` 自动切 5:6:5 强抖动防断层）、**Cached Pool 3 (`flags=0x0400`)** 极速路径 + 17³ L1 热表直出预览优化（Scheme 3：`w < 2560` 强制用 `comp_ycbcr17`） |
+| `lut_plugin.c` | 三层格调联动模型（主开关 → 自由 LUT / 预设组 → 仅 LUT1 绑定格调，关闭/未设置回退 STD）、`uiTSK` 心跳钩子（`0x002BD8AC` `%4==0` `BL 0x00584530`）70 ms 防抖异步加载（连滚自动丢弃中间项、按 `SET`/`▲`/`BACK`/快门 0 ms 立即刷入）、异步后台批量缓存生成（带全屏锁定进度条模态）、全幅 Pass-1/双遍精确耗时遥测 (`ms`) |
+
+---
+
+## 5. 双卡槽加载优先级规则 (`A:` CFexpress vs `B:` SD)
+
+1. **程序与配置（`S1_DK.BIN`, `S1_PLUG.LST`, `*.S1P`, `S1_UD_A/B.BIN`）**：
+   - Stage-1 固定按 **`A:` (Slot 1, CFexpress) 优先 → `B:` (Slot 2, SD) 备选** 的顺序寻找 `S1_DK.BIN`。
+   - 哪张卡命中了 `S1_DK.BIN`，后续的 `S1_PLUG.LST`、所有 `.S1P` 插件以及 `S1_UD_A/B.BIN` KV 配置**全部严格跟随该启动卡**，绝不跨卡混装。
+2. **LUT 资源目录（`A:\LUT\` 与 `B:\LUT\`）**：
+   - `LUT.S1P` 会同时扫描两张卡并合并目录：先扫 `A:\LUT\`，再扫 `B:\LUT\`（最多共 64 个）。
+   - 每条目录项记录自身的 `drive`（`0=A:`, `1=B:`），加载缓存与批量生成 `CACHE\*.S1L` 均回写至各自所属的卡。
+   - 当按文件名查找（如恢复已保存配置）遇到两张卡存在**同名 LUT**时，`find_catalog_by_fname()` 从头顺序匹配，因此 **`A:`（CFexpress）优先于 `B:`（SD）**。

@@ -1,47 +1,171 @@
-# Lutista+ (s1-mod-lutista+)
+# Lutista+ (`s1-mod-lutista-plus`)
 
-面向 **Panasonic Lumix DC-S1（MC892 / V2.40）** 的卡内 `.S1P` 插件运行时、光学仪器风格（Cine Rail）机身 UI 框架与创意 3D-LUT 实时调色/直出烘焙插件生态。
+面向 **Panasonic Lumix DC-S1（MC892 / V2.40）** 的卡端 `.S1P` 插件核心运行时、光学仪器风格（Cine Rail）机身原生 UI 框架与实时 3D-LUT 监看 / 直出 JPEG 烘焙插件生态。
+
+本项目作为 **[qh7574/lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit)**（Stage-1 引导底座、机内刷机门禁与 GPU080 QEMU 仿真平台）的上层卡端应用与插件实现仓库，所有功能迭代完全在存储卡端完成，**无需反复重刷机内 NAND**。
+
+---
+
+## 免责声明与非官方声明
+
+- **与官方无关**：本项目为独立社区研究项目，**与松下株式会社（Panasonic Corporation / Panasonic Entertainment & Communication Co., Ltd.）及 Lumix 官方无任何关联、授权、赞助或背书关系**。文中提及的 Panasonic、Lumix、DC-S1 等商标与型号名称均归其各自权利人所有，仅用于技术兼容性描述。
+- **仅供学习与研究**：本项目全部源码、文档与工具**仅供个人学习、逆向分析、嵌入式仿真与安全研究使用**。
+- **不承担任何责任**：使用本项目（包括但不限于编译、模拟、加载卡内运行时/插件或任何形式的实机尝试）产生的一切直接或间接后果——包括设备变砖、校准数据损坏、存储卡数据丢失、保修失效、法律风险或其他损失——**均由使用者自行承担**，项目作者及贡献者不对任何行为和结果负责。
+- **虚拟机与实体机边界**：QEMU 仿真通过**不等于**全部场景的实体相机安全（物理机 `uiTSK` 栈上限、真实存储卡 I/O 抖动、多核缓存一致性与供电掉电时序无法仅靠仿真穷尽验证）。
+- **不含官方固件与密钥**：本仓库**不包含**任何松下官方固件镜像、专有二进制文件、字库文件或固件加解密密钥。
+
+---
+
+## 界面预览（QEMU LCD 1024×682 实录）
+
+以下两张截图均在 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 提供的 GPU080 QEMU 仿真环境中直接运行真实 DC-S1 V2.40 固件 + `S1_DK.BIN` + `LUT.S1P` 捕获（复用原厂 DMP OpenVG 1.1 与机内 FDL 矢量字库）：
+
+### 1. Cine Rail 机身主菜单面板
+通过原厂菜单 **设置（扳手）→ 其他 → 在线使用手册** 无痕进入，自动适配后背 LCD (`1024×682`) 与 OLED EVF (`1600×1200`)，支持方向键、控制拨盘、前后波轮及全屏蔽防穿透 LCD 触摸。
+
+![Lutista+ Cine Rail 主菜单面板（QEMU LCD 1024×682）](assets/qemu_menu_lcd.png)
+
+### 2. Live View 双行半透明快速浮窗
+拍摄取景界面长按自定义快捷键（默认长按曝光补偿，短按无损回注原厂）即可呼出，采用前波轮切项 + 后波轮调值的双轴直达操控与 70 ms 防抖零阻塞异步切换；浮窗内触控交互，浮窗外 100% 透传原厂 Touch AF/AE。
+
+![Lutista+ Live View 双行快速浮窗（QEMU LCD 1024×682）](assets/qemu_float_lcd.png)
+
+---
 
 ## 核心特性
 
-- **零重刷机内固件**：完全兼容已刷入 DC-S1 实机的 Stage-1 引导底座（`S1___V24.bin`，`ABI 2.0`，256 KiB Stage-2 槽位 `0x00E00000..0x00E40000`）；内置 `dram_sleep` (`0x00384BC4`) 关机全量卸载钩子，支持开关机热唤醒与拔卡无痕回退纯原厂，无需抠电池。
-- **卡端核心运行时 (`S1_DK.BIN`, ABI 2.2)**：
-  - `s1_hook`：`%4 == 0` SMP 原子动态链式 Thumb-2 Hook 引擎 + 硬件红线防火墙。
+- **零重刷机内固件与无痕回滚**：向下兼容已刷入 DC-S1 实机的 Stage-1 引导底座（`S1___V24.bin`，`ABI 2.0`，256 KiB Stage-2 槽位 `0x00E00000..0x00E40000`）；内置 `dram_sleep` (`0x00384BC4`) 关机全量卸载钩子，支持开关机热唤醒与拔卡/删文件无痕回退纯原厂，**无需抠电池**。
+- **卡端核心运行时 (`S1_DK.BIN`, ABI 2.2, Zero-FPU)**：
+  - `s1_hook`：`%4 == 0` SMP 原子动态链式 Thumb-2 Hook 引擎 + 单调跳板池 + 硬件红线防火墙。
   - `s1_kv`：A/B 乒乓掉电容灾 KV 配置存储（`S1_UD_A.BIN` / `S1_UD_B.BIN`，`"S1KV"` + `generation` + IEEE CRC32）。
-  - `s1_key` + Touch：实体按键 / 拨轮 / 摇杆 / 屏幕状态服务、77.16 Hz 长按延迟判别（短按无损回注原厂）与 `0x005F1654` 原生 LCD 触摸管线（主菜单全交互零穿透、浮窗内交互/外透传）。
-  - `s1_ui`：Cine Rail 菜单主面板（「设置 → 其他 → 在线使用手册」零改 NAND 入口）+ Live View 两行半透明快速浮窗（复用原厂 DMP OpenVG 1.1、18 项状态完整保存恢复、机内 FDL 矢量字库、大字号 UTF-8 双行 Toast、纯英文 4×10 键盘与锁定进度条）。
-  - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、CDU JPEG 入口精确单次烘焙规划器、3.06 MiB `07_postboot3` 回收大内存堆、exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全切换。
-- **官方卡内插件 (`*.S1P`)**：
-  - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（含回放防双重 LUT）、双 LUT 叠加、自定义预设组、三层格调联动、3-Core ThreadX SMP + NEON 17³/33³ 直出 JPEG 烘焙（Cached Pool 3 `flags=0x0400`）与异步批量高速缓存生成。
-  - `BACKUP.S1P`（Slot 2）：只读数据安全备份插件。
+  - `s1_key` + Touch：实体按键 / 控制拨盘 / 前后波轮 / 摇杆服务、77.16 Hz 长按延迟判别（短按无损回注原厂）与 `0x005F1654` 原生 LCD 触摸管线。
+  - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗（18 项 OpenVG 状态完整保存恢复、中英双语自动跟随系统语言、大字号 UTF-8 双行 Toast、纯英文 4×10 键盘与全屏锁定进度条）。
+  - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、CDU JPEG 入口 Exact-Once 烘焙规划器、3.06 MiB `07_postboot3` 回收大内存堆、双卡槽 exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全联动。
+- **卡内插件 (`*.S1P`)**：
+  - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放/自动检视自动防双重叠加）、双 LUT 叠加、自定义预设组、三层照片格调联动、**3-Core ThreadX SMP + NEON 17³/33³ 直出 JPEG 烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动）、70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` 预烘焙。
+  - `BACKUP.S1P`（Slot 2）：原厂只读加密/校准数据安全备份插件。
 
-## 工程文档索引 (`.docs/`)
+---
 
-- **[系统架构与底层技术全景 (.docs/ARCHITECTURE.md)](.docs/ARCHITECTURE.md)**：三层架构、内存地图、MC892 MMU 映射、全部核心子系统与 `LUT.S1P` 管线详述、双卡槽优先级。
-- **[工程维护与排障手册 (.docs/MAINTENANCE.md)](.docs/MAINTENANCE.md)**：构建测试流程、不可逾越的实机安全铁律与自动门禁、全部固件 Hook 点台账、新插件开发模板、历次真机踩坑复盘与回滚指南。
-- **[实机部署与操作指南 (.docs/USER_GUIDE.md)](.docs/USER_GUIDE.md)**：装卡目录、LUT 标签规范、按键/拨轮/触摸操作对照表与运行状态遥测解读。
-- **[UI 视觉与控件规格 (.docs/lutista-ui-design-spec.md)](.docs/lutista-ui-design-spec.md)** 与 **[交互原型 (.docs/lutista-ui-prototype.html)](.docs/lutista-ui-prototype.html)**。
+## 文档导航与使用说明
+
+项目根目录提供了三份分工明确的工程文档，请按角色与场景查阅：
+
+| 文档 | 面向读者 | 内容与使用时机 |
+| :--- | :--- | :--- |
+| **[`USER_GUIDE.md`](USER_GUIDE.md)**<br/>实机部署与操作指南 | **实机用户** | 首次装卡与日常拍摄必读：Stage-1 前置条件、存储卡目录与 `LIST.TXT` 规范、机内建缓存 vs PC 离线 `.S1L` 对比、照片格调自动识别文件名标签、**按键 / 控制拨盘 / 前后波轮 / 触摸完整对照表**、「运行状态」遥测字段解读及纯原厂回滚步骤。 |
+| **[`ARCHITECTURE.md`](ARCHITECTURE.md)**<br/>系统架构与底层技术全景 | **开发者 / 逆向研究者** | 深入理解内部实现时查阅：三层解耦架构图、开机探测与 `dram_sleep` 热唤醒卸载生命周期、`03_program` 尾部 RWX 内存布局与 `07_postboot3` 3.06 MiB 堆回收、MC892 DMA→CPU VA MMU 映射表、六大核心子系统（Hook/KV/按键触摸/OpenVG UI/Still-DAG 拍照管线）、`LUT.S1P` 管线与双卡槽优先级规则。 |
+| **[`MAINTENANCE.md`](MAINTENANCE.md)**<br/>工程维护、开发规范与排障手册 | **项目维护者 / 插件作者** | 修改代码、新增 `.S1P` 插件或排查实机异常时必读：依赖工具链与构建/栈深审计命令、**编译期自动门禁与运行时安全红线**（Zero-FPU / Zero-ARM-BLX / `.su <= 1024 B` / `%4==0` Hook）、DC-S1 V2.40 全量已验证固件 Hook 点台账、新插件最小开发骨架、历次真机踩坑根因复盘及装卡 SHA-256 核验流程。 |
+
+---
+
+## 前置依赖与底层底座（`lumix-s1-devkit`）
+
+本仓库负责卡端 Stage-2 核心与 `.S1P` 插件生态，底层启动与仿真验收依赖配套仓库：
+
+- **[qh7574/lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit)**
+  - 提供一次性刷入实体机 NAND 的 **Stage-1 卡启动引导器**（`S1___V24.bin`，ABI 2.0）与机内 **Safe-Gate 硬门禁**；
+  - 提供原厂 V2.40 服务模式首次跳签工具（`s1-tools/service-unlock/`）；
+  - 提供 **GPU080 QEMU 全系统仿真器**与**拟物实时网页控制台**，供本仓库执行无真机风险的端到端 UI/交互验收（`tools/verify_lutista_qemu.py`）。
+
+---
+
+## 快速构建、离线 `.S1L` 生成与验证
+
+### 环境要求
+- Linux（Ubuntu 24.04 / WSL2）
+- `gcc`（x86_64 宿主单测）+ `arm-none-eabi-gcc` 工具链（交叉编译与反汇编安全审计）
+- Python 3.10+（零第三方依赖）
+
+### 1. 一键编译、宿主单测与安全门禁审计
+
+```bash
+# 运行全部 x86 宿主单测（Core + LUT）-> ARMv7 交叉编译 -> Zero-FPU/Zero-ARM-BLX/栈深<=1024B 审计 -> 导出 out/sd_card/
+python3 -B tools/build_lutista.py
+```
+
+构建通过后，`out/sd_card/` 会生成可直接拷入存储卡根目录的部署包及 `SHA256SUMS.txt`：
+- `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`BACKUP.S1P`、`SHA256SUMS.txt`
+
+### 2. PC 端离线 `.S1L` 生成脚本 (`tools/bake_s1l.py`)
+
+除了将原生 `.cube` / `.cub` 拷入存储卡 `LUT\` 后在机内点击「生成高速缓存」外，还可以直接在电脑上运行 [`tools/bake_s1l.py`](tools/bake_s1l.py) 将 `.cube` 预烘焙为即插即用的 `S1L1` 二进制包（内置 64B 头部 + IEEE CRC32 + AVIO 9³ `0xBEEF` 硬件预览表 + 17³ 或 33³ Direct-YCbCr 直出表 + 可选照片格调标签），直接放入存储卡 `LUT\` 目录即可**零等待、免机内建缓存**加载：
+
+```bash
+# 1. 查看全部参数说明
+python3 -B tools/bake_s1l.py --help
+
+# 2. 将单个 .cube 预烘焙为 17^3（高速）或 33^3（精细）的 .S1L 文件，并可选覆写标题与目标照片格调
+python3 -B tools/bake_s1l.py \
+  --in  ./Kodak2383.cube \
+  --out ./out_luts/KODAK23.S1L \
+  --grid 33 \
+  --title "Kodak 2383 Warm" \
+  --style VLOG
+
+# 3. 批量转换整个目录的 .cube 文件（示例：17^3 默认精度，自动继承文件内 #LUMIXPHOTOSTYLE 标签）
+mkdir -p ./out_s1l
+for f in ./my_cubes/*.cube; do
+  base="$(basename "${f%.*}")"
+  python3 -B tools/bake_s1l.py --in "$f" --out "./out_s1l/${base}.S1L" --grid 17
+done
+
+# 4. 生成一套内置示例 LUT（含 1 个原生 .CUB 与 2 个预烘焙 .S1L，方便快速体验或 QEMU 验证）
+python3 -B tools/bake_s1l.py --samples-dir ./sample_luts
+```
+
+- `--grid` 支持 `17`（默认，约 23 KiB，L1 缓存命中极佳）或 `33`（约 147 KiB，精细梯度）。
+- `--style` 支持的格调标签（同时兼容 `.cube` 首部 `#LUMIXPHOTOSTYLE <TAG>`）：`STD`、`VIVD`、`NAT`、`FLAT`、`LAND`、`PORT`、`MONO`、`LMONO`、`LMONOD`、`CNED`/`CNED2`、`CNEV`/`CNEV2`、`709L`、`VLOG`/`V-LOG`、`HLG`/`2100HLG`。
+- 更多装卡布局与机内操作说明请参见 [`USER_GUIDE.md`](USER_GUIDE.md)。
+
+### 3. GPU080 QEMU 端到端 UI 验收（可选）
+
+若本地已克隆并构建 [qh7574/lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit)（默认查找并列目录 `../S1`，可通过环境变量 `S1_DEVKIT_ROOT` 指定路径）：
+
+```bash
+S1_DEVKIT_ROOT=/path/to/lumix-s1-devkit python3 -B tools/verify_lutista_qemu.py
+```
+
+验收完成后会在 `out/` 生成实测 LCD 截图（`qemu_menu_lcd.png`、`qemu_float_lcd.png`、`qemu_picker_lcd.png`、`qemu_cache_progress_lcd.png`）。
+
+---
 
 ## 目录结构
 
 ```text
-s1-mod-lutista+/
-├── .docs/        # 架构文档、维护手册、使用指南、UI 定稿规格与原型
+s1-mod-lutista-plus/
+├── README.md          # 项目总览、文档导航、构建与离线 .S1L 工具说明
+├── USER_GUIDE.md      # 实机部署、装卡结构、按键/拨轮/触摸操作对照与遥测解读
+├── ARCHITECTURE.md    # 系统分层架构、内存与 MMU 映射、核心子系统与 LUT 管线全景
+├── MAINTENANCE.md     # 维护规范、安全门禁红线、全量 Hook 台账、新插件模板与排障库
+├── LICENSE            # GNU General Public License v2.0 or later (GPL-2.0-or-later)
+├── assets/            # README 嵌入的 QEMU LCD 实录截图
 ├── firmware/
-│   ├── abi/      # Stage-1/SDK/FW-Syms/KV/Key/UI/FS/Heap/Style/Photo 单一真相源头文件
-│   ├── core/     # S1_DK.BIN 核心运行时源码 (Zero-FPU)
-│   ├── plugins/  # .S1P 卡内插件（LUT.S1P, BACKUP.S1P）
-│   └── tests/    # x86 宿主单元测试（Core Foundation + LUT Stage-1/Stage-2）
-├── out/sd_card/  # 构建导出的直接装卡部署包 + SHA256SUMS.txt
-└── tools/        # ARMv7 交叉构建审计脚本、离线 .S1L 烘焙脚本与 QEMU 验收脚本
+│   ├── abi/           # Stage-1/SDK/FW-Syms/KV/Key/UI/FS/Heap/Style/Photo 单一真相源头文件
+│   ├── core/          # S1_DK.BIN 核心运行时源码 (100% Zero-FPU)
+│   ├── plugins/       # .S1P 卡内插件源码（LUT.S1P, BACKUP.S1P, DEMO.S1P）
+│   └── tests/         # x86 宿主单元测试（Core Foundation + LUT Stage-1/Stage-2）
+├── tools/
+│   ├── build_lutista.py       # x86 单测 + ARM 交叉编译 + 安全审计 + SD 包导出
+│   ├── bake_s1l.py            # PC 端 .cube -> .S1L 离线预烘焙与示例生成脚本
+│   └── verify_lutista_qemu.py # GPU080 QEMU 端到端 UI/交互验收脚本
+└── out/sd_card/       # [本地构建产物, gitignored] 直接装卡部署包 + SHA256SUMS.txt
 ```
 
-## 快速构建与验证
+---
 
-```bash
-# 一键运行全部 x86 宿主测试 + ARM 交叉编译 + 安全门禁审计 + 导出 out/sd_card/
-python3 -B tools/build_lutista.py
+## 致谢（Acknowledgments）
 
-# GPU080 QEMU 端到端验收（默认复用 ../S1 的模拟器与测试盘，可通过 S1_DEVKIT_ROOT 覆盖）
-python3 -B tools/verify_lutista_qemu.py
-```
+本项目的底层卡引导底座、仿真验证、实时 3D-LUT 管线与插件化框架受益于以下优秀开源与社区项目，谨此致谢：
+
+- **[qh7574/lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit)** — 本项目的底层 Stage-1 卡启动引导底座、机内 Safe-Gate 刷机门禁、GPU080 QEMU 全系统模拟器与拟物实时网页控制台。
+- **[LumiMod/Luminol](https://github.com/LumiMod/Luminol)** — Lumix 卡端自定义固件、实时 3D-LUT 监看/直出与插件生态的先驱设计与核心灵感来源。
+- **[CraneBW/lumix-s1-mod](https://github.com/CraneBW/lumix-s1-mod)** — 同代 Panasonic Lumix DC-S1 固件修改与底层研究社区参考项目。
+- **[LumiMod/s5-emulator](https://github.com/LumiMod/s5-emulator)**、[LumiMod/Lumix_Tool](https://github.com/LumiMod/Lumix_Tool) 与 **[LumiMod/lumix-s5-v29-firmware](https://github.com/LumiMod/lumix-s5-v29-firmware)** — 同代松下平台硬件建模、固件格式与逆向工程研究参考。
+- **[QEMU](https://www.qemu.org/)** — 强大的开源处理器与全系统仿真底座。
+
+---
+
+## 许可证（License）
+
+本仓库采用 **GNU General Public License v2.0 or later（GPL-2.0-or-later）** 许可协议（与底层底座 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 保持完全一致），详见根目录 [LICENSE](LICENSE)。
