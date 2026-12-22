@@ -18,7 +18,7 @@
 ```bash
 # 在仓库根目录执行：
 
-# 1. 一键全量执行：x86 宿主单测 (Core + LUT) -> ARM 交叉编译 -> 安全门禁审计 -> 导出 out/sd_card/
+# 1. 一键全量执行：x86 宿主单测 (Core + LUT + UNLOCK) -> ARM 交叉编译 -> 安全门禁审计 -> 导出 out/sd_card/
 python3 -B tools/build_lutista.py
 
 # 2. 单独检查编译产物各函数栈深 (.su，硬门禁 <= 1024 B)
@@ -49,7 +49,7 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 `tools/build_lutista.py` 在每次打包时强制执行以下自动门禁，任何一项违背都会直接阻断构建；同时开发者必须遵守下列运行时红线：
 
 ### 2.1 编译期自动审计门禁 (`audit_elf_and_stack`)
-1. **Core Zero-FPU 铁律**：`S1_DK.BIN` 必须以 `-mfloat-abi=soft` 编译，且反汇编中 **0 条 VFP/NEON 指令**（防止破坏原厂无惰性上下文保存的中断/UI 线程 FPU 寄存器）。
+1. **Core 与常规插件 Zero-FPU 铁律**：`S1_DK.BIN` 及默认 `.S1P`（如 `UNLOCK.S1P`、`BACKUP.S1P`）必须以 `-mfloat-abi=soft` 编译，且反汇编中 **0 条 VFP/NEON 指令**（防止破坏原厂无惰性上下文保存的中断/UI 线程 FPU 寄存器；仅显式声明 `allow_neon=True` 的 `LUT.S1P` 允许 NEON）。
 2. **全局 Zero-ARM-BLX 铁律**：`S1_DK.BIN` 及全部 `.S1P` 反汇编中 **0 条 `blx 0x...` 立即数切 ARM 状态指令**（所有固件跳转必须是 Thumb `| 1u`）。
 3. **单函数栈上限 `<= 1024 B`**：所有 `.su` 文件中单个函数栈帧不得超过 `1024 B`（`uiTSK` 与 RTOS 任务栈极其紧缺；大数组必须放 `static` / `s1_heap`，局部较大的辅助渲染函数如 `render_toast`、`s1_ui_on_touch` 须标 `__attribute__((noinline))` 避免内联叠加调用方栈帧）。
 4. **严格对齐访问**：始终携带 `-mno-unaligned-access`，线格式（KV / `.S1L` / CDU 参数）严禁强转非对齐指针。
@@ -86,9 +86,18 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | `s1_photo` | `0x0025B178` | `%4==0` | `BL` | `03_program` | `BL 0x0025A8FE` (备 Still-DAG 构建器 2) | 是 |
 | `s1_photo` | `0x0025AB40` | `%4==0` | `INLINE` | `03_program` | 备 Still-DAG 构建器 3（调用点 `0x25B166` 为 `%4==2` 故挂入口） | 是 |
 | `s1_photo` | `0x0025A69C` | `%4==0` | `INLINE` | `03_program` | 备 Still-DAG 构建器 4（调用点 `0x25B17E` 为 `%4==2` 故挂入口） | 是 |
+| `s1_sched` | `0x002BD8AC` | `%4==0` | `BL` | `03_program` | `BL 0x00584530` (`UI_DisplayUpdate` 统一 `uiTSK` 调度器，承载 `LUT.S1P` 防抖与 `UNLOCK.S1P` 异步/懒刷新任务) | 是 |
 | `LUT.S1P` | `0x004A4B24` | `%4==0` | `BL` | `03_program` | `BL 0x004A552E` (`is_vlog_style` 实时监看格调放行) | 是 |
 | `LUT.S1P` | `0x004A4C00` | `%4==0` | `BL` | `03_program` | `BL 0x004A4AD2` (`lv_lut_apply` AVIO 9³ 硬件 LUT 注入) | 是 |
-| `LUT.S1P` | `0x002BD8AC` | `%4==0` | `BL` | `03_program` | `BL 0x00584530` (`UI_DisplayUpdate` 心跳钩子，70 ms 防抖异步切换 LUT) | 是 |
+| `UNLOCK.S1P` | `0x002B3004` | `%4==0` | `INLINE` | `03_program` | `slot_set_bus_mode` (`0x460CB570` 2×16b 序言，`dfs cmd 0x4E` 唯一总入口，仅作用于 Slot 2 SD) | 是 |
+
+#### 原子代码字补丁站点 (`07_postboot3`，由 `s1_deinit` 在 `dram_sleep` 前自动还原)
+
+| 模块 | 地址 | 对齐 | 原厂 32-bit 字 | 补丁 32-bit 字 | 含义 |
+| :--- | :--- | :---: | :--- | :--- | :--- |
+| `UNLOCK.S1P` | `0x013F9B48` | `%4==0` | `0x462CD900` (`bls; mov r4, r5`) | `0xBF00D900` (`bls; nop`) | 主录制时长上限钳位（600s/900s/1799s） |
+| `UNLOCK.S1P` | `0x013F78B0` | `%4==0` | `0xD1042801` (`cmp r0,#1; bne`) | `0xE0042801` (`cmp r0,#1; b`) | 外层区域 1799s 门禁 |
+| `UNLOCK.S1P` | `0x013F9A08` | `%4==0` | `0x4644D900` (`bls; mov r4, r8`) | `0xBF00D900` (`bls; nop`) | `C ∈ {2,4}` 900s 内层钳位 |
 
 ---
 
@@ -99,8 +108,8 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | Slot | 基址 | 当前分配 |
 | :---: | :--- | :--- |
 | `0` | `0x00E50000` | `LUT.S1P`（实时 3D-LUT 监看与直出烘焙） |
-| `1` | `0x00E60000` | 预留（如未来对焦/曝光辅助插件 `ASSIST.S1P`） |
-| `2` | `0x00E70000` | `BACKUP.S1P`（只读加密区/数据备份） |
+| `1` | `0x00E60000` | `UNLOCK.S1P`（视频录制不限时与 Slot 2 SD 总线修复，Zero-FPU） |
+| `2` | `0x00E70000` | `BACKUP.S1P`（只读加密区/数据备份，Zero-FPU） |
 | `3..15` | `0x00E80000..0x00F40000` | 空闲可用 |
 
 ### 4.2 插件接入最小骨架
@@ -124,7 +133,7 @@ static const S1UiPluginDesc S_DESC = {
 
 __attribute__((section(".text.plugin_init")))
 int plugin_init(const S1SdkApi *api) {
-    if (!api || api->abi_major != S1_SDK_ABI_MAJOR || api->abi_minor < 2u)
+    if (!api || api->abi_major != S1_SDK_ABI_MAJOR || api->abi_minor < 3u)
         return -1;
     s_api = api;
     return api->ui_register_plugin(&S_DESC) >= 0 ? 0 : -2;
@@ -151,6 +160,9 @@ int plugin_init(const S1SdkApi *api) {
 | exFAT 内存卡中文或长文件名 LUT 扫不出 | 原厂 Linux `dfs` IPC 目录接口在 exFAT 上会跳过部分长/非 ASCII 文件名 | 支持可选 `LUT\LIST.TXT` 清单自动补全，并与 `dfs` 枚举去重合并 |
 | 异步生成缓存进度卡死/关机黑屏卡住 | 在后台工作线程直接调用了仅限 `uiTSK` 的原厂 `COMMIT_UI`/Style/AVIO 接口 | 进度条改写 `0x026D22D8` 脏标志，Style/AVIO 同步通过 `s_deferred_uitsk_sync` 延迟回 `uiTSK` 执行 |
 | 主菜单内触摸穿透到底层原厂菜单 | 仅屏蔽物理按键包未拦截 `uiTSK` 触摸消息 `0x00124410` | 在 `0x005F1654`（`%4==0`）挂钩 `ui_on_touch_msg_free`，主菜单全量接管+清零，浮窗按内外区域智能透传 |
+| 取景器（EVF 60/120fps）下浮窗与主面板被压缩至左半屏 | 旧视口检测读取 PB1 副表 `0x04960CB0`（EVF 下残留 LCD `1024×682`），且 EVF 120fps（`mode 12`）为 `1600×600` 顶半带叠加硬件 `2×` 纵向拉伸（`phys_scale_y = 0.5f`） | 改读 PB1 主 OSD 描述符 `0x049363A0`（按 `EGLSurface` 精确匹配）+ `0x047952D4`；EVF 120fps 在 `load_base_path_matrix()` 注入零 FPU `Translate(0, surf_h/2) * Scale(1.0, 0.5)` 预补偿 |
+| `UNLOCK` 视频录制不限时在菜单内任何时候均报「录像中禁止修改」 | 早期空闲门禁读取了仅在 Live View 有效的 `0x029045B0`/`0x026D1894` 以及属于 PLL 时钟档位而非录像标志的 `0x026D9688` | 替换为三字双采样纯 RTOS 录像空闲门禁（`0x026D96BC` / `0x026D96C0` / `0x026DC700`），菜单/取景/回放/拍照/冷启均准确判为空闲 |
+| DC-S1 实机 `UNLOCK` 的 SD B: 卡槽始终显示「无卡」 | DC-S1 上 `*(0x026D176C) == 0` 将 `A:`/`B:` 双槽统一交由 Linux CPU3 `dfs` + `sdd.ko` 管理，RTOS 侧 `0x026E09CC` 恒为 `NULL`；且 `0x0048FF2A` 的 `0x1030` 返回 `ctx[0x3F4]` 错误计数而非 `ioctl 7` `card_type` | 改为在 `uiTSK` 通过 `dfs` IPC `0x0048F662` (`cmd 0x21`) + `0x0048FF2A` (`cmd 0x4D`) 懒轮询实时状态，并在 `0x002B3004` (`cmd 0x4E` 总入口) 安装 Slot-2 隔离 Inline Hook |
 
 ---
 
@@ -158,10 +170,10 @@ int plugin_init(const S1SdkApi *api) {
 
 ### 6.1 常规更新（无需重刷机内 NAND、无需抠电池）
 1. 拨动相机电源开关至 **OFF**（触发 `dram_sleep` 自动卸载，等待写卡灯熄灭）。
-2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`BACKUP.S1P` 拷贝至存储卡根目录。
+2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`BACKUP.S1P` 拷贝至存储卡根目录。
 3. 在 Windows PowerShell 核对卡内文件 SHA-256 与 `out/sd_card/SHA256SUMS.txt` 完全一致：
    ```powershell
-   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\BACKUP.S1P -Algorithm SHA256
+   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\UNLOCK.S1P,F:\BACKUP.S1P -Algorithm SHA256
    ```
 4. 插卡拨至 **ON**，Stage-1 自动完成双哈希校验并加载新版运行时。
 
