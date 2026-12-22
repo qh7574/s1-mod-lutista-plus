@@ -444,6 +444,30 @@ static void draw_brand_mark_centered(int32_t surf_h, int32_t box_x, int32_t box_
     draw_brand_mark(surf_h, x, y, sz);
 }
 
+static void draw_menu_footer(int32_t surf_h, int32_t px, int32_t py, int32_t pw, int32_t ph,
+                             int32_t ftr_h, int hi, uint8_t f_sub, uint8_t f_file,
+                             uint32_t badge_col, const char *badge,
+                             const char *hint, const char *tab_file) {
+    int32_t fy = py + ph - ftr_h;
+
+    draw_rect(surf_h, px + 1, fy, pw - 2, ftr_h - 1, COL_BG_HDR, VG_FILL_PATH);
+    draw_rect(surf_h, px, fy, pw, 1, COL_BORDER, VG_FILL_PATH);
+    draw_text(surf_h, px + 18, fy + (ftr_h - (int32_t)f_sub) / 2, f_sub, badge_col, badge);
+
+    if (hint && hint[0]) {
+        draw_text_center(surf_h, px + pw / 2, fy + ftr_h / 2, f_sub, COL_TEXT_MUTED, hint);
+    }
+
+    if (tab_file && tab_file[0]) {
+        int32_t est_w = estimate_text_px(tab_file, f_file);
+        int32_t r_pad = hi ? 16 : 12;
+        int32_t fx = px + pw - r_pad - est_w;
+        int32_t min_fx = px + pw - (hi ? 240 : 176);
+        if (fx < min_fx) fx = min_fx;
+        draw_text(surf_h, fx, fy + (ftr_h - (int32_t)f_file) / 2, f_file, COL_TEXT_MUTED, tab_file);
+    }
+}
+
 static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
     /* Opaque clear strictly inside active raw framebuffer viewport (OpenVG Y=0 is bottom!).
      * On EVF 120fps (s_evf_half_y=1), logical vp_h=1200 maps onto top 600 framebuffer rows. */
@@ -534,12 +558,10 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
             }
         }
 
-        int32_t fy = py + ph - ftr_h;
-        draw_rect(surf_h, px + 1, fy, pw - 2, ftr_h - 1, COL_BG_HDR, VG_FILL_PATH);
-        draw_rect(surf_h, px, fy, pw, 1, COL_BORDER, VG_FILL_PATH);
-        draw_text(surf_h, px + 18, fy + (ftr_h - (int32_t)f_sub) / 2, f_sub, COL_ORANGE, "INPUT");
-        draw_text(surf_h, px + pw - (hi ? 660 : 480), fy + (ftr_h - (int32_t)f_sub) / 2,
-                  f_sub, COL_TEXT_MUTED, "方向键:选字  SET:输入/OK  Fn1:退格  BACK:取消|Move:Dir  SET:Type/OK  BACK:Cancel");
+        draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
+                         COL_ORANGE, "INPUT",
+                         "方向键:选字  SET:输入/OK  Fn1:退格  BACK:取消|Move:Dir  SET:Type/OK  BACK:Cancel",
+                         s1_ui_get_tab_file(st->active_tab));
         return;
     }
 
@@ -624,47 +646,47 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         }
 
         /* Picker Footer */
-        int32_t fy = py + ph - ftr_h;
-        draw_rect(surf_h, px + 1, fy, pw - 2, ftr_h - 1, COL_BG_HDR, VG_FILL_PATH);
-        draw_rect(surf_h, px, fy, pw, 1, COL_BORDER, VG_FILL_PATH);
-        draw_text(surf_h, px + 18, fy + (ftr_h - (int32_t)f_sub) / 2, f_sub, COL_ORANGE, "LIST");
-        draw_text(surf_h, px + pw - (hi ? 620 : 450), fy + (ftr_h - (int32_t)f_sub) / 2,
-                  f_sub, COL_TEXT_MUTED, "上下:选择  SET:应用  BACK:取消|UP/DN:Select  SET:Apply  BACK:Cancel");
+        draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
+                         COL_ORANGE, "LIST",
+                         "上下:选择  SET:应用  BACK:取消|UP/DN:Select  SET:Apply  BACK:Cancel",
+                         s1_ui_get_tab_file(st->active_tab));
         return;
     }
 
     int tab_foc = s1_ui_is_tab_focused();
-    uint8_t total_tabs = (uint8_t)(st->plugin_count + 1u);
-    int32_t file_w = hi ? 228 : 174;
-    int32_t avail_w = pw - brand_w - file_w;
-    int32_t tab_w = hi ? 248 : 182;
-    if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
-        tab_w = avail_w / (int32_t)total_tabs;
-    int32_t tx = px + brand_w;
-
-    for (uint8_t t = 0u; t < total_tabs && tx + tab_w <= px + pw - file_w + 4; ++t) {
-        int active = (t == st->active_tab);
-        if (active && tab_foc) {
-            /* Focused Tab style: flush full-height solid Movie Orange + centered white text */
-            draw_rect(surf_h, tx, py + 1, tab_w, hdr_h - 1, COL_ORANGE, VG_FILL_PATH);
-            draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
-        } else if (active) {
-            /* Current Page Tab style: top orange accent bar + seamless body fill extending into list! */
-            draw_rect(surf_h, tx, py + 1, tab_w, hdr_h + 1, COL_BG_PANEL, VG_FILL_PATH);
-            draw_rect(surf_h, tx, py + 1, tab_w, 5, COL_ORANGE, VG_FILL_PATH);
-            draw_rect(surf_h, tx, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
-            draw_rect(surf_h, tx + tab_w - 1, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
-            draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2 + 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
-        } else {
-            /* Inactive Tab: flush header bg + right vertical hairline divider + centered muted text */
-            draw_rect(surf_h, tx + tab_w - 1, py + 1, 1, hdr_h - 1, COL_BORDER, VG_FILL_PATH);
-            draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_i, COL_TEXT_MUTED, s1_ui_get_tab_title(t));
-        }
-        tx += tab_w;
-    }
     const char *sub_title = s1_ui_get_subpage_title();
-    draw_text_center(surf_h, px + pw - (hi ? 112 : 84), py + hdr_h / 2,
-                     f_file, COL_TEXT_MUTED, sub_title ? sub_title : s1_ui_get_tab_file(st->active_tab));
+    if (sub_title != 0) {
+        draw_text(surf_h, px + brand_w + 24, py + (hdr_h - (int32_t)f_tab_a) / 2,
+                  f_tab_a, COL_ORANGE, sub_title);
+    } else {
+        uint8_t total_tabs = (uint8_t)(st->plugin_count + 1u);
+        int32_t avail_w = pw - brand_w;
+        int32_t tab_w = hi ? 248 : 182;
+        if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
+            tab_w = avail_w / (int32_t)total_tabs;
+        int32_t tx = px + brand_w;
+
+        for (uint8_t t = 0u; t < total_tabs && tx + tab_w <= px + pw + 4; ++t) {
+            int active = (t == st->active_tab);
+            if (active && tab_foc) {
+                /* Focused Tab style: flush full-height solid Movie Orange + centered white text */
+                draw_rect(surf_h, tx, py + 1, tab_w, hdr_h - 1, COL_ORANGE, VG_FILL_PATH);
+                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
+            } else if (active) {
+                /* Current Page Tab style: top orange accent bar + seamless body fill extending into list! */
+                draw_rect(surf_h, tx, py + 1, tab_w, hdr_h + 1, COL_BG_PANEL, VG_FILL_PATH);
+                draw_rect(surf_h, tx, py + 1, tab_w, 5, COL_ORANGE, VG_FILL_PATH);
+                draw_rect(surf_h, tx, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
+                draw_rect(surf_h, tx + tab_w - 1, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
+                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2 + 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
+            } else {
+                /* Inactive Tab: flush header bg + right vertical hairline divider + centered muted text */
+                draw_rect(surf_h, tx + tab_w - 1, py + 1, 1, hdr_h - 1, COL_BORDER, VG_FILL_PATH);
+                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_i, COL_TEXT_MUTED, s1_ui_get_tab_title(t));
+            }
+            tx += tab_w;
+        }
+    }
 
     /* Middle 7-Row Hairline-Separated List (no individual item boxes!) */
     const S1UiItem *items[32];
@@ -775,16 +797,15 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         }
     }
 
-    /* Bottom Telemetry Bar */
-    int32_t fy = py + ph - ftr_h;
-    draw_rect(surf_h, px + 1, fy, pw - 2, ftr_h - 1, COL_BG_HDR, VG_FILL_PATH);
-    draw_rect(surf_h, px, fy, pw, 1, COL_BORDER, VG_FILL_PATH);
-    draw_text(surf_h, px + 18, fy + (ftr_h - (int32_t)f_sub) / 2, f_sub,
-              tab_foc ? COL_ORANGE : COL_CYAN, tab_foc ? "TABS" : "CORE OK");
-    draw_text(surf_h, px + pw - (hi ? 740 : 570), fy + (ftr_h - (int32_t)f_sub) / 2,
-              f_sub, COL_TEXT_MUTED,
-              tab_foc ? "左右:切Tab  下/SET:进列表  BACK:退|L/R:Switch Tab  DN/SET:Items  BACK:Exit"
-                      : "上到顶:切Tab  左右:调值  SET:展开  BACK:退|UP:Tabs  L/R:Val  SET:Open  BACK:Exit");
+    /* Bottom Telemetry Bar (Left badge | Centered hints | Right plugin filename) */
+    uint32_t    ftr_col  = (sub_title || tab_foc) ? COL_ORANGE : COL_CYAN;
+    const char *ftr_tag  = sub_title ? "SUB" : (tab_foc ? "TABS" : "CORE OK");
+    const char *ftr_hint = sub_title
+        ? "上下:选择  左右:调值  SET:展开  BACK:返回|UP/DN:Item  L/R:Val  SET:Open  BACK:Back"
+        : (tab_foc ? "左右:切Tab  下/SET:进列表  BACK:退|L/R:Switch Tab  DN/SET:Items  BACK:Exit"
+                   : "上到顶:切Tab  左右:调值  SET:展开  BACK:退|UP:Tabs  L/R:Val  SET:Open  BACK:Exit");
+    draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
+                     ftr_col, ftr_tag, ftr_hint, s1_ui_get_tab_file(st->active_tab));
 }
 
 static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {

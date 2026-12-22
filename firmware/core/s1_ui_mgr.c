@@ -243,6 +243,14 @@ static int act_core_save(void *ctx) {
 }
 
 static void ui_sync_long_press_bindings(void);
+static void ui_check_hotkey_conflict(uint8_t changed_idx);
+
+static void on_inj_float_hotkey_chg(int32_t nv) {
+    (void)nv;
+    ui_sync_long_press_bindings();
+    if (s_ui.active_tab < s_ui.plugin_count)
+        ui_check_hotkey_conflict(s_ui.active_tab);
+}
 
 static void on_global_float_chg(int32_t v) {
     s_ui.global_float_en = v ? 1u : 0u;
@@ -658,11 +666,6 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
         int32_t nv = (*it->u.enm.val + (dir > 0 ? 1 : -1) + n) % n;
         *it->u.enm.val = nv;
         if (it->u.enm.on_change) it->u.enm.on_change(nv);
-        if (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_ui.active_tab < s_ui.plugin_count &&
-            it == &s_plugins[s_ui.active_tab].inj_float_key) {
-            ui_sync_long_press_bindings();
-            ui_check_hotkey_conflict(s_ui.active_tab);
-        }
     } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
         uint16_t pcnt = s1_ui_picker_count(it);
         if (pcnt > 0u) {
@@ -1367,8 +1370,7 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
             }
         } else if (vy < hdr_h && s_ui.nav_depth == 0u && vx >= brand_w) {
             uint8_t total_tabs = (uint8_t)(s_ui.plugin_count + 1u);
-            int32_t file_w = hi ? 228 : 174;
-            int32_t avail_w = vp_w - brand_w - file_w;
+            int32_t avail_w = vp_w - brand_w;
             int32_t tab_w = hi ? 248 : 182;
             if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
                 tab_w = avail_w / (int32_t)total_tabs;
@@ -1550,14 +1552,17 @@ int s1_ui_register_plugin(const S1UiPluginDesc *desc) {
     r->inj_float_en.u.toggle.val = &r->float_en;
     r->inj_float_en.u.toggle.on_change = 0;
 
-    r->inj_float_key.type = S1_UI_ENUM;
+    r->inj_float_key.type = S1_UI_PICKER;
     r->inj_float_key.flags = 0u;
     r->inj_float_key.persist_id = 0u;
     r->inj_float_key.label = "浮窗呼出快捷键|Float Hotkey";
-    r->inj_float_key.u.enm.val = &r->float_hotkey;
-    r->inj_float_key.u.enm.opts = S_HOTKEY_OPTS;
-    r->inj_float_key.u.enm.count = S1_UI_HOTKEY_OPT_COUNT;
-    r->inj_float_key.u.enm.on_change = 0;
+    r->inj_float_key.u.picker.val       = &r->float_hotkey;
+    r->inj_float_key.u.picker.opts      = S_HOTKEY_OPTS;
+    r->inj_float_key.u.picker.count     = S1_UI_HOTKEY_OPT_COUNT;
+    r->inj_float_key.u.picker.get_count = 0;
+    r->inj_float_key.u.picker.get_label = 0;
+    r->inj_float_key.u.picker.ctx       = 0;
+    r->inj_float_key.u.picker.on_change = on_inj_float_hotkey_chg;
 
     /* Restore persisted values from s1_kv before first render! */
     ui_persist_plugin_items(r, 0);

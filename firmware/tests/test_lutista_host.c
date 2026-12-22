@@ -385,10 +385,23 @@ static void test_lutista_ui_e2e(void) {
     send_press(0x00000010u, 0u, 68u, S1_KEY_SCOPE_MENU); /* SET #2 */
     assert(g_confirm_ran == 1);
 
-    /* Hotkey conflict detection: change LUT hotkey (idx 6) from Fn1(0) to Fn2(1) -> warns conflict with ASSIST! */
+    /* Hotkey full-page S1_UI_PICKER & conflict detection:
+     * Open picker via RIGHT (or SET), DOWN->Fn2, BACK cancels without conflict;
+     * reopen via SET, DOWN->Fn2, SET applies Fn2(1) -> warns conflict with ASSIST! */
     send_press(0x00000008u, 0u, 69u, S1_KEY_SCOPE_MENU); /* idx 5 inj_float_en */
-    send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* idx 6 inj_float_key */
-    send_press(0x00000002u, 0u, 71u, S1_KEY_SCOPE_MENU); /* RIGHT -> Fn2 */
+    send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* idx 6 inj_float_key (S1_UI_PICKER) */
+    assert(items[6]->type == S1_UI_PICKER);
+    send_press(0x00000002u, 0u, 70u, S1_KEY_SCOPE_MENU); /* RIGHT expands full-list hotkey picker */
+    assert(s1_ui_get_active_picker(&pcur) == items[6] && pcur == 0u);
+    send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* DOWN -> cursor 1 (Fn2) */
+    assert(s1_ui_get_active_picker(&pcur) == items[6] && pcur == 1u);
+    send_press(0x00000080u, 0u, 70u, S1_KEY_SCOPE_MENU); /* BACK cancels without applying */
+    assert(s1_ui_get_active_picker(0) == 0 && *items[6]->u.picker.val == 0);
+    send_press(0x00000010u, 0u, 70u, S1_KEY_SCOPE_MENU); /* SET expands hotkey picker */
+    assert(s1_ui_get_active_picker(&pcur) == items[6] && pcur == 0u);
+    send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* DOWN -> Fn2 (1) */
+    send_press(0x00000010u, 0u, 71u, S1_KEY_SCOPE_MENU); /* SET confirms Fn2 -> conflict with ASSIST! */
+    assert(s1_ui_get_active_picker(0) == 0 && *items[6]->u.picker.val == 1);
     uint8_t tkind = 0u;
     const char *tmsg = s1_ui_get_toast(&tkind);
     assert(tmsg != 0 && tkind == S1_UI_TOAST_WARN && strstr(tmsg, "冲突") != 0);
@@ -571,6 +584,22 @@ static void test_toast_wrap_and_touch_ui(void) {
     /* Tap Row 2 INT slider at right edge (bar_x=682, bar_w=150 -> vx=832 -> raw_x=520, vy=280 -> raw_y=197) -> 100! */
     touch_tap(520u, 197u, 1);
     assert(g_lut_str == 100);
+
+    /* Tap Row 6 (inj_float_key S1_UI_PICKER) -> opens full-page hotkey picker -> tap row 1 (Fn2) -> applies & warns conflict!
+     * Then reopen & tap row 0 (Fn1) so the subsequent Fn1 long-press Float touch test binds cleanly. */
+    const S1UiItem *t_items[16];
+    assert(s1_ui_get_active_items(t_items, 16u) == 7u && t_items[6]->type == S1_UI_PICKER);
+    touch_tap(200u, 414u, 1); /* row 6 vy=588 -> raw_y=414 */
+    assert(s1_ui_get_active_picker(0) == t_items[6]);
+    touch_tap(200u, 143u, 1); /* picker row 1 (Fn2) vy=203 -> raw_y=143 */
+    assert(s1_ui_get_active_picker(0) == 0 && *t_items[6]->u.picker.val == 1);
+    uint8_t hk_kind = 0u;
+    const char *hk_toast = s1_ui_get_toast(&hk_kind);
+    assert(hk_toast != 0 && hk_kind == S1_UI_TOAST_WARN && strstr(hk_toast, "冲突") != 0);
+    touch_tap(200u, 414u, 1); /* reopen hotkey picker */
+    assert(s1_ui_get_active_picker(0) == t_items[6]);
+    touch_tap(200u, 89u, 1);  /* picker row 0 (Fn1) vy=126 -> raw_y=89 */
+    assert(s1_ui_get_active_picker(0) == 0 && *t_items[6]->u.picker.val == 0);
 
     /* Tap Brand cell (vx=80 -> raw_x=50, vy=40 -> raw_y=28) -> closes Main Menu & still consumes touch (1)! */
     touch_tap(50u, 28u, 1);
