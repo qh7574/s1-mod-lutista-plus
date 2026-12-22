@@ -82,6 +82,8 @@ typedef enum {
     S1_KEY_ID_JOY_UP       = 29u, /* b2 0x00000004 */
     S1_KEY_ID_JOY_DOWN     = 30u, /* b2 0x00000008 */
     S1_KEY_ID_JOY_CENTER   = 31u, /* b2 0x00000010 */
+    S1_KEY_ID_CTRL_DIAL_L  = 32u, /* b0 0x04000000 (Rear Control Wheel CCW / Left) */
+    S1_KEY_ID_CTRL_DIAL_R  = 33u, /* b0 0x08000000 (Rear Control Wheel CW / Right) */
     S1_KEY_ID_COUNT
 } S1KeyId;
 

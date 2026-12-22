@@ -741,12 +741,16 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
 
     if (s_ui.mode == S1_UI_MODE_FLOAT) {
         /* Unified 2-Row Float Mapping:
-         *   Dials (ALWAYS active regardless of D-pad row focus):
+         *   Rear Control Wheel: ALWAYS equivalent to LEFT / RIGHT (CCW=LEFT, CW=RIGHT)
+         *   Front/Rear Dials (ALWAYS active regardless of D-pad row focus):
          *     FRONT_DIAL -> switch Row 1 tab; REAR_DIAL -> adjust Row 2 option/value
          *   Directional keys (unified with Main Menu Tab Bar + List):
          *     Row 1 focused: LEFT/RIGHT switch tab, DOWN/SET enter Row 2
          *     Row 2 focused: LEFT/RIGHT adjust option/value, UP return to Row 1, SET trigger
          */
+        if (k == S1_KEY_ID_CTRL_DIAL_L)      k = S1_KEY_ID_LEFT;
+        else if (k == S1_KEY_ID_CTRL_DIAL_R) k = S1_KEY_ID_RIGHT;
+
         if (k == S1_KEY_ID_FRONT_DIAL_L) {
             if (cnt > 0u) set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
             s_ui.dirty = 1u;
@@ -786,6 +790,12 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         }
         if (s_ui.dirty) s1_ui_invalidate();
         return S1_KEY_CONSUME_ALL;
+    }
+
+    /* Rear Control Wheel in Main Menu: ALWAYS equivalent to UP / DOWN (CCW=UP, CW=DOWN) */
+    if (s_ui.mode == S1_UI_MODE_MENU) {
+        if (k == S1_KEY_ID_CTRL_DIAL_L)      k = S1_KEY_ID_UP;
+        else if (k == S1_KEY_ID_CTRL_DIAL_R) k = S1_KEY_ID_DOWN;
     }
 
     /* Pure-ASCII English Text Input Modal (highest priority in Menu mode) */

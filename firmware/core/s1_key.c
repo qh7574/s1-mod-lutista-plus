@@ -47,6 +47,8 @@ static const S1KeyDesc S_KEY_MAP[S1_KEY_ID_COUNT] = {
     [S1_KEY_ID_JOY_UP]       = { 2u, 0x00000004u },
     [S1_KEY_ID_JOY_DOWN]     = { 2u, 0x00000008u },
     [S1_KEY_ID_JOY_CENTER]   = { 2u, 0x00000010u },
+    [S1_KEY_ID_CTRL_DIAL_L]  = { 0u, 0x04000000u },
+    [S1_KEY_ID_CTRL_DIAL_R]  = { 0u, 0x08000000u },
 };
 
 typedef struct {
@@ -86,10 +88,10 @@ static void clear_key_in_pkt(uint32_t *pkt, uint16_t kid) {
     pkt[base + 3u] &= ~mask; /* rel  */
 }
 
-/* Exact bitmasks of mapped user buttons, dials, and joystick directions.
+/* Exact bitmasks of mapped user buttons, dials, control wheel, and joystick directions.
  * Unmapped hardware switch bits in pkt[0..11] (ON/OFF power lever, mode dial,
  * drive dial, AF/MF lever, lock switch, card-door switch) MUST NEVER be cleared! */
-#define S1_KEY_USER_MASK_B0 0x03F86FFFu
+#define S1_KEY_USER_MASK_B0 0x0FF86FFFu
 #define S1_KEY_USER_MASK_B1 0x0000400Fu
 #define S1_KEY_USER_MASK_B2 0x0000001Fu
 

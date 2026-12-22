@@ -485,7 +485,7 @@ static void test_v22_heap_style_and_text_input(void) {
     assert(strcmp(pr.detail, "TEST.CUBE") == 0);
     uint32_t lpkt[22];
     memset(lpkt, 0, sizeof(lpkt));
-    lpkt[0] = lpkt[1] = 0x80010180u; /* HW power/switch bits (0x80010000) + BACK + SHUTTER_HALF (0x0180) */
+    lpkt[0] = lpkt[1] = 0x8C010180u; /* HW power/switch bits (0x80010000) + CTRL_DIAL (0x0C000000) + BACK + SHUTTER_HALF (0x0180) */
     lpkt[4] = lpkt[5] = 0x00020001u; /* HW dial/switch bit (0x00020000) + FRONT_DIAL_L (0x0001) */
     lpkt[8] = lpkt[9] = 0x00000101u; /* HW switch bit (0x00000100) + JOY_LEFT (0x0001) */
     s1_key_process_packet(lpkt, 200u, S1_KEY_SCOPE_MENU);
@@ -603,6 +603,92 @@ static void test_toast_wrap_and_touch_ui(void) {
     printf("[PASS] test_toast_wrap_and_touch_ui\n");
 }
 
+static void test_control_wheel_scrolling(void) {
+    mock_fs_reset();
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
+    s1_hook_init(0);
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+    g_lut_en = 1; g_lut_preset = 0; g_lut_str = 50;
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+    s1_ui_set_loading_owner(1, "ASSIST.S1P");
+    assert(s1_ui_register_plugin(&G_AST_DESC) == 1);
+
+    /* 1. Main Menu: Control Wheel ALWAYS equals UP (CCW 0x04000000) / DOWN (CW 0x08000000),
+     *    zero conflict with Tab switching, and clears b0 0x0C000000 (zero leak to stock!). */
+    s1_ui_open_menu();
+    assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
+    uint32_t wpkt[22];
+    memset(wpkt, 0, sizeof(wpkt));
+    wpkt[0] = wpkt[1] = 0x08000000u; /* CONTROL_DIAL_RIGHT (CW == DOWN) -> enters list at row 0! */
+    s1_key_process_packet(wpkt, 600u, S1_KEY_SCOPE_MENU);
+    assert(s1_ui_get_state()->active_tab == 0u && s1_ui_is_tab_focused() == 0 &&
+           s1_ui_get_active_cursor() == 0u && wpkt[0] == 0u && wpkt[1] == 0u);
+
+    /* 2. Main Menu Option List: CW/CCW matches DOWN/UP identically including Tab bar boundary! */
+    send_press(0x08000000u, 0u, 602u, S1_KEY_SCOPE_MENU); /* CW (DOWN) -> row 1 */
+    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 1u);
+    send_press(0x04000000u, 0u, 604u, S1_KEY_SCOPE_MENU); /* CCW (UP) -> row 0 */
+    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 0u);
+    send_press(0x04000000u, 0u, 606u, S1_KEY_SCOPE_MENU); /* CCW (UP) at row 0 -> back to Tab bar! */
+    assert(s1_ui_is_tab_focused() == 1 && s1_ui_get_state()->active_tab == 0u);
+    send_press(0x04000000u, 0u, 608u, S1_KEY_SCOPE_MENU); /* CCW (UP) on Tab bar -> bottom row (6)! */
+    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 6u);
+    send_press(0x08000000u, 0u, 610u, S1_KEY_SCOPE_MENU); /* CW (DOWN) at last row -> back to Tab bar! */
+    assert(s1_ui_is_tab_focused() == 1);
+    send_press(0x08000000u, 0u, 612u, S1_KEY_SCOPE_MENU); /* CW (DOWN) -> row 0 */
+    assert(s1_ui_is_tab_focused() == 0 && s1_ui_get_active_cursor() == 0u);
+
+    /* 3. Expanded Picker: Control Wheel equals UP/DOWN and scrolls picker options! */
+    send_press(0x08000000u, 0u, 614u, S1_KEY_SCOPE_MENU); /* CW (DOWN) -> row 1 (PICKER) */
+    send_press(0x00000010u, 0u, 616u, S1_KEY_SCOPE_MENU); /* SET -> expand picker (cursor=0) */
+    uint16_t pcur = 0u;
+    assert(s1_ui_get_active_picker(&pcur) == &G_LUT_MAIN[1] && pcur == 0u);
+    send_press(0x08000000u, 0u, 618u, S1_KEY_SCOPE_MENU); /* CW (DOWN) -> cursor 1 */
+    assert(s1_ui_get_active_picker(&pcur) != 0 && pcur == 1u);
+    send_press(0x04000000u, 0u, 620u, S1_KEY_SCOPE_MENU); /* CCW (UP) -> cursor 0 */
+    assert(s1_ui_get_active_picker(&pcur) != 0 && pcur == 0u);
+    send_press(0x00000080u, 0u, 622u, S1_KEY_SCOPE_MENU); /* BACK closes picker */
+
+    /* 4. 4x10 ASCII Keyboard Modal: Control Wheel equals UP/DOWN (row -1 / row +1)! */
+    g_txt_done = 0; g_txt_ok = 0; g_txt_res[0] = '\0';
+    assert(s1_ui_open_text_input("Test", "", 15u, on_test_txt_done, 0) == 0);
+    /* Starts at (row=1, col=0) = 'A'; CCW (UP) -> (row=0, col=0) = '0'! */
+    send_press(0x04000000u, 0u, 624u, S1_KEY_SCOPE_MENU);
+    send_press(0x00000010u, 0u, 626u, S1_KEY_SCOPE_MENU); /* SET -> '0' */
+    send_press(0x08000000u, 0u, 628u, S1_KEY_SCOPE_MENU); /* CW (DOWN) -> (row=1, col=0) = 'A' */
+    send_press(0x08000000u, 0u, 629u, S1_KEY_SCOPE_MENU); /* CW (DOWN) -> (row=2, col=0) = 'K' */
+    send_press(0x00000010u, 0u, 630u, S1_KEY_SCOPE_MENU); /* SET -> '0K' */
+    send_press(0x00000080u, 0u, 632u, S1_KEY_SCOPE_MENU); /* BACK cancels */
+    assert(g_txt_done == 1 && g_txt_ok == 0 && strcmp(g_txt_res, "0K") == 0);
+    s1_ui_close();
+
+    /* 5. Live View 2-Row Float: Control Wheel ALWAYS equals LEFT (CCW) / RIGHT (CW)! */
+    uint32_t fpkt[22];
+    memset(fpkt, 0, sizeof(fpkt)); fpkt[0] = fpkt[1] = 0x00080000u;
+    s1_key_process_packet(fpkt, 700u, S1_KEY_SCOPE_LIVEVIEW);
+    memset(fpkt, 0, sizeof(fpkt)); fpkt[0] = 0x00080000u; /* held without new trig */
+    s1_key_process_packet(fpkt, 745u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT && s1_ui_is_float_row2_focused() == 0);
+    memset(wpkt, 0, sizeof(wpkt));
+    wpkt[0] = wpkt[1] = 0x08000000u; /* CW (RIGHT) on Row 1 -> tab 1 (PICKER) & zero leak! */
+    s1_key_process_packet(wpkt, 748u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_active_cursor() == 1u && g_lut_preset == 0 && wpkt[0] == 0u && wpkt[1] == 0u);
+    send_press(0x04000000u, 0u, 749u, S1_KEY_SCOPE_LIVEVIEW); /* CCW (LEFT) on Row 1 -> tab 0 */
+    assert(s1_ui_get_active_cursor() == 0u);
+    send_press(0x08000000u, 0u, 750u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) on Row 1 -> tab 1 */
+    send_press(0x00000008u, 0u, 751u, S1_KEY_SCOPE_LIVEVIEW); /* DOWN -> focus Row 2 */
+    assert(s1_ui_is_float_row2_focused() == 1);
+    send_press(0x08000000u, 0u, 752u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) on Row 2 -> KODAK (1) */
+    assert(g_lut_preset == 1);
+    send_press(0x04000000u, 0u, 754u, S1_KEY_SCOPE_LIVEVIEW); /* CCW (LEFT) on Row 2 -> V-LOG (0) */
+    assert(g_lut_preset == 0);
+    s1_ui_close();
+    printf("[PASS] test_control_wheel_scrolling\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_kv_ab_pingpong();
@@ -610,6 +696,7 @@ int main(void) {
     test_lutista_ui_e2e();
     test_v22_heap_style_and_text_input();
     test_toast_wrap_and_touch_ui();
+    test_control_wheel_scrolling();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }
