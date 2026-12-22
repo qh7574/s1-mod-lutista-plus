@@ -452,20 +452,18 @@ int s1_ui_wrap_two_lines(const char *s, uint8_t sz, int32_t max_px,
     return line2[0] ? 2 : 1;
 }
 
-static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
-    if (!rec || !rec->in_use || rec->kv < 0 || !rec->desc) return;
-    if (rec->desc->float_items && rec->desc->float_count > 0u) {
-        if (save) {
-            (void)s1_kv_set_i32(rec->kv, "_flt_en", rec->float_en ? 1 : 0);
-            (void)s1_kv_set_i32(rec->kv, "_flt_hk", rec->float_hotkey);
-        } else {
-            int32_t v = 0;
-            if (s1_kv_get_i32(rec->kv, "_flt_en", &v) == S1_KV_OK) rec->float_en = v ? 1 : 0;
-            if (s1_kv_get_i32(rec->kv, "_flt_hk", &v) == S1_KV_OK && v >= 0 && v < (int32_t)S1_UI_HOTKEY_OPT_COUNT) rec->float_hotkey = v;
+static void ui_persist_items_list(S1KvHandle kv, const S1UiItem *items, uint16_t count,
+                                  int save, uint8_t depth) {
+    if (!items || count == 0u || depth >= S1_UI_NAV_DEPTH) return;
+    for (uint16_t i = 0u; i < count; ++i) {
+        const S1UiItem *it = &items[i];
+        if (it->type == S1_UI_SUBPAGE) {
+            if (it->u.subpage.page && it->u.subpage.page->items && it->u.subpage.page->count > 0u) {
+                ui_persist_items_list(kv, it->u.subpage.page->items, it->u.subpage.page->count,
+                                      save, (uint8_t)(depth + 1u));
+            }
+            continue;
         }
-    }
-    for (uint16_t i = 0u; i < rec->desc->main_count; ++i) {
-        const S1UiItem *it = &rec->desc->main_items[i];
         if (!(it->flags & S1_UI_FLAG_PERSIST) || it->persist_id == 0u) continue;
         char k[16];
         make_persist_key(it->persist_id, k);
@@ -477,10 +475,10 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
         if (!vp) continue;
 
         if (save) {
-            (void)s1_kv_set_i32(rec->kv, k, *vp);
+            (void)s1_kv_set_i32(kv, k, *vp);
         } else {
             int32_t v = 0;
-            if (s1_kv_get_i32(rec->kv, k, &v) == S1_KV_OK) {
+            if (s1_kv_get_i32(kv, k, &v) == S1_KV_OK) {
                 if (it->type == S1_UI_TOGGLE) v = v ? 1 : 0;
                 else if (it->type == S1_UI_ENUM && it->u.enm.count > 0u) {
                     if (v < 0 || v >= (int32_t)it->u.enm.count) v = 0;
@@ -495,6 +493,21 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
             }
         }
     }
+}
+
+static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
+    if (!rec || !rec->in_use || rec->kv < 0 || !rec->desc) return;
+    if (rec->desc->float_items && rec->desc->float_count > 0u) {
+        if (save) {
+            (void)s1_kv_set_i32(rec->kv, "_flt_en", rec->float_en ? 1 : 0);
+            (void)s1_kv_set_i32(rec->kv, "_flt_hk", rec->float_hotkey);
+        } else {
+            int32_t v = 0;
+            if (s1_kv_get_i32(rec->kv, "_flt_en", &v) == S1_KV_OK) rec->float_en = v ? 1 : 0;
+            if (s1_kv_get_i32(rec->kv, "_flt_hk", &v) == S1_KV_OK && v >= 0 && v < (int32_t)S1_UI_HOTKEY_OPT_COUNT) rec->float_hotkey = v;
+        }
+    }
+    ui_persist_items_list(rec->kv, rec->desc->main_items, rec->desc->main_count, save, 0u);
 }
 
 static void ui_flush_all_kv(void) {

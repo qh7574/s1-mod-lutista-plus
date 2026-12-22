@@ -122,8 +122,18 @@ typedef struct {
     uint32_t (*get_drv_handle)(uint32_t drv_idx, uint32_t *out_drv);
     uint32_t (*get_card_mode)(uint32_t drv, uint8_t *out_mode, uint32_t *out_type);
     uint32_t (*slot_obj_to_drv)(void *slot_obj);
+    uint8_t  (*rd_u8)(uint32_t va);
+    uint16_t (*rd_u16)(uint32_t va);
+    void     (*wr_u16)(uint32_t va, uint16_t val);
     uint32_t (*rd_u32)(uint32_t va);
     void     (*wr_u32)(uint32_t va, uint32_t val);
+    uint32_t (*get_rec_file_fmt)(void);
+    uint16_t (*get_cur_qid)(void);
+    void     (*set_rec_quality)(uint16_t qid);
+    int      (*is_special_vid_mode)(void);
+    int      (*is_live_cropping)(uint32_t rec_dial);
+    int      (*qid_validator_1)(uint32_t qid);
+    void     (*trigger_rec_menu_build)(void);
     uint32_t (*now_ms)(void);
 } UnlockHostHal;
 
@@ -138,19 +148,66 @@ static uint32_t hal_get_card_mode(uint32_t drv, uint8_t *out_mode, uint32_t *out
 static uint32_t hal_slot_obj_to_drv(void *slot_obj) {
     return s_host_hal.slot_obj_to_drv ? s_host_hal.slot_obj_to_drv(slot_obj) : 0u;
 }
+static uint8_t hal_rd_u8(uint32_t va) {
+    return s_host_hal.rd_u8 ? s_host_hal.rd_u8(va) : 0u;
+}
+static uint16_t hal_rd_u16(uint32_t va) {
+    return s_host_hal.rd_u16 ? s_host_hal.rd_u16(va) : 0xFFFFu;
+}
+static void hal_wr_u16(uint32_t va, uint16_t val) {
+    if (s_host_hal.wr_u16) s_host_hal.wr_u16(va, val);
+}
 static uint32_t hal_rd_u32(uint32_t va) {
     return s_host_hal.rd_u32 ? s_host_hal.rd_u32(va) : 0u;
+}
+static void hal_wr_u32_data(uint32_t va, uint32_t val) {
+    if (s_host_hal.wr_u32) s_host_hal.wr_u32(va, val);
+    if (s_api && s_api->dcache_clean_inv) s_api->dcache_clean_inv(va, 4u);
 }
 static void hal_wr_u32_atomic(uint32_t va, uint32_t val) {
     if (s_host_hal.wr_u32) s_host_hal.wr_u32(va, val);
     if (s_api && s_api->dcache_clean_inv) s_api->dcache_clean_inv(va, 4u);
     if (s_api && s_api->icache_sync_smp)  s_api->icache_sync_smp(va, 4u);
 }
+static uint32_t hal_get_rec_file_fmt(void) {
+    return s_host_hal.get_rec_file_fmt ? s_host_hal.get_rec_file_fmt() : 6u;
+}
+static uint16_t hal_get_cur_qid(void) {
+    return s_host_hal.get_cur_qid ? s_host_hal.get_cur_qid() : 0x008Eu;
+}
+static void hal_set_rec_quality(uint16_t qid) {
+    if (hal_rd_u32(S1_FW_SET_REC_QUALITY) != S1_FP_SET_REC_QUALITY_W0) return;
+    if (s_host_hal.set_rec_quality) s_host_hal.set_rec_quality(qid);
+}
+static int hal_is_special_vid_mode(void) {
+    return s_host_hal.is_special_vid_mode ? s_host_hal.is_special_vid_mode() : 0;
+}
+static int hal_is_live_cropping(uint32_t rec_dial) {
+    return s_host_hal.is_live_cropping ? s_host_hal.is_live_cropping(rec_dial) : 0;
+}
+static int hal_qid_validator_1(uint32_t qid) {
+    return s_host_hal.qid_validator_1 ? s_host_hal.qid_validator_1(qid) : 1;
+}
+static void hal_trigger_rec_menu_build(void) {
+    if (s_host_hal.trigger_rec_menu_build) s_host_hal.trigger_rec_menu_build();
+}
+static uint32_t hal_tpl_buf_va(const uint16_t *buf, uint32_t slot_idx) {
+    (void)buf;
+    return 0x00E68000u + (slot_idx * 0x0200u);
+}
 static uint32_t hal_now_ms(void) {
     return s_host_hal.now_ms ? s_host_hal.now_ms() : 0u;
 }
 static void hal_dmb(void) {}
 #else
+typedef uint32_t (*fw_get_rec_file_fmt_fn)(uint32_t arg0);
+typedef uint16_t (*fw_get_cur_qid_fn)(uint32_t arg0);
+typedef void     (*fw_set_rec_quality_fn)(uint16_t qid);
+typedef int      (*fw_is_special_vid_fn)(void);
+typedef int      (*fw_is_live_crop_fn)(uint32_t rec_dial);
+typedef int      (*fw_qid_validator_1_fn)(uint32_t qid);
+typedef void     (*fw_rec_menu_build_fn)(void);
+
 static uint32_t hal_get_drv_handle(uint32_t drv_idx, uint32_t *out_drv) {
     fs_get_drv_handle_fn fn = (fs_get_drv_handle_fn)(uintptr_t)(S1_FW_FS_GET_DRV_HANDLE | 1u);
     return fn(drv_idx, out_drv);
@@ -168,8 +225,21 @@ static uint32_t hal_slot_obj_to_drv(void *slot_obj) {
     if ((p1 & 3u) != 0u || p1 < 0x02000000u || p1 >= 0x16000000u) return 0u;
     return ((const volatile uint32_t *)(uintptr_t)p1)[1];
 }
+static uint8_t hal_rd_u8(uint32_t va) {
+    return *(const volatile uint8_t *)(uintptr_t)va;
+}
+static uint16_t hal_rd_u16(uint32_t va) {
+    return *(const volatile uint16_t *)(uintptr_t)va;
+}
+static void hal_wr_u16(uint32_t va, uint16_t val) {
+    *(volatile uint16_t *)(uintptr_t)va = val;
+}
 static uint32_t hal_rd_u32(uint32_t va) {
     return *(const volatile uint32_t *)(uintptr_t)va;
+}
+static void hal_wr_u32_data(uint32_t va, uint32_t val) {
+    *(volatile uint32_t *)(uintptr_t)va = val;
+    if (s_api && s_api->dcache_clean_inv) s_api->dcache_clean_inv(va, 4u);
 }
 static void hal_wr_u32_atomic(uint32_t va, uint32_t val) {
     uint32_t cpsr = 0u;
@@ -179,6 +249,39 @@ static void hal_wr_u32_atomic(uint32_t va, uint32_t val) {
     __asm__ volatile("msr cpsr_c, %0" :: "r"(cpsr) : "memory");
     if (s_api && s_api->dcache_clean_inv) s_api->dcache_clean_inv(va, 4u);
     if (s_api && s_api->icache_sync_smp)  s_api->icache_sync_smp(va, 4u);
+}
+static uint32_t hal_get_rec_file_fmt(void) {
+    fw_get_rec_file_fmt_fn fn = (fw_get_rec_file_fmt_fn)(uintptr_t)(S1_FW_GET_REC_FILE_FMT | 1u);
+    return fn(0u);
+}
+static uint16_t hal_get_cur_qid(void) {
+    fw_get_cur_qid_fn fn = (fw_get_cur_qid_fn)(uintptr_t)(S1_FW_GET_CUR_QID | 1u);
+    return fn(0u);
+}
+static void hal_set_rec_quality(uint16_t qid) {
+    if (hal_rd_u32(S1_FW_SET_REC_QUALITY) != S1_FP_SET_REC_QUALITY_W0) return;
+    fw_set_rec_quality_fn fn = (fw_set_rec_quality_fn)(uintptr_t)(S1_FW_SET_REC_QUALITY | 1u);
+    fn(qid);
+}
+static int hal_is_special_vid_mode(void) {
+    fw_is_special_vid_fn fn = (fw_is_special_vid_fn)(uintptr_t)(S1_FW_IS_SPECIAL_VID_MODE | 1u);
+    return fn();
+}
+static int hal_is_live_cropping(uint32_t rec_dial) {
+    fw_is_live_crop_fn fn = (fw_is_live_crop_fn)(uintptr_t)(S1_FW_IS_LIVE_CROPPING | 1u);
+    return fn(rec_dial);
+}
+static int hal_qid_validator_1(uint32_t qid) {
+    fw_qid_validator_1_fn fn = (fw_qid_validator_1_fn)(uintptr_t)(S1_FW_QID_VALIDATOR_1 | 1u);
+    return fn(qid);
+}
+static void hal_trigger_rec_menu_build(void) {
+    fw_rec_menu_build_fn fn = (fw_rec_menu_build_fn)(uintptr_t)(S1_FW_REC_MENU_BUILD | 1u);
+    fn();
+}
+static uint32_t hal_tpl_buf_va(const uint16_t *buf, uint32_t slot_idx) {
+    (void)slot_idx;
+    return (uint32_t)(uintptr_t)buf;
 }
 static uint32_t hal_now_ms(void) {
     return *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_TICK_MS;
@@ -487,6 +590,11 @@ static void fmt_vid_status(char *buf, uint32_t cap) {
 }
 
 /* =========================================================================
+ * MODULE C: Video Spec Unlock Subpage (ALL-I 10-bit MOV + HEVC Bitrate Cap)
+ * ========================================================================= */
+#include "unlock_vid_spec.h"
+
+/* =========================================================================
  * UI Callbacks & Lifecycle Deinit
  * ========================================================================= */
 
@@ -556,6 +664,7 @@ static void unlock_on_deinit(void *ctx, uint32_t reason) {
         (void)s_api->sched_del_timer(s_sd_poll_tid);
         s_sd_poll_tid = S1_SCHED_INVALID_ID;
     }
+    vspec_on_deinit(reason);
     if (s_vid_applied)
         (void)vid_apply_internal(0, (reason == S1_DEINIT_POWER_OFF) ? 1 : 0);
 }
@@ -563,6 +672,7 @@ static void unlock_on_deinit(void *ctx, uint32_t reason) {
 /* --- Main Menu Layout (No Live View Float) --- */
 enum {
     UI_VID_UNLIM = 0,
+    UI_VID_SPEC,
     UI_SD_PB,
     UI_SD_WIFI,
     UI_SD_REFRESH,
@@ -577,6 +687,11 @@ static S1UiItem s_unlock_items[UI_ITEM_COUNT] = {
         .type = S1_UI_TOGGLE, .flags = S1_UI_FLAG_PERSIST, .persist_id = 4u,
         .label = "视频录制不限时|Video Rec Time Unlimit",
         .u.toggle = { &s_vid_unlim_en, on_vid_unlim_chg }
+    },
+    [UI_VID_SPEC] = {
+        .type = S1_UI_SUBPAGE, .flags = 0u, .persist_id = 0u,
+        .label = "视频规格解锁|Video Spec Unlock",
+        .u.subpage = { &s_vspec_page, fmt_vspec_summary }
     },
     [UI_SD_PB] = {
         .type = S1_UI_TOGGLE, .flags = S1_UI_FLAG_PERSIST, .persist_id = 2u,
@@ -650,6 +765,7 @@ int plugin_init(const S1SdkApi *api) {
     s_sd_pb_en     = 1;
     s_sd_wifi_en   = 0;
     s_vid_unlim_en = 0;
+    vspec_reset_defaults();
 
     if (api->ui_register_plugin(&s_unlock_ui_desc) < 0)
         return -2;
@@ -664,6 +780,9 @@ int plugin_init(const S1SdkApi *api) {
                              &s_hid_bus_mode, (void **)&s_next_bus_mode) == S1_HOOK_OK)
             s_bus_hooked = 1u;
     }
+
+    /* Install Video Spec Unlock %4==0 hooks & schedule deferred boot restore */
+    vspec_init_hooks_and_schedule(api);
 
     /* Register zero-overhead lazy uiTSK timer (only runs IPC while UNLOCK tab is open!) */
     if (api->sched_add_timer)

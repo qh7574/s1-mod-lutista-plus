@@ -828,6 +828,66 @@ static void test_v23_sched_deinit_and_pb3_hooks(void) {
     printf("[PASS] test_v23_sched_deinit_and_pb3_hooks\n");
 }
 
+static int32_t g_nested_l1_en   = 0;
+static int32_t g_nested_l2_mode = 0;
+static const char *const G_NESTED_OPTS[3] = { "A", "B", "C" };
+static const S1UiItem G_NESTED_L2_ITEMS[1] = {
+    { .type = S1_UI_ENUM, .flags = S1_UI_FLAG_PERSIST, .persist_id = 12u,
+      .label = "L2 Mode", .u.enm = { &g_nested_l2_mode, G_NESTED_OPTS, 3u, 0 } }
+};
+static const S1UiPage G_NESTED_L2_PAGE = { "L2 Page", G_NESTED_L2_ITEMS, 1u };
+static const S1UiItem G_NESTED_L1_ITEMS[2] = {
+    { .type = S1_UI_TOGGLE,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 11u,
+      .label = "L1 Toggle", .u.toggle = { &g_nested_l1_en, 0 } },
+    { .type = S1_UI_SUBPAGE, .label = "Open L2", .u.subpage = { &G_NESTED_L2_PAGE, 0 } }
+};
+static const S1UiPage G_NESTED_L1_PAGE = { "L1 Page", G_NESTED_L1_ITEMS, 2u };
+static const S1UiItem G_NESTED_MAIN[1] = {
+    { .type = S1_UI_SUBPAGE, .label = "Open L1", .u.subpage = { &G_NESTED_L1_PAGE, 0 } }
+};
+static const S1UiPluginDesc G_NESTED_DESC = {
+    .tab_title = "NEST", .main_items = G_NESTED_MAIN, .main_count = 1u,
+    .float_items = 0, .float_count = 0u, .default_hotkey = S1_KEY_NONE, .default_float_en = 0u,
+};
+
+static void test_nested_subpage_persist(void) {
+    mock_fs_reset();
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
+    s1_hook_init(0);
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+
+    g_nested_l1_en = 0; g_nested_l2_mode = 0;
+    s1_ui_set_loading_owner(0, "NEST.S1P");
+    assert(s1_ui_register_plugin(&G_NESTED_DESC) == 0);
+
+    /* Enter Menu -> Row 0 -> L1 Subpage -> Toggle L1 -> Enter L2 Subpage -> Set L2 to C (2) */
+    s1_ui_open_menu();
+    send_press(0x00000008u, 0u, 900u, S1_KEY_SCOPE_MENU); /* DOWN -> Row 0 (Open L1) */
+    send_press(0x00000010u, 0u, 901u, S1_KEY_SCOPE_MENU); /* SET -> L1 Subpage (depth 1) */
+    assert(s1_ui_get_state()->nav_depth == 1u);
+    send_press(0x00000010u, 0u, 902u, S1_KEY_SCOPE_MENU); /* SET -> toggle g_nested_l1_en = 1 */
+    assert(g_nested_l1_en == 1);
+    send_press(0x00000008u, 0u, 903u, S1_KEY_SCOPE_MENU); /* DOWN -> Row 1 (Open L2) */
+    send_press(0x00000002u, 0u, 904u, S1_KEY_SCOPE_MENU); /* RIGHT -> L2 Subpage (depth 2) */
+    assert(s1_ui_get_state()->nav_depth == 2u);
+    send_press(0x00000002u, 0u, 905u, S1_KEY_SCOPE_MENU); /* RIGHT -> B (1) */
+    send_press(0x00000002u, 0u, 906u, S1_KEY_SCOPE_MENU); /* RIGHT -> C (2) */
+    assert(g_nested_l2_mode == 2);
+    s1_ui_close(); /* Flushes KV recursively across nested subpages! */
+
+    /* Cold reboot: reset RAM variables & verify Core auto-restores both _u11 and _u12 */
+    g_nested_l1_en = 0; g_nested_l2_mode = 0;
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+    s1_ui_set_loading_owner(0, "NEST.S1P");
+    assert(s1_ui_register_plugin(&G_NESTED_DESC) == 0);
+    assert(g_nested_l1_en == 1 && g_nested_l2_mode == 2);
+    printf("[PASS] test_nested_subpage_persist\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_kv_ab_pingpong();
@@ -837,6 +897,7 @@ int main(void) {
     test_toast_wrap_and_touch_ui();
     test_control_wheel_scrolling();
     test_v23_sched_deinit_and_pb3_hooks();
+    test_nested_subpage_persist();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }

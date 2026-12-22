@@ -125,8 +125,159 @@ static uint32_t mock_orig_bus_mode(void *slot_obj, uint32_t req_mode) {
     return 0u;
 }
 
+/* --- Mock Video Spec Unlock State (03_program + 07_postboot3 + 0x026B1390 + 10 HEVC modes) --- */
+static uint32_t g_fw_menu_w0       = S1_FP_REC_MENU_BUILD_W0;
+static uint32_t g_fw_set_qid_w0    = S1_FP_SET_REC_QUALITY_W0;
+static uint32_t g_fw_pb3_alli_w0   = S1_FP_PB3_ALLI_BPS_W0;
+static uint32_t g_fw_pb3_alli_thr  = VSPEC_ALLI_BPS_400M;
+static uint8_t  g_pal_flag         = 0u;
+static uint8_t  g_hdmi_raw_flag    = 0u;
+static uint8_t  g_crop_menu_flag   = 0u;
+static uint8_t  g_rec_dial_mode    = 0u;
+static uint32_t g_rec_file_fmt     = 6u; /* 6=MOV, 5=MP4, 0=AVCHD */
+static uint16_t g_cur_qid          = 0x008Du;
+static uint32_t g_set_qid_calls    = 0u;
+static int      g_special_vid_mode = 0;
+static int      g_live_cropping    = 0;
+static uint32_t g_fmt_jt[220]; /* Mock writable DRAM 0x0058EB44 jump table (qid 2..221) */
+static uint32_t g_lit_ptrs[6]      = {
+    S1_STOCK_TPL_NTSC, S1_STOCK_TPL_MIXED, S1_STOCK_TPL_C24,
+    S1_STOCK_TPL_PAL,  S1_STOCK_TPL_NTSC,  S1_STOCK_TPL_PAL
+};
+
+typedef struct {
+    uint16_t qid;
+    uint16_t vis;
+    uint32_t sub;
+} MockMenuEntry;
+
+static MockMenuEntry g_live_menu[S1_LIVE_REC_MENU_MAX + 1u];
+
+typedef struct {
+    uint32_t enc_w6;
+    uint32_t enc_w7;
+    uint32_t enc_w17;
+    uint32_t enc_w18;
+    uint32_t rc12[3];
+    uint32_t vbv2;
+} MockHevcSlot;
+
+static MockHevcSlot g_hevc_slots[VSPEC_HEVC_MODE_COUNT];
+static const uint16_t k_mock_stock_tpl_ntsc[]  = { 0x008Du, 0x808Du, 0x00A3u, 0x80A3u, 0xFFFFu };
+static const uint16_t k_mock_stock_tpl_mixed[] = { 0x008Du, 0x808Du, 0x00C8u, 0x80C8u, 0xFFFFu };
+static const uint16_t k_mock_stock_tpl_c24[]   = { 0x0082u, 0x8082u, 0xFFFFu };
+static const uint16_t k_mock_stock_tpl_pal[]   = { 0x00C8u, 0x80C8u, 0x00CAu, 0x80CAu, 0xFFFFu };
+
+static uint32_t g_orig_pb3_bps_val = VSPEC_ALLI_BPS_400M;
+
+static uint32_t mock_orig_pb3_bps(uint32_t prof) {
+    (void)prof;
+    return g_orig_pb3_bps_val;
+}
+
+/* Simulate stock 0x004170B8 populating 0x026B1390 with active + dead (vis=1) rows */
+static void mock_orig_rec_menu_build(void) {
+    memset(g_live_menu, 0, sizeof(g_live_menu));
+    if (g_hdmi_raw_flag == 1u) {
+        g_live_menu[0] = (MockMenuEntry){ 0x00D4u, 0x0104u, 0u };
+        g_live_menu[1] = (MockMenuEntry){ 0xFFFFu, 0x0000u, 0u };
+        return;
+    }
+    uint32_t n = 0u;
+    /* Dead stock rows (vis=1) that compaction should reclaim */
+    g_live_menu[n++] = (MockMenuEntry){ 0x0000u, 0x0101u, 0u };
+    g_live_menu[n++] = (MockMenuEntry){ 0x8000u, 0x0101u, 0u };
+    if (g_rec_file_fmt == 6u) {
+        g_live_menu[n++] = (MockMenuEntry){ (uint16_t)(0x008Du | (g_crop_menu_flag ? 0x8000u : 0u)), 0x0104u, 0u };
+        g_live_menu[n++] = (MockMenuEntry){ (uint16_t)(0x00A3u | (g_crop_menu_flag ? 0x8000u : 0u)), 0x0104u, 0u };
+    } else {
+        g_live_menu[n++] = (MockMenuEntry){ 0x001Fu, 0x0104u, 0u };
+    }
+    g_live_menu[n++] = (MockMenuEntry){ 0xFFFFu, 0x0000u, 0u };
+}
+
+static const uint16_t *mock_resolve_tpl_ptr(uint32_t va) {
+    if (va == S1_STOCK_TPL_NTSC)  return k_mock_stock_tpl_ntsc;
+    if (va == S1_STOCK_TPL_MIXED) return k_mock_stock_tpl_mixed;
+    if (va == S1_STOCK_TPL_C24)   return k_mock_stock_tpl_c24;
+    if (va == S1_STOCK_TPL_PAL)   return k_mock_stock_tpl_pal;
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        if (va == vspec_tpl_va(s)) return s_vspec_tpl[s];
+    }
+    return 0;
+}
+
+/* Simulate stock 0x004E4566 scanning whichever whitelist pointer the active literal pool holds! */
+static int mock_qid_validator_1(uint32_t qid) {
+    uint32_t lit_idx = (g_pal_flag == 1u) ? 3u : 0u; /* PAL vs NTSC */
+    const uint16_t *tbl = mock_resolve_tpl_ptr(g_lit_ptrs[lit_idx]);
+    if (!tbl) return 0;
+    for (uint32_t i = 0u; i < 255u; ++i) {
+        if (tbl[i] == 0xFFFFu) break;
+        if (tbl[i] == (uint16_t)qid) return 1;
+    }
+    return 0;
+}
+
+static uint8_t mock_rd_u8(uint32_t va) {
+    if (va == S1_RAM_PAL_FLAG)       return g_pal_flag;
+    if (va == S1_RAM_HDMI_RAW_FLAG)  return g_hdmi_raw_flag;
+    if (va == S1_RAM_CROP_MENU_FLAG) return g_crop_menu_flag;
+    if (va == S1_RAM_REC_DIAL_MODE)  return g_rec_dial_mode;
+    return 0u;
+}
+
+static uint16_t mock_rd_u16(uint32_t va) {
+    if (va >= S1_RAM_LIVE_REC_MENU && va < S1_RAM_LIVE_REC_MENU + (S1_LIVE_REC_MENU_MAX + 1u) * 8u) {
+        uint32_t off = va - S1_RAM_LIVE_REC_MENU;
+        uint32_t idx = off / 8u;
+        uint32_t rem = off % 8u;
+        if (rem == 0u) return g_live_menu[idx].qid;
+        if (rem == 2u) return g_live_menu[idx].vis;
+    }
+    const uint32_t bases[4] = { S1_STOCK_TPL_NTSC, S1_STOCK_TPL_MIXED, S1_STOCK_TPL_C24, S1_STOCK_TPL_PAL };
+    const uint16_t *tbls[4] = { k_mock_stock_tpl_ntsc, k_mock_stock_tpl_mixed, k_mock_stock_tpl_c24, k_mock_stock_tpl_pal };
+    const uint32_t lens[4]  = { 5u, 5u, 3u, 5u };
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        if (va >= bases[b] && va < bases[b] + lens[b] * 2u) {
+            uint32_t idx = (va - bases[b]) / 2u;
+            return tbls[b][idx];
+        }
+    }
+    return 0xFFFFu;
+}
+
+static void mock_wr_u16(uint32_t va, uint16_t val) {
+    if (va >= S1_RAM_LIVE_REC_MENU && va < S1_RAM_LIVE_REC_MENU + (S1_LIVE_REC_MENU_MAX + 1u) * 8u) {
+        uint32_t off = va - S1_RAM_LIVE_REC_MENU;
+        uint32_t idx = off / 8u;
+        uint32_t rem = off % 8u;
+        if (rem == 0u) g_live_menu[idx].qid = val;
+        else if (rem == 2u) g_live_menu[idx].vis = val;
+    }
+}
+
+static uint32_t mock_get_rec_file_fmt(void)        { return g_rec_file_fmt; }
+static uint16_t mock_get_cur_qid(void)             { return g_cur_qid; }
+static void     mock_set_rec_quality(uint16_t qid) { g_cur_qid = qid; g_set_qid_calls++; }
+static int      mock_is_special_vid_mode(void)     { return g_special_vid_mode; }
+static int      mock_is_live_cropping(uint32_t d)  { (void)d; return g_live_cropping; }
+static void     mock_trigger_rec_menu_build(void)  { hook_rec_menu_build(); }
+
 static uint32_t mock_rd_u32(uint32_t va) {
     if (va == S1_FW_SLOT_SET_BUS_MODE) return g_fw_bus_w0;
+    if (va == S1_FW_REC_MENU_BUILD)    return g_fw_menu_w0;
+    if (va == S1_FW_SET_REC_QUALITY)   return g_fw_set_qid_w0;
+    if (va == S1_SITE_PB3_ALLI_BPS)    return g_fw_pb3_alli_w0;
+    if (va == S1_VA_PB3_ALLI_THRESH)   return g_fw_pb3_alli_thr;
+    if (va == S1_LIT_TPL_NTSC_VA)      return g_lit_ptrs[0];
+    if (va == S1_LIT_TPL_MIXED_VA)     return g_lit_ptrs[1];
+    if (va == S1_LIT_TPL_C24_VA)       return g_lit_ptrs[2];
+    if (va == S1_LIT_TPL_PAL_VA)       return g_lit_ptrs[3];
+    if (va == S1_LIT_TPL_NTSC2_VA)     return g_lit_ptrs[4];
+    if (va == S1_LIT_TPL_PAL2_VA)      return g_lit_ptrs[5];
+    if (va >= S1_JT_QID_TO_FMT_BASE && va < S1_JT_QID_TO_FMT_BASE + 220u * 4u)
+        return g_fmt_jt[(va - S1_JT_QID_TO_FMT_BASE) / 4u];
     if (va == S1_DOMAIN_PB3_BASE)      return g_pb3_magic;
     if (va == S1_PB3_DATA_VMA_CHECK)   return g_pb3_data_ok;
     if (va == S1_VID_CAP_MAIN_VA)      return g_vid_words[0];
@@ -138,13 +289,57 @@ static uint32_t mock_rd_u32(uint32_t va) {
     }
     if (va == S1_RAM_REC_FLAG_B)       return g_rec_flag_b;
     if (va == S1_RAM_REC_STATE)        return g_rec_state;
+    if (va >= S1_RAM_LIVE_REC_MENU && va < S1_RAM_LIVE_REC_MENU + (S1_LIVE_REC_MENU_MAX + 1u) * 8u) {
+        uint32_t off = va - S1_RAM_LIVE_REC_MENU;
+        uint32_t idx = off / 8u;
+        if ((off % 8u) == 4u) return g_live_menu[idx].sub;
+    }
+    for (uint32_t i = 0u; i < VSPEC_HEVC_MODE_COUNT; ++i) {
+        const VspecHevcMode *m = &k_vspec_hevc_modes[i];
+        if (va == m->enc_va + 0x18u)  return g_hevc_slots[i].enc_w6;
+        if (va == m->enc_va + 0x1Cu)  return g_hevc_slots[i].enc_w7;
+        if (va == m->enc_va + 0x44u)  return g_hevc_slots[i].enc_w17;
+        if (va == m->enc_va + 0x48u)  return g_hevc_slots[i].enc_w18;
+        if (va == m->rc12_va + 0x00u) return g_hevc_slots[i].rc12[0];
+        if (va == m->rc12_va + 0x04u) return g_hevc_slots[i].rc12[1];
+        if (va == m->rc12_va + 0x08u) return g_hevc_slots[i].rc12[2];
+        if (va == m->vbv2_va)         return g_hevc_slots[i].vbv2;
+    }
     return 0u;
 }
 
 static void mock_wr_u32(uint32_t va, uint32_t val) {
-    if (va == S1_VID_CAP_MAIN_VA)        g_vid_words[0] = val;
-    else if (va == S1_VID_CAP_REGION_VA) g_vid_words[1] = val;
-    else if (va == S1_VID_CAP_C24_VA)    g_vid_words[2] = val;
+    if (va == S1_VID_CAP_MAIN_VA)        { g_vid_words[0] = val; return; }
+    if (va == S1_VID_CAP_REGION_VA)      { g_vid_words[1] = val; return; }
+    if (va == S1_VID_CAP_C24_VA)         { g_vid_words[2] = val; return; }
+    if (va == S1_LIT_TPL_NTSC_VA)        { g_lit_ptrs[0] = val; return; }
+    if (va == S1_LIT_TPL_MIXED_VA)       { g_lit_ptrs[1] = val; return; }
+    if (va == S1_LIT_TPL_C24_VA)         { g_lit_ptrs[2] = val; return; }
+    if (va == S1_LIT_TPL_PAL_VA)         { g_lit_ptrs[3] = val; return; }
+    if (va == S1_LIT_TPL_NTSC2_VA)       { g_lit_ptrs[4] = val; return; }
+    if (va == S1_LIT_TPL_PAL2_VA)        { g_lit_ptrs[5] = val; return; }
+    if (va >= S1_JT_QID_TO_FMT_BASE && va < S1_JT_QID_TO_FMT_BASE + 220u * 4u) {
+        g_fmt_jt[(va - S1_JT_QID_TO_FMT_BASE) / 4u] = val;
+        return;
+    }
+    if (va >= S1_RAM_LIVE_REC_MENU && va < S1_RAM_LIVE_REC_MENU + (S1_LIVE_REC_MENU_MAX + 1u) * 8u) {
+        uint32_t off = va - S1_RAM_LIVE_REC_MENU;
+        uint32_t idx = off / 8u;
+        if ((off % 8u) == 0u) { g_live_menu[idx].qid = (uint16_t)val; g_live_menu[idx].vis = (uint16_t)(val >> 16); }
+        else if ((off % 8u) == 4u) g_live_menu[idx].sub = val;
+        return;
+    }
+    for (uint32_t i = 0u; i < VSPEC_HEVC_MODE_COUNT; ++i) {
+        const VspecHevcMode *m = &k_vspec_hevc_modes[i];
+        if (va == m->enc_va + 0x18u)  { g_hevc_slots[i].enc_w6  = val; return; }
+        if (va == m->enc_va + 0x1Cu)  { g_hevc_slots[i].enc_w7  = val; return; }
+        if (va == m->enc_va + 0x44u)  { g_hevc_slots[i].enc_w17 = val; return; }
+        if (va == m->enc_va + 0x48u)  { g_hevc_slots[i].enc_w18 = val; return; }
+        if (va == m->rc12_va + 0x00u) { g_hevc_slots[i].rc12[0] = val; return; }
+        if (va == m->rc12_va + 0x04u) { g_hevc_slots[i].rc12[1] = val; return; }
+        if (va == m->rc12_va + 0x08u) { g_hevc_slots[i].rc12[2] = val; return; }
+        if (va == m->vbv2_va)         { g_hevc_slots[i].vbv2    = val; return; }
+    }
 }
 
 static uint32_t mock_now_ms(void) { return g_mock_now_ms; }
@@ -164,6 +359,43 @@ static void reset_hw_state(void) {
     g_mock_now_ms         = 0u;
 
     g_fw_bus_w0           = S1_FP_SLOT_SET_BUS_W0;
+    g_fw_menu_w0          = S1_FP_REC_MENU_BUILD_W0;
+    g_fw_set_qid_w0       = S1_FP_SET_REC_QUALITY_W0;
+    g_fw_pb3_alli_w0      = S1_FP_PB3_ALLI_BPS_W0;
+    g_fw_pb3_alli_thr     = VSPEC_ALLI_BPS_400M;
+    g_pal_flag            = 0u;
+    g_hdmi_raw_flag       = 0u;
+    g_crop_menu_flag      = 0u;
+    g_rec_dial_mode       = 0u;
+    g_rec_file_fmt        = 6u;
+    g_cur_qid             = 0x008Du;
+    g_set_qid_calls       = 0u;
+    g_special_vid_mode    = 0;
+    g_live_cropping       = 0;
+    g_orig_pb3_bps_val    = VSPEC_ALLI_BPS_400M;
+    for (uint32_t i = 0u; i < 220u; ++i) g_fmt_jt[i] = S1_JT_QID_FMT_STOCK_AVCHD;
+    g_fmt_jt[0x85u - 2u]  = S1_JT_QID_FMT_MOV;
+    g_fmt_jt[0x82u - 2u]  = S1_JT_QID_FMT_MOV;
+    g_fmt_jt[0x94u - 2u]  = S1_JT_QID_FMT_MOV;
+    g_fmt_jt[0xADu - 2u]  = S1_JT_QID_FMT_MOV;
+    g_lit_ptrs[0]         = S1_STOCK_TPL_NTSC;
+    g_lit_ptrs[1]         = S1_STOCK_TPL_MIXED;
+    g_lit_ptrs[2]         = S1_STOCK_TPL_C24;
+    g_lit_ptrs[3]         = S1_STOCK_TPL_PAL;
+    g_lit_ptrs[4]         = S1_STOCK_TPL_NTSC;
+    g_lit_ptrs[5]         = S1_STOCK_TPL_PAL;
+    for (uint32_t i = 0u; i < VSPEC_HEVC_MODE_COUNT; ++i) {
+        g_hevc_slots[i].enc_w6  = VSPEC_STOCK_BPS;
+        g_hevc_slots[i].enc_w7  = VSPEC_STOCK_BPS;
+        g_hevc_slots[i].enc_w17 = 1u;
+        g_hevc_slots[i].enc_w18 = VSPEC_STOCK_BPS_W18;
+        g_hevc_slots[i].rc12[0] = VSPEC_STOCK_RC12_0;
+        g_hevc_slots[i].rc12[1] = VSPEC_STOCK_RC12_1;
+        g_hevc_slots[i].rc12[2] = 0u;
+        g_hevc_slots[i].vbv2    = VSPEC_STOCK_VBV2;
+    }
+    mock_orig_rec_menu_build();
+
     g_pb3_magic           = S1_DOMAIN_PB3_MAGIC;
     g_pb3_data_ok         = S1_PB3_DATA_VMA_MAGIC;
     g_vid_words[0]        = S1_VID_CAP_MAIN_STOCK;
@@ -179,12 +411,22 @@ static void reset_hw_state(void) {
     g_orig_bus_last_obj   = 0;
     g_orig_bus_last_mode  = 99u;
 
-    s_host_hal.get_drv_handle  = mock_get_drv_handle;
-    s_host_hal.get_card_mode   = mock_get_card_mode;
-    s_host_hal.slot_obj_to_drv = mock_slot_obj_to_drv;
-    s_host_hal.rd_u32          = mock_rd_u32;
-    s_host_hal.wr_u32          = mock_wr_u32;
-    s_host_hal.now_ms          = mock_now_ms;
+    s_host_hal.get_drv_handle         = mock_get_drv_handle;
+    s_host_hal.get_card_mode          = mock_get_card_mode;
+    s_host_hal.slot_obj_to_drv        = mock_slot_obj_to_drv;
+    s_host_hal.rd_u8                  = mock_rd_u8;
+    s_host_hal.rd_u16                 = mock_rd_u16;
+    s_host_hal.wr_u16                 = mock_wr_u16;
+    s_host_hal.rd_u32                 = mock_rd_u32;
+    s_host_hal.wr_u32                 = mock_wr_u32;
+    s_host_hal.get_rec_file_fmt       = mock_get_rec_file_fmt;
+    s_host_hal.get_cur_qid            = mock_get_cur_qid;
+    s_host_hal.set_rec_quality        = mock_set_rec_quality;
+    s_host_hal.is_special_vid_mode    = mock_is_special_vid_mode;
+    s_host_hal.is_live_cropping       = mock_is_live_cropping;
+    s_host_hal.qid_validator_1        = mock_qid_validator_1;
+    s_host_hal.trigger_rec_menu_build = mock_trigger_rec_menu_build;
+    s_host_hal.now_ms                 = mock_now_ms;
 }
 
 static S1SdkApi build_host_api(void) {
@@ -229,8 +471,9 @@ static void boot_core_and_unlock(S1SdkApi *api_out) {
     s1_sched_set_loading_owner(1);
     s1_deinit_set_loading_owner(1);
     assert(plugin_init(api_out) == 0);
-    /* Wire mock original for inline-hook host invocations */
+    /* Wire mock originals for inline & BL hook host invocations */
     s_next_bus_mode = mock_orig_bus_mode;
+    s_next_rec_menu = mock_orig_rec_menu_build;
 }
 
 static void test_sd_dfs_diagnostics_and_hooks(void) {
@@ -419,9 +662,235 @@ static void test_video_unlimit_guards_and_deinit(void) {
     printf("[PASS] test_video_unlimit_guards_and_deinit\n");
 }
 
+static int live_menu_has(uint16_t qid, uint16_t *out_vis) {
+    for (uint32_t i = 0u; i < S1_LIVE_REC_MENU_MAX; ++i) {
+        if (g_live_menu[i].qid == 0xFFFFu) break;
+        if (g_live_menu[i].qid == qid) {
+            if (out_vis) *out_vis = g_live_menu[i].vis;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t live_menu_count(void) {
+    uint32_t n = 0u;
+    while (n < S1_LIVE_REC_MENU_MAX && g_live_menu[n].qid != 0xFFFFu) n++;
+    return n;
+}
+
+static void test_video_spec_unlock_subpage_and_subsets(void) {
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw_state();
+
+    S1SdkApi api;
+    boot_core_and_unlock(&api);
+
+    /* 0. Subpage placement right below UI_VID_UNLIM: System Frequency & 5K 4:3 removed, 3 clean rows! */
+    assert(s_unlock_items[UI_VID_UNLIM].type == S1_UI_TOGGLE);
+    assert(s_unlock_items[UI_VID_SPEC].type == S1_UI_SUBPAGE);
+    assert(UI_VID_SPEC == UI_VID_UNLIM + 1);
+    assert(s_unlock_items[UI_VID_SPEC].u.subpage.page == &s_vspec_page);
+    assert(s_vspec_page.count == 3u);
+    assert(s_vspec_items[VSPEC_UI_ALLI].type == S1_UI_TOGGLE);
+    assert(s_vspec_items[VSPEC_UI_HEVC_BR].type == S1_UI_PICKER);
+    assert(s_vspec_items[VSPEC_UI_STAT].type == S1_UI_INFO);
+    assert(s_vspec_menu_hooked == 1u &&
+           s_vspec_lit_ok == 1u && s_vspec_fmt_jt_ok == 1u && s_vspec_hevc_ok == 1u);
+
+    char sbuf[64];
+    fmt_vspec_summary(sbuf, sizeof(sbuf));
+    assert(strcmp(sbuf, "原厂|Stock") == 0);
+
+    /* 1. Subset 1 — ALL-I 10-bit Pack: HARD PB3 safety gate + 0x0058EB44 MOV patch (zero AVCHD / zero garbled!) */
+    g_pb3_magic = 0u;
+    on_vspec_alli_chg(1);
+    assert(s_vspec_alli_en == 0 && s_vspec_pb3_hooked == 0u);
+    assert(g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
+
+    g_pb3_magic = S1_DOMAIN_PB3_MAGIC;
+    g_fw_pb3_alli_thr = 12345u; /* Mismatch! */
+    on_vspec_alli_chg(1);
+    assert(s_vspec_alli_en == 0 && s_vspec_pb3_hooked == 0u);
+
+    /* Valid PB3 -> installs 0x013F36C4 BL hook (400M -> 200M) AND patches ONLY the 8 clean ALL-I QIDs to MOV! */
+    g_fw_pb3_alli_thr = VSPEC_ALLI_BPS_400M;
+    on_vspec_alli_chg(1);
+    assert(s_vspec_alli_en == 1 && s_vspec_pb3_hooked == 1u);
+    assert(g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0x8Au - 2u] == S1_JT_QID_FMT_MOV &&
+           g_fmt_jt[0x8Fu - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0x93u - 2u] == S1_JT_QID_FMT_MOV &&
+           g_fmt_jt[0xA2u - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0xA5u - 2u] == S1_JT_QID_FMT_MOV &&
+           g_fmt_jt[0xA8u - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0xA9u - 2u] == S1_JT_QID_FMT_MOV);
+    /* Garbled 4K-A 400M QIDs (0x9B, 0x9E) MUST stay untouched stock! */
+    assert(g_fmt_jt[0x9Bu - 2u] == S1_JT_QID_FMT_STOCK_AVCHD &&
+           g_fmt_jt[0x9Eu - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
+    assert(g_lit_ptrs[0] == vspec_tpl_va(VSPEC_TPL_NTSC));
+    assert(g_lit_ptrs[1] == vspec_tpl_va(VSPEC_TPL_MIXED));
+    assert(g_lit_ptrs[2] == vspec_tpl_va(VSPEC_TPL_C24));
+    assert(g_lit_ptrs[3] == vspec_tpl_va(VSPEC_TPL_PAL));
+    assert(g_lit_ptrs[4] == vspec_tpl_va(VSPEC_TPL_NTSC));
+    assert(g_lit_ptrs[5] == vspec_tpl_va(VSPEC_TPL_PAL));
+
+    s_next_pb3_alli = mock_orig_pb3_bps;
+    g_orig_pb3_bps_val = VSPEC_ALLI_BPS_400M;
+    assert(hook_pb3_alli_bps(0u) == VSPEC_ALLI_BPS_200M);
+    g_orig_pb3_bps_val = 150000000u;
+    assert(hook_pb3_alli_bps(0u) == 150000000u);
+
+    /* NTSC MOV (PAL_FLAG == 0): injects all 8 clean ALL-I QIDs, NEVER 0x9B/0x9E or 5K 4:3 0xCC/CD/CE! */
+    g_pal_flag = 0u;
+    g_rec_file_fmt = 6u;
+    tick_to(10u);
+    uint16_t vis = 0u;
+    assert(s_vspec_last_injected == 8u);
+    assert(live_menu_has(0x0084u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x008Au, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x008Fu, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x0093u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x00A2u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x00A5u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x00A8u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x00A9u, &vis) && vis == 0x0104u);
+    assert(!live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
+    assert(!live_menu_has(0x00CCu, 0) && !live_menu_has(0x00CDu, 0) && !live_menu_has(0x00CEu, 0));
+
+    /* PAL MOV (PAL_FLAG == 1): injects ONLY the 4 dual-rate modes {0x84, 0x8F, 0xA2, 0xA5};
+     * ZERO 23.98p-only modes {0x8A, 0x93, 0xA8, 0xA9} (which have empty f2=0x3045 PAL labels)! */
+    g_pal_flag = 1u;
+    hook_rec_menu_build();
+    assert(s_vspec_last_injected == 4u);
+    assert(live_menu_has(0x0084u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x008Fu, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x00A2u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x00A5u, &vis) && vis == 0x0104u);
+    assert(!live_menu_has(0x008Au, 0) && !live_menu_has(0x0093u, 0) &&
+           !live_menu_has(0x00A8u, 0) && !live_menu_has(0x00A9u, 0) &&
+           !live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
+    g_pal_flag = 0u;
+
+    /* AVCHD (fmt == 0) & MP4 (fmt == 5): strictly untouched! */
+    g_rec_file_fmt = 0u;
+    hook_rec_menu_build();
+    assert(s_vspec_last_injected == 0u);
+    g_rec_file_fmt = 5u;
+    hook_rec_menu_build();
+    assert(s_vspec_last_injected == 0u);
+    g_rec_file_fmt = 6u;
+
+    /* Crop menu flag (0x029041D4 == 1) sets bit 0x8000 on injected entries */
+    g_crop_menu_flag = 1u;
+    hook_rec_menu_build();
+    assert(live_menu_has(0x8084u, &vis) && vis == 0x0104u);
+    g_crop_menu_flag = 0u;
+
+    /* HDMI RAW / Special Mode / Live Cropping strictly bail without touching LIVE_MENU */
+    g_hdmi_raw_flag = 1u;
+    hook_rec_menu_build();
+    assert(live_menu_count() == 1u && live_menu_has(0x00D4u, 0));
+    g_hdmi_raw_flag = 0u;
+
+    g_special_vid_mode = 1;
+    hook_rec_menu_build();
+    assert(!live_menu_has(0x0084u, 0));
+    g_special_vid_mode = 0;
+
+    g_live_cropping = 1;
+    hook_rec_menu_build();
+    assert(!live_menu_has(0x0084u, 0));
+    g_live_cropping = 0;
+
+    /* 2. Subset 2 — HEVC Bitrate Cap: 250M Stable & 265M Max Safe (25p strictly capped at 210M!) */
+    on_vspec_hevc_br_chg((int32_t)VSPEC_BR_250);
+    assert(s_vspec_hevc_applied == 250u);
+    assert(g_hevc_slots[0].enc_w6 == 250000000u && g_hevc_slots[0].enc_w7 == 250000000u);
+    assert(g_hevc_slots[0].enc_w17 == 0u && g_hevc_slots[0].enc_w18 == 250000000u);
+    assert(g_hevc_slots[0].rc12[0] == 257811u && g_hevc_slots[0].rc12[1] == 232030u);
+    assert(g_hevc_slots[0].vbv2 == 244250u);
+    /* Slot 1 = 0x1055 (5.4K 25p, cap 210) -> strictly capped at 210M! */
+    assert(g_hevc_slots[1].enc_w6 == 210000000u && g_hevc_slots[1].rc12[0] == 216561u && g_hevc_slots[1].vbv2 == 205170u);
+
+    on_vspec_hevc_br_chg((int32_t)VSPEC_BR_265);
+    assert(s_vspec_hevc_applied == 265u);
+    assert(g_hevc_slots[0].enc_w6 == 265000000u && g_hevc_slots[0].rc12[0] == 273280u &&
+           g_hevc_slots[0].rc12[1] == 245952u && g_hevc_slots[0].vbv2 == 258905u);
+    /* Slot 3 = 0x1057 (5.9K 25p, cap 210) -> STILL capped at 210M! */
+    assert(g_hevc_slots[3].enc_w6 == 210000000u && g_hevc_slots[3].vbv2 == 205170u);
+
+    fmt_vspec_summary(sbuf, sizeof(sbuf));
+    assert(strcmp(sbuf, "ALL-I 265M") == 0);
+
+    /* 3. Active REC (3-word guard) REFUSES all subsets & reverts UI value cleanly! */
+    g_rec_state = 2u;
+    on_vspec_alli_chg(0);
+    on_vspec_hevc_br_chg((int32_t)VSPEC_BR_200);
+    assert(s_vspec_alli_en == 1 && s_vspec_hevc_br == (int32_t)VSPEC_BR_265);
+    assert(g_hevc_slots[0].enc_w6 == 265000000u);
+    g_rec_state = 0u;
+
+    /* 4. Nested Subpage Picker KV persistence (_u6, _u8) -> dram_sleep full stock restore -> reboot auto-apply! */
+    s1_ui_open_menu();
+    s1_ui_close(); /* Core recursively saves _u6, _u8 inside s_vspec_page! */
+
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD &&
+           g_fmt_jt[0xA9u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
+    assert(g_lit_ptrs[0] == S1_STOCK_TPL_NTSC && g_lit_ptrs[1] == S1_STOCK_TPL_MIXED &&
+           g_lit_ptrs[2] == S1_STOCK_TPL_C24  && g_lit_ptrs[3] == S1_STOCK_TPL_PAL &&
+           g_lit_ptrs[4] == S1_STOCK_TPL_NTSC && g_lit_ptrs[5] == S1_STOCK_TPL_PAL);
+    assert(g_hevc_slots[0].enc_w6 == VSPEC_STOCK_BPS && g_hevc_slots[0].enc_w17 == 1u &&
+           g_hevc_slots[0].enc_w18 == VSPEC_STOCK_BPS_W18 && g_hevc_slots[0].rc12[0] == VSPEC_STOCK_RC12_0 &&
+           g_hevc_slots[0].vbv2 == VSPEC_STOCK_VBV2);
+
+    /* Cold reboot with PB3 delayed -> verifies auto-load from KV + deferred retry at 180 ms -> 580 ms! */
+    g_pb3_magic = 0u;
+    boot_core_and_unlock(&api);
+    assert(s_vspec_alli_en == 1 && s_vspec_hevc_br == (int32_t)VSPEC_BR_265);
+    tick_to(180u);
+    assert(s_vspec_pb3_hooked == 0u && g_hevc_slots[0].enc_w6 == 265000000u);
+    assert(g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
+    g_pb3_magic = S1_DOMAIN_PB3_MAGIC;
+    tick_to(580u);
+    assert(s_vspec_pb3_hooked == 1u && g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_MOV);
+    assert(live_menu_has(0x0084u, 0) && live_menu_has(0x00A9u, 0) &&
+           !live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
+
+    /* Clean up via power-off deinit */
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(g_hevc_slots[0].enc_w6 == VSPEC_STOCK_BPS &&
+           g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
+
+    /* 5. Orphaned ALL-I QID auto-heal (prevents empty black-box menu when switching ALL-I -> Stock!):
+     *    a) User selected 0x84 (C4K 30p 400M ALL-I), then toggles ALL-I OFF -> top-level uiTSK calls
+     *       0x0058EEC4(stock_mov_qid) to reset cur_qid to a valid stock MOV entry (0x008D)! */
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw_state();
+    boot_core_and_unlock(&api);
+    on_vspec_alli_chg(1);
+    tick_to(10u);
+    g_cur_qid = 0x0084u; /* User selected ALL-I C4K 30p 400M */
+    g_set_qid_calls = 0u;
+    on_vspec_alli_chg(0);
+    assert(g_set_qid_calls == 0u); /* Must NOT call 0x0058EEC4 synchronously on KeyTask! */
+    tick_to(11u);
+    assert(g_set_qid_calls == 1u && g_cur_qid == 0x008Du);
+    assert(live_menu_has(g_cur_qid, &vis) && vis == 0x0104u);
+
+    /*    b) Cold boot with ALL-I OFF while NVRAM still holds orphaned ALL-I QID 0x009B -> +180 ms
+     *       boot pass self-heals cur_qid cleanly back to stock MOV 0x008D! */
+    reset_hw_state();
+    g_cur_qid = 0x009Bu;
+    boot_core_and_unlock(&api);
+    assert(s_vspec_alli_en == 0 && g_set_qid_calls == 0u);
+    tick_to(180u);
+    assert(g_set_qid_calls == 1u && g_cur_qid == 0x008Du);
+
+    printf("[PASS] test_video_spec_unlock_subpage_and_subsets\n");
+}
+
 int main(void) {
     test_sd_dfs_diagnostics_and_hooks();
     test_video_unlimit_guards_and_deinit();
+    test_video_spec_unlock_subpage_and_subsets();
     printf("[ALL UNLOCK.S1P HOST TESTS PASSED]\n");
     return 0;
 }

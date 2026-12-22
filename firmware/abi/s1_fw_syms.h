@@ -219,6 +219,50 @@
 #define S1_RAM_REC_FLAG_B          0x026D96C0u /* 0x003568E6(0,val): 1 @ 0x356910 active, 0 @ stop/abort */
 #define S1_RAM_REC_STATE           0x026DC700u /* Movie REC state machine: 0=idle, 1..5=start/rec/stop */
 
+/* --- Video Spec Unlock Pipeline (03_program.bin + 07_postboot3.bin, 100% binary-verified!) --- */
+#define S1_FW_REC_MENU_BUILD       0x004170B8u /* %4==0: void(void) Rec Quality menu builder -> 0x026B1390 */
+#define S1_FP_REC_MENU_BUILD_W0    0x4FF1E92Du /* stmdb sp!, {r0, r4..fp, lr} (4B reloc-safe) */
+#define S1_FW_IS_MIXED_REGION      0x002781A8u /* %4==0: int(void) EEPROM region mixed-freq check */
+#define S1_FP_IS_MIXED_REGION_W0   0x2400B510u /* push {r4, lr}; movs r4, #0 (2x16b reloc-safe) */
+#define S1_FW_QID_VALIDATOR_1      0x004E4566u /* int(uint32_t qid): stock QID validator (80 callers) */
+#define S1_FW_GET_REC_FILE_FMT     0x004AB0CEu /* uint32_t(uint32_t arg0): 0=AVCHD, 5=MP4, 6=MOV, 8=MP4_HEVC */
+#define S1_FW_GET_CUR_QID          0x004ACE76u /* uint16_t(uint32_t arg0): current selected Rec Quality QID */
+#define S1_FW_SET_REC_QUALITY      0x0058EEC4u /* void(uint16_t qid): stock Rec Quality setter (top-level uiTSK!) */
+#define S1_FP_SET_REC_QUALITY_W0   0x41F0E92Du /* stmdb sp!, {r4, r5, r6, r7, r8, lr} */
+#define S1_FW_IS_SPECIAL_VID_MODE  0x004AD4BEu /* int(void): special video mode guard */
+#define S1_FW_IS_LIVE_CROPPING     0x004AD112u /* int(uint32_t rec_dial): Live Cropping guard */
+
+/* Writable DRAM QID -> rec_file_fmt jump table inside 0x0058EB28 (index = qid - 2, range 2..221) */
+#define S1_JT_QID_TO_FMT_BASE      0x0058EB44u
+#define S1_JT_QID_FMT_STOCK_AVCHD  0x00000372u /* -> 0x0058EEB6: return 0 (AVCHD / unmapped default) */
+#define S1_JT_QID_FMT_MP4          0x00000374u /* -> 0x0058EEB8: return 5 (MP4) */
+#define S1_JT_QID_FMT_MOV          0x00000378u /* -> 0x0058EEBC: return 6 (MOV) */
+
+#define S1_RAM_SYS_FREQ_MODE       0x026D934Cu /* u32: 0=Single(NTSC/PAL), 1=Mixed(47), 2=Cinema 24.00Hz */
+#define S1_RAM_PAL_FLAG            0x02904609u /* u8: 1=PAL, 0=NTSC */
+#define S1_RAM_HDMI_RAW_FLAG       0x02904685u /* u8: 1=HDMI RAW output active (0x02904609 + 0x7C) */
+#define S1_RAM_CROP_MENU_FLAG      0x029041D4u /* u8: 1=APS-C / Pixel-to-Pixel crop menu view */
+#define S1_RAM_REC_DIAL_MODE       0x02900380u /* u8: rec dial mode (0x028FF950 + 0xA30) */
+#define S1_RAM_LIVE_REC_MENU       0x026B1390u /* Live Rec Quality menu table (96 entries + 0xFFFF before 0x026B1698) */
+#define S1_LIVE_REC_MENU_MAX       96u
+
+/* 6 aligned literal-pool QID whitelist pointers (used by 0x4E4566, 0x4E471E, 0x4E47B0, 0x4AD744) */
+#define S1_LIT_TPL_NTSC_VA         0x004E4A0Cu /* stock -> 0x00C405F8 (29 QIDs, 58 u16) */
+#define S1_LIT_TPL_MIXED_VA        0x004E4A10u /* stock -> 0x00C4066E (47 QIDs, 94 u16) */
+#define S1_LIT_TPL_C24_VA          0x004E4A14u /* stock -> 0x00C4072C (9 QIDs,  18 u16) */
+#define S1_LIT_TPL_PAL_VA          0x004E4A18u /* stock -> 0x00C40964 (18 QIDs, 36 u16) */
+#define S1_LIT_TPL_NTSC2_VA        0x004ADB48u /* stock -> 0x00C405F8 (0x4AD744 single-region guard) */
+#define S1_LIT_TPL_PAL2_VA         0x004ADB4Cu /* stock -> 0x00C40964 (0x4AD744 single-region guard) */
+#define S1_STOCK_TPL_NTSC          0x00C405F8u
+#define S1_STOCK_TPL_MIXED         0x00C4066Eu
+#define S1_STOCK_TPL_C24           0x00C4072Cu
+#define S1_STOCK_TPL_PAL           0x00C40964u
+
+/* 07_postboot3.bin 400M ALL-I 232 MiB pool_id=7 OOM fix (prevents 424 MiB -> 42.6 MiB pool_id=49 OOM!) */
+#define S1_SITE_PB3_ALLI_BPS       0x013F36C4u /* %4==0: BL 0x013F7EF6 inside 0x013F36B8 allocator */
+#define S1_FP_PB3_ALLI_BPS_W0      0xFC17F004u /* bl 0x013f7ef6 */
+#define S1_VA_PB3_ALLI_THRESH      0x013F3960u /* Literal 400000000u compared at 0x013F36CC */
+
 /* --- Native Official Panasonic FDL Vector Font Engine (05_postboot1.bin) --- */
 #define S1_FDL_ENGINE_PTR_VA       0x04795260u /* FDL engine handle */
 #define S1_FDL_CTX8_PTR_VA         0x04795264u /* Mode-0 / alt FDL ctx */
