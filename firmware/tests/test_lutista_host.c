@@ -241,6 +241,10 @@ static const S1UiPage G_SUB_PAGE = { "LUT 进阶", G_SUB_ITEMS, 1u };
 extern const S1UiItem *s1_ui_get_active_picker(uint16_t *out_cursor);
 extern uint16_t s1_ui_get_active_cursor(void);
 extern int s1_ui_is_tab_focused(void);
+extern int s1_ui_is_float_row2_focused(void);
+extern int s1_ui_wrap_two_lines(const char *s, uint8_t sz, int32_t max_px,
+                                char *line1, uint32_t cap1, char *line2, uint32_t cap2);
+extern int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t state2);
 static const S1UiItem G_LUT_MAIN[5] = {
     { .type = S1_UI_TOGGLE,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 1u, .label = "启用 3D LUT", .u.toggle = { &g_lut_en, 0 } },
     { .type = S1_UI_PICKER,  .flags = S1_UI_FLAG_PERSIST, .persist_id = 2u, .label = "色彩预设", .u.picker = { &g_lut_preset, G_LUT_OPTS, 3u, 0, 0, 0, 0 } },
@@ -301,15 +305,23 @@ static void test_lutista_ui_e2e(void) {
     s1_key_process_packet(pkt, 1042u, S1_KEY_SCOPE_LIVEVIEW); /* 42 ticks >= 40 ticks (~0.52s) */
     assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT && s1_ui_get_state()->active_float_idx == 0u);
 
-    /* Row 1 RIGHT -> focus ENUM (色彩预设); Row 2 DOWN -> KODAK (1) */
-    send_press(0x00000002u, 0u, 40u, S1_KEY_SCOPE_LIVEVIEW); /* RIGHT */
-    send_press(0x00000008u, 0u, 42u, S1_KEY_SCOPE_LIVEVIEW); /* DOWN */
+    /* Unified Float Directional Logic:
+     *   Starts on Row 1 (Tab Bar): RIGHT switches tab to ENUM (色彩预设);
+     *   DOWN enters Row 2 -> RIGHT switches to KODAK (1); UP returns to Row 1! */
+    assert(s1_ui_is_float_row2_focused() == 0);
+    send_press(0x00000002u, 0u, 40u, S1_KEY_SCOPE_LIVEVIEW); /* RIGHT -> tab 1 (色彩预设) */
+    assert(s1_ui_get_active_cursor() == 1u && g_lut_preset == 0);
+    send_press(0x00000008u, 0u, 41u, S1_KEY_SCOPE_LIVEVIEW); /* DOWN -> focus Row 2 */
+    assert(s1_ui_is_float_row2_focused() == 1);
+    send_press(0x00000002u, 0u, 42u, S1_KEY_SCOPE_LIVEVIEW); /* RIGHT -> KODAK (1) */
     assert(g_lut_preset == 1);
+    send_press(0x00000004u, 0u, 43u, S1_KEY_SCOPE_LIVEVIEW); /* UP -> back to Row 1 */
+    assert(s1_ui_is_float_row2_focused() == 0);
 
-    /* Row 1 FRONT_DIAL_R -> focus INT (混合强度); Row 2 REAR_DIAL_R -> 85 */
-    send_press(0u, 0x00000002u, 44u, S1_KEY_SCOPE_LIVEVIEW);
-    send_press(0u, 0x00000008u, 46u, S1_KEY_SCOPE_LIVEVIEW);
-    assert(g_lut_str == 85);
+    /* Front/Rear Dials ALWAYS retain direct dual-axis control even while Row 1 is focused! */
+    send_press(0u, 0x00000002u, 44u, S1_KEY_SCOPE_LIVEVIEW); /* FRONT_DIAL_R -> INT (混合强度) */
+    send_press(0u, 0x00000008u, 46u, S1_KEY_SCOPE_LIVEVIEW); /* REAR_DIAL_R -> 85 */
+    assert(s1_ui_get_active_cursor() == 2u && g_lut_str == 85 && s1_ui_is_float_row2_focused() == 0);
 
     /* DISP peek hides & restores float */
     send_press(0x00000040u, 0u, 48u, S1_KEY_SCOPE_LIVEVIEW);
@@ -487,12 +499,117 @@ static void test_v22_heap_style_and_text_input(void) {
     printf("[PASS] test_v22_heap_style_and_text_input\n");
 }
 
+static void touch_tap(uint16_t raw_x, uint16_t raw_y, int expect_consume) {
+    assert(s1_ui_on_touch(raw_x, raw_y, 1u, 0u) == expect_consume);
+    assert(s1_ui_on_touch(raw_x, raw_y, 2u, 0u) == expect_consume);
+}
+
+static void test_toast_wrap_and_touch_ui(void) {
+    /* 1. UTF-8-safe 1-line & balanced 2-line Toast wrapping */
+    char l1[128], l2[128];
+    assert(s1_ui_wrap_two_lines("已刷新 LUT 列表 (13)", 33u, 755, l1, sizeof(l1), l2, sizeof(l2)) == 1);
+    assert(strcmp(l1, "已刷新 LUT 列表 (13)") == 0 && l2[0] == '\0');
+
+    const char *long_zh = "当前LUT还没有高速缓存，请到Lutista+设置中生成";
+    assert(s1_ui_wrap_two_lines(long_zh, 33u, 755, l1, sizeof(l1), l2, sizeof(l2)) == 2);
+    assert(strcmp(l1, "当前LUT还没有高速缓存，") == 0);
+    assert(strcmp(l2, "请到Lutista+设置中生成") == 0);
+
+    const char *long_en = "Current LUT has no fast cache yet, please build cache in Lutista+ menu";
+    assert(s1_ui_wrap_two_lines(long_en, 33u, 755, l1, sizeof(l1), l2, sizeof(l2)) == 2);
+    assert(strlen(l1) > 10u && strlen(l2) > 10u);
+
+    /* 2. Main Menu Touch Support + 100% Zero-Passthrough */
+    mock_fs_reset();
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
+    s1_hook_init(0);
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+    g_lut_en = 1; g_lut_preset = 0; g_lut_str = 50;
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+    s1_ui_set_loading_owner(1, "ASSIST.S1P");
+    assert(s1_ui_register_plugin(&G_AST_DESC) == 1);
+
+    /* Closed state: touch passes 100% through to stock! */
+    assert(s1_ui_on_touch(320u, 240u, 1u, 0u) == 0);
+    assert(s1_ui_on_touch(320u, 240u, 2u, 0u) == 0);
+
+    s1_ui_open_menu();
+    assert(s1_key_get_state()->ui_intercept_active == 1u);
+
+    /* Idle key packet scrubs pkt[19..20] softkey touch bits while Main Menu is open */
+    uint32_t tpkt[22];
+    memset(tpkt, 0, sizeof(tpkt));
+    tpkt[19] = 0x12345678u; tpkt[20] = 0x00000001u;
+    s1_key_process_packet(tpkt, 300u, S1_KEY_SCOPE_MENU);
+    assert(tpkt[19] == 0u && tpkt[20] == 0u);
+
+    /* Trailing UP right after menu opens (e.g. lifting finger from Online Manual) -> consumed, no action! */
+    assert(s1_ui_on_touch(20u, 20u, 2u, 0u) == 1);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_MENU);
+
+    /* Tap Top Tab 1 (ASSIST): brand_w=218, tab_w=182 -> vx=460 -> raw_x = 460*640/1024 = 288, vy=40 -> raw_y=28 */
+    touch_tap(288u, 28u, 1);
+    assert(s1_ui_get_state()->active_tab == 1u);
+    /* Tap back to Tab 0 (LUT): vx=300 -> raw_x=188 */
+    touch_tap(188u, 28u, 1);
+    assert(s1_ui_get_state()->active_tab == 0u);
+
+    /* Tap Row 0 (TOGGLE: g_lut_en 1 -> 0): list_y=88, row_h=77 -> row 0 center vy=126 -> raw_y = 126*480/682 = 89 */
+    touch_tap(200u, 89u, 1);
+    assert(g_lut_en == 0);
+
+    /* Tap Row 1 (PICKER) -> opens Picker overlay -> tap row 2 (ETERNA) -> applies g_lut_preset=2 & closes picker! */
+    touch_tap(200u, 143u, 1); /* row 1 vy=203 -> raw_y=143 */
+    assert(s1_ui_get_active_picker(0) == &G_LUT_MAIN[1]);
+    touch_tap(200u, 197u, 1); /* row 2 vy=280 -> raw_y=197 */
+    assert(s1_ui_get_active_picker(0) == 0 && g_lut_preset == 2);
+
+    /* Tap Row 2 INT slider at right edge (bar_x=682, bar_w=150 -> vx=832 -> raw_x=520, vy=280 -> raw_y=197) -> 100! */
+    touch_tap(520u, 197u, 1);
+    assert(g_lut_str == 100);
+
+    /* Tap Brand cell (vx=80 -> raw_x=50, vy=40 -> raw_y=28) -> closes Main Menu & still consumes touch (1)! */
+    touch_tap(50u, 28u, 1);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED);
+    assert(s1_key_get_state()->ui_intercept_active == 0u);
+
+    /* 3. 2-Row Float Smart Touch: OUTSIDE passes through (0), INSIDE interacts & consumes (1)! */
+    uint32_t fpkt[22];
+    memset(fpkt, 0, sizeof(fpkt)); fpkt[0] = fpkt[1] = 0x00080000u;
+    s1_key_process_packet(fpkt, 500u, S1_KEY_SCOPE_LIVEVIEW);
+    memset(fpkt, 0, sizeof(fpkt)); fpkt[0] = 0x00080000u;
+    s1_key_process_packet(fpkt, 545u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT);
+
+    /* Tap upper Live View outside Float (vy=100 -> raw_y=70) -> 0 (passthrough to stock Touch AF!) */
+    touch_tap(320u, 70u, 0);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_FLOAT);
+
+    /* Float LCD geometry (1024x682): fh=178, bot_gap=70 -> fy=434, r1_y=472, r2_y=544, mx=20, inner_x=44, col_w=187.
+     * Tap Row 1 col 2 (INT 混合强度): vx = 44 + 2*187 + 90 = 508 -> raw_x=318, vy=508 -> raw_y=358 */
+    touch_tap(318u, 358u, 1);
+    assert(s1_ui_get_active_cursor() == 2u && s1_ui_is_float_row2_focused() == 0);
+
+    /* Tap Float Row 2 INT slider at left edge (bar_x=52, bar_w=789 -> vx=52 -> raw_x=33, vy=578 -> raw_y=407) -> 0! */
+    touch_tap(33u, 407u, 1);
+    assert(g_lut_str == 0 && s1_ui_is_float_row2_focused() == 1);
+
+    /* Tap Float micro-header [X] close button (vx=980 -> raw_x=613, vy=452 -> raw_y=318) -> closes Float & consumes! */
+    touch_tap(613u, 318u, 1);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED);
+    printf("[PASS] test_toast_wrap_and_touch_ui\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_kv_ab_pingpong();
     test_key_long_press_and_short_reinject();
     test_lutista_ui_e2e();
     test_v22_heap_style_and_text_input();
+    test_toast_wrap_and_touch_ui();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }

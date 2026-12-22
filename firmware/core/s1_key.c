@@ -295,8 +295,17 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
         }
     }
 
-    if (consume_all)
+    if (consume_all) {
         clear_all_in_pkt(pkt);
+    } else if (s_state.ui_intercept_active) {
+        /* Scrub touch/remote softkeys on idle packets whenever Main Menu / Progress modal is active */
+        pkt[19] = 0u;
+        pkt[20] = 0u;
+    }
+}
+
+void s1_key_set_ui_intercept(uint8_t active) {
+    s_state.ui_intercept_active = active ? 1u : 0u;
 }
 
 void s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen) {

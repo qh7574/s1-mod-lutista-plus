@@ -76,6 +76,20 @@ static const S1UiItem  *s_confirm_item = 0;
 static const S1UiItem  *s_picker_item = 0;
 static uint16_t         s_picker_cursor = 0u;
 static uint8_t          s_tab_focus = 0u;
+static uint8_t          s_float_row2_focus = 0u;
+
+/* --- LCD Touch tracking state (uiTSK thread, zero locks needed) --- */
+static uint8_t          s_touch_active  = 0u; /* 1 = current DOWN started inside our UI */
+static uint8_t          s_touch_dragged = 0u; /* 1 = vertical list scroll drag occurred */
+static uint8_t          s_touch_slider  = 0u; /* 1 = dragging an S1_UI_INT slider bar */
+static int32_t          s_touch_last_y  = 0;
+
+static void ui_reset_touch_state(void) {
+    s_touch_active  = 0u;
+    s_touch_dragged = 0u;
+    s_touch_slider  = 0u;
+    s_touch_last_y  = 0;
+}
 
 /* --- Pure-ASCII English 4x10 Grid Text Input Modal --- */
 #define S1_TXT_ROWS 4u
@@ -150,6 +164,11 @@ static const S1UiItem S_CORE_ITEMS[5] = {
 typedef void (*fw_online_manual_fn)(uint32_t mode, uint32_t flag);
 static fw_online_manual_fn s_next_online_manual = 0;
 static S1HookId            s_online_manual_id = S1_HOOK_INVALID_ID;
+
+typedef void (*fw_touch_msg_free_fn)(void *msg_buf);
+static fw_touch_msg_free_fn s_next_touch_free = 0;
+static S1HookId             s_touch_free_id = S1_HOOK_INVALID_ID;
+extern void s1_ui_render_get_viewport(int32_t *out_w, int32_t *out_h);
 #endif
 
 static S1KeyHandle s_ui_key_all_h = S1_KEY_INVALID_HANDLE;
@@ -280,6 +299,133 @@ int s1_ui_is_tab_focused(void) {
     return (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_picker_item == 0 && s_tab_focus != 0u) ? 1 : 0;
 }
 
+int s1_ui_is_float_row2_focused(void) {
+    return (s_ui.mode == S1_UI_MODE_FLOAT && s_float_row2_focus != 0u) ? 1 : 0;
+}
+
+/* --- UTF-8-Safe Balanced 2-Line Wrapper (shared by render_toast & host tests) --- */
+static uint32_t ui_utf8_clen(const char *s, uint32_t pos) {
+    uint8_t c = (uint8_t)s[pos];
+    if (c == 0u) return 0u;
+    uint32_t n = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+    for (uint32_t j = 1u; j < n; ++j) {
+        if (s[pos + j] == '\0') return j;
+    }
+    return n;
+}
+
+static int32_t ui_utf8_cpx(uint8_t lead, uint8_t sz) {
+    return (lead < 0x80u) ? (((int32_t)sz * 60) / 100) : (int32_t)sz;
+}
+
+static int ui_is_soft_break(const char *s, uint32_t pos, uint32_t clen) {
+    if (clen == 1u) {
+        char c = s[pos];
+        return (c == ' ' || c == ',' || c == ';' || c == ':' || c == '/' || c == '-' || c == ')');
+    }
+    if (clen == 3u) {
+        uint8_t b0 = (uint8_t)s[pos], b1 = (uint8_t)s[pos + 1u], b2 = (uint8_t)s[pos + 2u];
+        /* Chinese punctuation: ，；：）！ (EF BC 8C/9B/9A/89/81) and 。、 (E3 80 82/81) */
+        if (b0 == 0xEFu && b1 == 0xBCu &&
+            (b2 == 0x8Cu || b2 == 0x9Bu || b2 == 0x9Au || b2 == 0x89u || b2 == 0x81u))
+            return 1;
+        if (b0 == 0xE3u && b1 == 0x80u && (b2 == 0x82u || b2 == 0x81u))
+            return 1;
+    }
+    return 0;
+}
+
+static void ui_fit_utf8_line(const char *s, uint8_t sz, int32_t max_px, char *dst, uint32_t cap) {
+    if (!dst || cap < 4u) { if (dst && cap > 0u) dst[0] = '\0'; return; }
+    int32_t px = 0;
+    int32_t ell_px = ((int32_t)sz * 120) / 100;
+    uint32_t p = 0u, safe_p = 0u;
+    int trunc = 0;
+    while (s[p]) {
+        uint32_t clen = ui_utf8_clen(s, p);
+        int32_t cw = ui_utf8_cpx((uint8_t)s[p], sz);
+        if (px + cw > max_px || p + clen >= cap) { trunc = 1; break; }
+        if (px + cw + ell_px <= max_px && p + clen + 2u < cap) safe_p = p + clen;
+        for (uint32_t j = 0u; j < clen; ++j) dst[p + j] = s[p + j];
+        p += clen;
+        px += cw;
+    }
+    if (trunc) {
+        dst[safe_p] = '.';
+        dst[safe_p + 1u] = '.';
+        dst[safe_p + 2u] = '\0';
+    } else {
+        dst[p] = '\0';
+    }
+}
+
+int s1_ui_wrap_two_lines(const char *s, uint8_t sz, int32_t max_px,
+                         char *line1, uint32_t cap1, char *line2, uint32_t cap2) {
+    if (line1 && cap1) line1[0] = '\0';
+    if (line2 && cap2) line2[0] = '\0';
+    if (!s || !s[0] || !line1 || cap1 < 4u || !line2 || cap2 < 4u) return 0;
+
+    int32_t tot_px = 0;
+    uint32_t tot_len = 0u;
+    while (s[tot_len]) {
+        uint32_t clen = ui_utf8_clen(s, tot_len);
+        tot_px += ui_utf8_cpx((uint8_t)s[tot_len], sz);
+        tot_len += clen;
+    }
+    if (tot_px <= max_px && tot_len < cap1) {
+        for (uint32_t i = 0u; i < tot_len; ++i) line1[i] = s[i];
+        line1[tot_len] = '\0';
+        return 1;
+    }
+
+    int32_t half_px = (tot_px + 1) / 2;
+    int32_t bal_target = half_px + (int32_t)sz;
+    if (bal_target > max_px) bal_target = max_px;
+    if (tot_px > (max_px * 3) / 2) bal_target = max_px;
+
+    uint32_t p = 0u;
+    int32_t px = 0;
+    uint32_t last_fit = 0u;
+    uint32_t bal_fit = 0u;
+    uint32_t best_soft = 0u;
+    int32_t best_soft_diff = 0x7FFFFFFF;
+
+    while (s[p]) {
+        uint32_t clen = ui_utf8_clen(s, p);
+        int32_t cw = ui_utf8_cpx((uint8_t)s[p], sz);
+        if (px + cw > max_px || p + clen >= cap1) break;
+        px += cw;
+        uint32_t next_p = p + clen;
+        last_fit = next_p;
+        if (px <= bal_target) bal_fit = next_p;
+        if (ui_is_soft_break(s, p, clen) && px >= tot_px / 3 && next_p < tot_len) {
+            int32_t diff = px - half_px;
+            if (diff < 0) diff = -diff;
+            if (diff < best_soft_diff) {
+                best_soft_diff = diff;
+                best_soft = next_p;
+            }
+        }
+        p = next_p;
+    }
+
+    uint32_t split = best_soft ? best_soft : (bal_fit ? bal_fit : last_fit);
+    if (split == 0u) split = ui_utf8_clen(s, 0u);
+    if (split >= cap1) split = last_fit;
+
+    uint32_t l1_end = split;
+    while (l1_end > 0u && s[l1_end - 1u] == ' ') l1_end--;
+    for (uint32_t i = 0u; i < l1_end; ++i) line1[i] = s[i];
+    line1[l1_end] = '\0';
+
+    uint32_t l2_start = split;
+    while (s[l2_start] == ' ') l2_start++;
+    if (!s[l2_start]) return 1;
+
+    ui_fit_utf8_line(s + l2_start, sz, max_px, line2, cap2);
+    return line2[0] ? 2 : 1;
+}
+
 static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     if (!rec || !rec->in_use || rec->kv < 0 || !rec->desc) return;
     if (rec->desc->float_items && rec->desc->float_count > 0u) {
@@ -367,6 +513,9 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
             s_ui.disp_peek = 0u;
             s_ui.open_float_cnt++;
             s_confirm_item = 0;
+            s_float_row2_focus = 0u;
+            ui_reset_touch_state();
+            s1_key_set_ui_intercept(0u);
             s1_ui_invalidate();
             return S1_KEY_CONSUME;
         }
@@ -591,25 +740,49 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     const S1UiItem *focused = (cnt > 0u) ? items[cur] : 0;
 
     if (s_ui.mode == S1_UI_MODE_FLOAT) {
-        /* 2-Row Float Dual-Axis Mapping (.docs spec Section 3):
-         *   Row 1 (options): LEFT/RIGHT / JOY_L/R / FRONT_DIAL
-         *   Row 2 (values) : UP/DOWN / JOY_U/D / REAR_DIAL / SET
+        /* Unified 2-Row Float Mapping:
+         *   Dials (ALWAYS active regardless of D-pad row focus):
+         *     FRONT_DIAL -> switch Row 1 tab; REAR_DIAL -> adjust Row 2 option/value
+         *   Directional keys (unified with Main Menu Tab Bar + List):
+         *     Row 1 focused: LEFT/RIGHT switch tab, DOWN/SET enter Row 2
+         *     Row 2 focused: LEFT/RIGHT adjust option/value, UP return to Row 1, SET trigger
          */
-        if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_FRONT_DIAL_L) {
+        if (k == S1_KEY_ID_FRONT_DIAL_L) {
             if (cnt > 0u) set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
             s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_FRONT_DIAL_R) {
+        } else if (k == S1_KEY_ID_FRONT_DIAL_R) {
             if (cnt > 0u) set_active_cursor((uint16_t)((cur + 1u) % cnt));
             s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP || k == S1_KEY_ID_REAR_DIAL_L) {
+        } else if (k == S1_KEY_ID_REAR_DIAL_L) {
             adjust_item(focused, -1, 0);
-        } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN || k == S1_KEY_ID_REAR_DIAL_R) {
+        } else if (k == S1_KEY_ID_REAR_DIAL_R) {
             adjust_item(focused, 1, 0);
-        } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
-            trigger_item(focused);
         } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
             s1_ui_close();
             return S1_KEY_CONSUME_ALL;
+        } else if (!s_float_row2_focus) {
+            if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT) {
+                if (cnt > 0u) set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
+                s_ui.dirty = 1u;
+            } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT) {
+                if (cnt > 0u) set_active_cursor((uint16_t)((cur + 1u) % cnt));
+                s_ui.dirty = 1u;
+            } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN ||
+                       k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+                s_float_row2_focus = 1u;
+                s_ui.dirty = 1u;
+            }
+        } else {
+            if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT) {
+                adjust_item(focused, -1, 0);
+            } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT) {
+                adjust_item(focused, 1, 0);
+            } else if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP) {
+                s_float_row2_focus = 0u;
+                s_ui.dirty = 1u;
+            } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+                trigger_item(focused);
+            }
         }
         if (s_ui.dirty) s1_ui_invalidate();
         return S1_KEY_CONSUME_ALL;
@@ -777,7 +950,464 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     return S1_KEY_CONSUME_ALL;
 }
 
+static void touch_set_int_from_x(const S1UiItem *it, int32_t vx, int32_t bar_x, int32_t bar_w) {
+    if (!it || it->type != S1_UI_INT || !it->u.num.val || bar_w <= 0) return;
+    if (it->flags & S1_UI_FLAG_DISABLED) return;
+    int32_t rel = vx - bar_x;
+    if (rel < 0) rel = 0;
+    if (rel > bar_w) rel = bar_w;
+    int32_t span = it->u.num.max - it->u.num.min;
+    int32_t step = (it->u.num.step > 0) ? it->u.num.step : 1;
+    int32_t nv = it->u.num.min;
+    if (span > 0) {
+        int32_t raw = (rel * span + (bar_w / 2)) / bar_w;
+        int32_t snapped = ((raw + (step / 2)) / step) * step;
+        nv = it->u.num.min + snapped;
+    }
+    if (nv < it->u.num.min) nv = it->u.num.min;
+    if (nv > it->u.num.max) nv = it->u.num.max;
+    if (nv != *it->u.num.val) {
+        *it->u.num.val = nv;
+        if (it->u.num.on_change) it->u.num.on_change(nv);
+        s_ui.dirty = 1u;
+    }
+}
+
+/* Unified LCD Touch Handler (executes on uiTSK thread via 0x005F1654 BL hook).
+ *   - Progress modal: consumes 100% of touch (zero passthrough).
+ *   - Main Menu     : interactive touch + consumes 100% of touch (zero passthrough to stock!).
+ *   - 2-Row Float   : interactive touch INSIDE Float rect; OUTSIDE Float passes 100% to stock!
+ * Returns 1 if touch was consumed (suppress stock), 0 to pass through to stock firmware. */
+__attribute__((noinline))
+int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t state2) {
+    (void)state2;
+    if (s_prog.active) {
+        ui_reset_touch_state();
+        return 1;
+    }
+    if (s_ui.mode == S1_UI_MODE_CLOSED) {
+        ui_reset_touch_state();
+        return 0;
+    }
+
+    int32_t vp_w = 1024, vp_h = 682;
 #ifndef S1_HOST_TEST
+    s1_ui_render_get_viewport(&vp_w, &vp_h);
+#endif
+    if (raw_x > 639u) raw_x = 639u;
+    if (raw_y > 479u) raw_y = 479u;
+    int32_t vx = ((int32_t)raw_x * vp_w) / 640;
+    int32_t vy = ((int32_t)raw_y * vp_h) / 480;
+    int hi = (vp_h >= 900);
+
+    const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t cnt = s1_ui_get_active_items(items, S1_UI_MAX_MERGED_ITEMS);
+    uint16_t cur = s1_ui_get_active_cursor();
+    if (cnt > 0u && cur >= cnt) { cur = (uint16_t)(cnt - 1u); set_active_cursor(cur); }
+
+    /* --- 1. Live View 2-Row Float: consume INSIDE box, passthrough OUTSIDE box --- */
+    if (s_ui.mode == S1_UI_MODE_FLOAT) {
+        if (s_ui.disp_peek || cnt == 0u) {
+            ui_reset_touch_state();
+            return 0;
+        }
+        int32_t mx = hi ? 40 : 20;
+        int32_t fw = vp_w - mx * 2;
+        int32_t hdr_h = hi ? 54 : 38;
+        int32_t r1_h  = hi ? 100 : 72;
+        int32_t r2_h  = hi ? 96 : 68;
+        int32_t fh    = hdr_h + r1_h + r2_h;
+        int32_t bot_gap = (vp_h <= 720) ? 70 : (vp_h / 10);
+        int32_t fy    = vp_h - fh - bot_gap;
+        int32_t r1_y  = fy + hdr_h;
+        int32_t r2_y  = r1_y + r1_h;
+        int32_t bar_x = mx + 32;
+        int32_t bar_w = fw - (hi ? 260 : 195);
+        int inside = (vx >= mx && vx < mx + fw && vy >= fy && vy < fy + fh);
+        const S1UiItem *act = items[cur];
+
+        if (state1 == 1u) { /* DOWN */
+            if (!inside) {
+                ui_reset_touch_state();
+                return 0; /* Passthrough to stock Live View (Touch AF/AE!) */
+            }
+            s_touch_active  = 1u;
+            s_touch_dragged = 0u;
+            s_touch_slider  = 0u;
+            s_touch_last_y  = vy;
+            if (vy >= r2_y && act->type == S1_UI_INT &&
+                vx >= bar_x - 20 && vx <= bar_x + bar_w + 20) {
+                s_float_row2_focus = 1u;
+                s_touch_slider = 1u;
+                touch_set_int_from_x(act, vx, bar_x, bar_w);
+            }
+            if (s_ui.dirty) s1_ui_invalidate();
+            return 1;
+        }
+        if (state1 == 3u) { /* MOVE */
+            if (!s_touch_active) return 0;
+            if (s_touch_slider) {
+                touch_set_int_from_x(act, vx, bar_x, bar_w);
+                if (s_ui.dirty) s1_ui_invalidate();
+            }
+            return 1;
+        }
+        if (state1 == 2u) { /* UP */
+            if (!s_touch_active) return 0;
+            uint8_t was_slider = s_touch_slider;
+            ui_reset_touch_state();
+            if (!was_slider && inside) {
+                if (vy < r1_y) {
+                    /* Tap far-right [X] close box on micro-header -> close Float */
+                    if (vx >= mx + fw - (hi ? 92 : 68)) {
+                        s1_ui_close();
+                        return 1;
+                    }
+                } else if (vy < r2_y) {
+                    /* Row 1 Tab bar tap */
+                    const uint16_t R1_SLOTS = 5u;
+                    uint16_t r1_vis = (cnt > R1_SLOTS) ? R1_SLOTS : cnt;
+                    int32_t r1_w0 = 0;
+                    if (cnt > R1_SLOTS) {
+                        r1_w0 = (int32_t)cur - 2;
+                        if (r1_w0 < 0) r1_w0 = 0;
+                        if (r1_w0 > (int32_t)(cnt - R1_SLOTS)) r1_w0 = (int32_t)(cnt - R1_SLOTS);
+                    }
+                    int32_t inner_x = mx + 24;
+                    int32_t col_w = (fw - 48) / (int32_t)R1_SLOTS;
+                    s_float_row2_focus = 0u;
+                    if (vx < inner_x) {
+                        set_active_cursor((uint16_t)((cur + cnt - 1u) % cnt));
+                    } else if (vx >= inner_x + (int32_t)r1_vis * col_w) {
+                        set_active_cursor((uint16_t)((cur + 1u) % cnt));
+                    } else {
+                        int32_t k = (vx - inner_x) / col_w;
+                        if (k >= 0 && k < (int32_t)r1_vis)
+                            set_active_cursor((uint16_t)(r1_w0 + k));
+                    }
+                    s_ui.dirty = 1u;
+                } else {
+                    /* Row 2 Option / Value bar tap */
+                    const int32_t R2_SIDE_PAD = 28;
+                    const int32_t R2_PILL_GAP = 8;
+                    const int32_t R2_PILL_W   = (fw - R2_SIDE_PAD * 2 - 3 * R2_PILL_GAP) / 4;
+                    s_float_row2_focus = 1u;
+                    s_ui.dirty = 1u;
+                    if (act->type == S1_UI_TOGGLE && act->u.toggle.val) {
+                        int32_t bx = mx + R2_SIDE_PAD;
+                        int32_t nv = -1;
+                        if (vx >= bx && vx < bx + R2_PILL_W) nv = 0;
+                        else if (vx >= bx + R2_PILL_W + R2_PILL_GAP && vx < bx + R2_PILL_W * 2 + R2_PILL_GAP) nv = 1;
+                        if (nv >= 0 && nv != (*act->u.toggle.val ? 1 : 0)) {
+                            *act->u.toggle.val = nv;
+                            if (act->u.toggle.on_change) act->u.toggle.on_change(nv);
+                        }
+                    } else if ((act->type == S1_UI_ENUM && act->u.enm.val && act->u.enm.count > 0u) ||
+                               (act->type == S1_UI_PICKER && act->u.picker.val)) {
+                        uint16_t n_opts = (act->type == S1_UI_ENUM) ? act->u.enm.count : s1_ui_picker_count(act);
+                        if (n_opts > 0u) {
+                            int32_t vi = (act->type == S1_UI_ENUM) ? *act->u.enm.val : *act->u.picker.val;
+                            if (vi < 0 || vi >= (int32_t)n_opts) vi = 0;
+                            uint16_t max_vis = (n_opts > 4u) ? 4u : n_opts;
+                            int32_t w0 = 0;
+                            if (n_opts > max_vis) {
+                                w0 = vi - 1;
+                                if (w0 < 0) w0 = 0;
+                                if (w0 > (int32_t)(n_opts - max_vis)) w0 = (int32_t)(n_opts - max_vis);
+                            }
+                            if (vx < mx + R2_SIDE_PAD) {
+                                adjust_item(act, -1, 0);
+                            } else if (vx >= mx + fw - R2_SIDE_PAD) {
+                                adjust_item(act, 1, 0);
+                            } else {
+                                int32_t px0 = mx + R2_SIDE_PAD;
+                                for (uint16_t k = 0u; k < max_vis; ++k) {
+                                    if (vx >= px0 && vx < px0 + R2_PILL_W) {
+                                        int32_t target = w0 + (int32_t)k;
+                                        if (act->type == S1_UI_ENUM) {
+                                            *act->u.enm.val = target;
+                                            if (act->u.enm.on_change) act->u.enm.on_change(target);
+                                        } else {
+                                            *act->u.picker.val = target;
+                                            if (act->u.picker.on_change) act->u.picker.on_change(target);
+                                        }
+                                        break;
+                                    }
+                                    px0 += R2_PILL_W + R2_PILL_GAP;
+                                }
+                            }
+                        }
+                    } else if (act->type == S1_UI_INT) {
+                        touch_set_int_from_x(act, vx, bar_x, bar_w);
+                    } else if (act->type == S1_UI_ACTION) {
+                        int32_t bw = hi ? 230 : 175;
+                        if (vx >= mx + fw - bw - 30) trigger_item(act);
+                    }
+                }
+            }
+            if (s_ui.dirty) s1_ui_invalidate();
+            return 1;
+        }
+        return s_touch_active ? 1 : 0;
+    }
+
+    /* --- 2. Main Menu Panel (incl. Picker & ASCII Input): ALWAYS return 1 (ZERO passthrough!) --- */
+    int32_t hdr_h   = hi ? 112 : 82;
+    int32_t ftr_h   = hi ? 64 : 48;
+    int32_t brand_w = hi ? 304 : 218;
+    int32_t list_y  = hdr_h + 6;
+    int32_t list_h  = vp_h - hdr_h - ftr_h - 12;
+    int32_t row_h   = list_h / (int32_t)S1_UI_ROWS_PER_PAGE;
+    int32_t lx      = 2, lw = vp_w - 4;
+    int32_t val_x   = lx + lw - (hi ? 470 : 330);
+    int32_t bar_w   = hi ? 224 : 150;
+    int32_t bar_x   = val_x - (hi ? 20 : 10);
+
+    if (state1 == 0u) return 1;
+
+    if (state1 == 1u) { /* DOWN */
+        s_touch_active  = 1u;
+        s_touch_dragged = 0u;
+        s_touch_slider  = 0u;
+        s_touch_last_y  = vy;
+        if (!s_txt_open && !s_picker_item && cnt > 0u &&
+            vy >= list_y && vy < list_y + (int32_t)S1_UI_ROWS_PER_PAGE * row_h) {
+            uint16_t win_start = 0u;
+            if (cnt > S1_UI_ROWS_PER_PAGE) {
+                int32_t ws = (int32_t)cur - 3;
+                if (ws < 0) ws = 0;
+                if (ws > (int32_t)(cnt - S1_UI_ROWS_PER_PAGE)) ws = (int32_t)(cnt - S1_UI_ROWS_PER_PAGE);
+                win_start = (uint16_t)ws;
+            }
+            int32_t r = (vy - list_y) / row_h;
+            uint16_t idx = (uint16_t)(win_start + (uint16_t)r);
+            if (r >= 0 && r < (int32_t)S1_UI_ROWS_PER_PAGE && idx < cnt &&
+                items[idx]->type == S1_UI_INT &&
+                vx >= bar_x - 20 && vx <= bar_x + bar_w + 20) {
+                s_tab_focus = 0u;
+                set_active_cursor(idx);
+                s_touch_slider = 1u;
+                touch_set_int_from_x(items[idx], vx, bar_x, bar_w);
+                s_ui.dirty = 1u;
+            }
+        }
+        if (s_ui.dirty) s1_ui_invalidate();
+        return 1;
+    }
+
+    if (state1 == 3u) { /* MOVE */
+        if (!s_touch_active) return 1;
+        if (s_touch_slider && !s_txt_open && !s_picker_item && cnt > 0u) {
+            touch_set_int_from_x(items[cur], vx, bar_x, bar_w);
+        } else if (!s_txt_open && row_h > 0) {
+            int32_t dy = vy - s_touch_last_y;
+            int32_t thresh = (row_h * 2) / 3;
+            if (thresh < 20) thresh = 20;
+            if (dy <= -thresh || dy >= thresh) {
+                s_touch_dragged = 1u;
+                s_touch_last_y = vy;
+                int32_t step_dir = (dy < 0) ? 1 : -1;
+                if (s_picker_item) {
+                    uint16_t pcnt = s1_ui_picker_count(s_picker_item);
+                    if (pcnt > 0u) {
+                        int32_t nc = (int32_t)s_picker_cursor + step_dir;
+                        if (nc < 0) nc = 0;
+                        if (nc >= (int32_t)pcnt) nc = (int32_t)pcnt - 1;
+                        if ((uint16_t)nc != s_picker_cursor) {
+                            s_picker_cursor = (uint16_t)nc;
+                            s_ui.dirty = 1u;
+                        }
+                    }
+                } else if (cnt > 0u) {
+                    int32_t nc = (int32_t)cur + step_dir;
+                    if (nc < 0) nc = 0;
+                    if (nc >= (int32_t)cnt) nc = (int32_t)cnt - 1;
+                    s_tab_focus = 0u;
+                    if ((uint16_t)nc != cur) {
+                        set_active_cursor((uint16_t)nc);
+                        s_ui.dirty = 1u;
+                    }
+                }
+            }
+        }
+        if (s_ui.dirty) s1_ui_invalidate();
+        return 1;
+    }
+
+    if (state1 == 2u) { /* UP */
+        if (!s_touch_active) return 1; /* Ignore trailing UP from opening menu via touch */
+        uint8_t was_drag   = s_touch_dragged;
+        uint8_t was_slider = s_touch_slider;
+        ui_reset_touch_state();
+        if (was_drag || was_slider) return 1;
+
+        /* 2a. ASCII 4x10 Text Input Modal */
+        if (s_txt_open) {
+            if ((vx < brand_w && vy < hdr_h) || vy >= vp_h - ftr_h) {
+                s1_ui_text_cb_fn cb = s_txt_cb;
+                void *cctx = s_txt_ctx;
+                s_txt_open = 0u; s_txt_cb = 0; s_txt_ctx = 0;
+                if (cb) cb(0, s_txt_buf, cctx);
+                s_ui.dirty = 1u;
+            } else {
+                int32_t bx  = hi ? 44 : 28;
+                int32_t bw  = vp_w - (hi ? 88 : 56);
+                int32_t by  = hdr_h + (hi ? 24 : 16);
+                int32_t bh  = hi ? 74 : 52;
+                int32_t gy  = by + bh + (hi ? 24 : 16);
+                int32_t gap = hi ? 8 : 6;
+                int32_t cw  = (bw - gap * 9) / 10;
+                int32_t ch  = (vp_h - hdr_h - ftr_h - bh - (hi ? 88 : 60) - gap * 3) / 4;
+                if (vx >= bx && vy >= gy && cw > 0 && ch > 0) {
+                    int32_t c = (vx - bx) / (cw + gap);
+                    int32_t r = (vy - gy) / (ch + gap);
+                    if (c >= 0 && c < (int32_t)S1_TXT_COLS && r >= 0 && r < (int32_t)S1_TXT_ROWS) {
+                        s_txt_row = (uint8_t)r;
+                        s_txt_col = (uint8_t)c;
+                        uint32_t idx = (uint32_t)r * S1_TXT_COLS + (uint32_t)c;
+                        uint32_t len = 0u;
+                        while (s_txt_buf[len]) len++;
+                        if (idx == 38u) {
+                            if (len > 0u) s_txt_buf[len - 1u] = '\0';
+                        } else if (idx == 39u) {
+                            s1_ui_text_cb_fn cb = s_txt_cb;
+                            void *cctx = s_txt_ctx;
+                            s_txt_open = 0u; s_txt_cb = 0; s_txt_ctx = 0;
+                            if (cb) cb(1, s_txt_buf, cctx);
+                        } else if (idx < 38u && len < (uint32_t)s_txt_max && len + 1u < S1_TXT_CAP) {
+                            s_txt_buf[len] = k_txt_grid[idx];
+                            s_txt_buf[len + 1u] = '\0';
+                        }
+                        s_ui.dirty = 1u;
+                    }
+                }
+            }
+            if (s_ui.dirty) s1_ui_invalidate();
+            return 1;
+        }
+
+        /* 2b. Expanded S1_UI_PICKER Full-List Overlay */
+        if (s_picker_item != 0) {
+            uint16_t pcnt = s1_ui_picker_count(s_picker_item);
+            if ((vx < brand_w && vy < hdr_h) || vy >= vp_h - ftr_h || pcnt == 0u) {
+                s_picker_item = 0;
+                s_ui.dirty = 1u;
+            } else if (vy >= list_y && vy < list_y + (int32_t)S1_UI_ROWS_PER_PAGE * row_h) {
+                uint16_t win_start = 0u;
+                if (pcnt > S1_UI_ROWS_PER_PAGE) {
+                    int32_t ws = (int32_t)s_picker_cursor - 3;
+                    if (ws < 0) ws = 0;
+                    if (ws > (int32_t)(pcnt - S1_UI_ROWS_PER_PAGE)) ws = (int32_t)(pcnt - S1_UI_ROWS_PER_PAGE);
+                    win_start = (uint16_t)ws;
+                }
+                int32_t r = (vy - list_y) / row_h;
+                uint16_t idx = (uint16_t)(win_start + (uint16_t)r);
+                if (r >= 0 && r < (int32_t)S1_UI_ROWS_PER_PAGE && idx < pcnt) {
+                    if (s_picker_item->u.picker.val) {
+                        *s_picker_item->u.picker.val = (int32_t)idx;
+                        if (s_picker_item->u.picker.on_change)
+                            s_picker_item->u.picker.on_change((int32_t)idx);
+                    }
+                    s_picker_item = 0;
+                    s_ui.dirty = 1u;
+                }
+            }
+            if (s_ui.dirty) s1_ui_invalidate();
+            return 1;
+        }
+
+        /* 2c. Main Menu Top Header / Tabs / List / Footer */
+        if ((vx < brand_w && vy < hdr_h) || vy >= vp_h - ftr_h) {
+            if (s_ui.nav_depth > 0u) {
+                s_ui.nav_depth--;
+                s_confirm_item = 0;
+                s_ui.dirty = 1u;
+            } else {
+                s1_ui_close();
+                return 1;
+            }
+        } else if (vy < hdr_h && s_ui.nav_depth == 0u && vx >= brand_w) {
+            uint8_t total_tabs = (uint8_t)(s_ui.plugin_count + 1u);
+            int32_t file_w = hi ? 228 : 174;
+            int32_t avail_w = vp_w - brand_w - file_w;
+            int32_t tab_w = hi ? 248 : 182;
+            if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
+                tab_w = avail_w / (int32_t)total_tabs;
+            if (tab_w > 0) {
+                int32_t t = (vx - brand_w) / tab_w;
+                if (t >= 0 && t < (int32_t)total_tabs) {
+                    s_ui.active_tab = (uint8_t)t;
+                    s_tab_focus = 0u;
+                    s_confirm_item = 0;
+                    s_ui.dirty = 1u;
+                }
+            }
+        } else if (cnt > 0u && vy >= list_y && vy < list_y + (int32_t)S1_UI_ROWS_PER_PAGE * row_h) {
+            uint16_t win_start = 0u;
+            if (cnt > S1_UI_ROWS_PER_PAGE) {
+                int32_t ws = (int32_t)cur - 3;
+                if (ws < 0) ws = 0;
+                if (ws > (int32_t)(cnt - S1_UI_ROWS_PER_PAGE)) ws = (int32_t)(cnt - S1_UI_ROWS_PER_PAGE);
+                win_start = (uint16_t)ws;
+            }
+            int32_t r = (vy - list_y) / row_h;
+            uint16_t idx = (uint16_t)(win_start + (uint16_t)r);
+            if (r >= 0 && r < (int32_t)S1_UI_ROWS_PER_PAGE && idx < cnt) {
+                const S1UiItem *it = items[idx];
+                s_tab_focus = 0u;
+                set_active_cursor(idx);
+                if (s_confirm_item != it) s_confirm_item = 0;
+                s_ui.dirty = 1u;
+                if (it->type == S1_UI_INT) {
+                    if (vx >= bar_x - 20 && vx <= bar_x + bar_w + 20)
+                        touch_set_int_from_x(it, vx, bar_x, bar_w);
+                } else if (it->type != S1_UI_INFO) {
+                    trigger_item(it);
+                }
+            }
+        }
+        if (s_ui.dirty) s1_ui_invalidate();
+        return 1;
+    }
+
+    return 1;
+}
+
+#ifndef S1_HOST_TEST
+typedef struct {
+    uint16_t x1;
+    uint16_t y1;
+    uint16_t x1_4k;
+    uint16_t y1_4k;
+    uint16_t state1;
+    uint16_t x2;
+    uint16_t y2;
+    uint16_t x2_4k;
+    uint16_t y2_4k;
+    uint16_t state2;
+    uint16_t flags;
+} S1FwTouchPkt;
+
+static void ui_on_touch_msg_free(void *msg_buf) {
+    /* Always release RTOS touch message buffer first so pool never leaks */
+    if (s_next_touch_free)
+        s_next_touch_free(msg_buf);
+
+    int was_menu = (s_prog.active || s_ui.mode == S1_UI_MODE_MENU);
+    volatile S1FwTouchPkt *tp = (volatile S1FwTouchPkt *)(uintptr_t)S1_RAM_TOUCH_PKT;
+    uint16_t x1 = tp->x1, y1 = tp->y1, st1 = tp->state1, st2 = tp->state2;
+    if (s1_ui_on_touch(x1, y1, st1, st2)) {
+        tp->state1 = 0u;
+        tp->state2 = 0u;
+        tp->flags  = 0u;
+        if (was_menu || s_prog.active || s_ui.mode == S1_UI_MODE_MENU) {
+            volatile uint32_t *tstate = (volatile uint32_t *)(uintptr_t)S1_RAM_TOUCH_STATE;
+            tstate[3] = 0u; /* +0x0C: stock touch_down */
+            tstate[5] = 0u; /* +0x14: stock touch_dragging */
+        }
+    }
+}
+
 static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
     (void)mode;
     (void)flag;
@@ -806,6 +1436,9 @@ int s1_ui_init(void) {
     s_picker_item = 0;
     s_picker_cursor = 0u;
     s_tab_focus = 0u;
+    s_float_row2_focus = 0u;
+    ui_reset_touch_state();
+    s1_key_set_ui_intercept(0u);
     s_toast.active = 0u;
     s_prog.active = 0u;
     s_prog.pct = 0u;
@@ -843,6 +1476,8 @@ int s1_ui_init(void) {
     s1_hook_set_loading_owner(-1);
     (void)s1_hook_bl(S1_SITE_ONLINE_MANUAL_CALL, (void *)ui_on_online_manual_open,
                      &s_online_manual_id, (void **)&s_next_online_manual);
+    (void)s1_hook_bl(S1_SITE_TOUCH_MSG_FREE, (void *)ui_on_touch_msg_free,
+                     &s_touch_free_id, (void **)&s_next_touch_free);
 #endif
     return 0;
 }
@@ -929,6 +1564,7 @@ void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
     if (!active) {
         uint8_t was_active = s_prog.active;
         s_prog.active = 0u;
+        s1_key_set_ui_intercept(s_ui.mode == S1_UI_MODE_MENU ? 1u : 0u);
 #ifndef S1_HOST_TEST
         __asm__ volatile("dmb sy" ::: "memory");
 #endif
@@ -944,6 +1580,7 @@ void s1_ui_set_progress(int active, uint16_t cur, uint16_t total, uint8_t pct,
     s_prog.pct   = pct;
     if (title)  ui_str_copy(s_prog.title,  sizeof(s_prog.title),  title);
     if (detail) ui_str_copy(s_prog.detail, sizeof(s_prog.detail), detail);
+    s1_key_set_ui_intercept(1u);
 #ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
 #endif
@@ -983,6 +1620,9 @@ void s1_ui_open_menu(void) {
     s_txt_cb = 0;
     s_txt_ctx = 0;
     s_tab_focus = 1u; /* Default focus on Top Tab Bar on entry! */
+    s_float_row2_focus = 0u;
+    ui_reset_touch_state();
+    s1_key_set_ui_intercept(1u);
     s_ui.open_menu_cnt++;
     s1_ui_invalidate();
 }
@@ -998,6 +1638,9 @@ void s1_ui_close(void) {
     s_txt_cb = 0;
     s_txt_ctx = 0;
     s_tab_focus = 0u;
+    s_float_row2_focus = 0u;
+    ui_reset_touch_state();
+    s1_key_set_ui_intercept(s_prog.active ? 1u : 0u);
     ui_flush_all_kv();
     s1_ui_invalidate();
 }

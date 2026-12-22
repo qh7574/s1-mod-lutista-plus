@@ -565,8 +565,19 @@ static void sync_photo_active(int active) {
 }
 
 static volatile uint32_t s_last_bake_ms = 0u;
-#ifndef S1_HOST_TEST
 static volatile uint32_t s_est_bake_ms  = 0u;
+#ifdef S1_HOST_TEST
+static uint32_t s_host_bake_tick_ms   = 1000u;
+static uint32_t s_host_bake_tick_step = 42u;
+static uint32_t lut_bake_now_ms(void) {
+    uint32_t v = s_host_bake_tick_ms;
+    s_host_bake_tick_ms += s_host_bake_tick_step;
+    return v;
+}
+#else
+static uint32_t lut_bake_now_ms(void) {
+    return s1_smp_tick_ms();
+}
 #endif
 
 static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
@@ -587,24 +598,26 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         bake_grid = 17u;
         bake_lut  = s_mem->comp_ycbcr17;
     }
-#ifndef S1_HOST_TEST
-    uint32_t t0 = s1_smp_tick_ms();
-#endif
+    uint32_t t0 = lut_bake_now_ms();
     s1_lut_bake_pass(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
                      dmode, s_mem->y17_hot, bake_lut, s_mem->bounce);
-#ifndef S1_HOST_TEST
+    uint32_t dt = (uint32_t)(lut_bake_now_ms() - t0);
     if (pass->w >= 2560u) {
-        uint32_t dt = (uint32_t)(s1_smp_tick_ms() - t0);
-        if (pass->is_est) {
+        /* On DC-S1 V2.40, Pass 1 of the 6000x4000 Main JPEG is a FULL-FRAME estimate
+         * (is_est=1, decimated=0) so Pass 2 is skipped as DUP; distinguish true
+         * strided decimated estimates via pass->decimated, NEVER pass->is_est! */
+        if (pass->decimated) {
             s_est_bake_ms = dt;
         } else {
             uint32_t tot = dt + ((pass->skip_step > 1u) ? s_est_bake_ms : 0u);
             s_est_bake_ms  = 0u;
             s_last_bake_ms = (tot > 0u) ? tot : 1u;
         }
+    } else if (s_last_bake_ms == 0u && !pass->decimated) {
+        /* Pure-RAW fallback (no w>=2560 Main JPEG pass): record CH1 preview bake ms */
+        s_last_bake_ms = (dt > 0u) ? dt : 1u;
     }
-#endif
-    if (!pass->is_est)
+    if (!pass->decimated)
         s_baked_shots++;
 }
 

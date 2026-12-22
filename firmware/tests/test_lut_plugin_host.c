@@ -1194,12 +1194,45 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
         on_free_l1_chg((int32_t)(i + 1u));
         assert(s_last_apply_rc == 0 && s_comp_ready == 1u && s_beef_ready == 1u);
     }
-    /* Verify fmt_lut_status reports compact ms telemetry without overflow */
+    /* Verify fmt_lut_status reports compact ms telemetry on REAL DC-S1 full-frame Pass-1
+     * (is_est=1, decimated=0) AND on strided 2-pass (decimated=1 + remainder skip_step=4)! */
     {
+        static uint8_t my[2560u * 4u];
+        static int8_t  mc[2560u * 4u];
+        memset(my, 0x80, sizeof(my));
+        memset(mc, 0, sizeof(mc));
+        S1PhotoPass mp;
+        memset(&mp, 0, sizeof(mp));
+        mp.w = 2560u; mp.h = 4u; mp.bake_h = 4u; mp.phys_h = 4u;
+        mp.row_span = 2560u; mp.is_nv16 = 1u; mp.slice_count = 1u;
+        mp.slices[0].y_va = (uint32_t)(uintptr_t)my;
+        mp.slices[0].c_va = (uint32_t)(uintptr_t)mc;
+        mp.slices[0].h = 4u; mp.slices[0].ys = 2560u; mp.slices[0].cs = 2560u;
+        mp.slices[0].phys_row0 = 0u; mp.slices[0].phys_step = 1u;
+        s_s1_bake_host_hi = (uintptr_t)my & ~(uintptr_t)0xFFFFFFFFu;
+        assert(((uintptr_t)mc & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+
+        /* Case A: Real DC-S1 V2.40 full-frame Pass-1 (is_est=1, decimated=0) -> MUST set s_last_bake_ms! */
+        s_last_bake_ms = 0u; s_est_bake_ms = 0u;
+        s_host_bake_tick_step = 185u;
+        mp.is_est = 1u; mp.decimated = 0u; mp.skip_step = 1u;
+        uint32_t sh_before = s_baked_shots;
+        lut_on_photo_pass(0, &mp);
+        assert(s_last_bake_ms == 185u && s_baked_shots == sh_before + 1u);
         char stbuf[128];
-        s_last_bake_ms = 345u;
         fmt_lut_status(stbuf, sizeof(stbuf));
-        assert(strstr(stbuf, "345ms") != 0 && strlen(stbuf) < 44u);
+        assert(strstr(stbuf, "185ms") != 0 && strlen(stbuf) < 44u);
+
+        /* Case B: Strided decimated Pass-1 (decimated=1) + Pass-2 remainder (skip_step=4) -> sums both! */
+        s_last_bake_ms = 0u; s_est_bake_ms = 0u;
+        s_host_bake_tick_step = 60u;
+        mp.is_est = 1u; mp.decimated = 1u; mp.skip_step = 1u;
+        lut_on_photo_pass(0, &mp);
+        assert(s_last_bake_ms == 0u && s_est_bake_ms == 60u);
+        s_host_bake_tick_step = 140u;
+        mp.is_est = 0u; mp.decimated = 0u; mp.skip_step = 4u;
+        lut_on_photo_pass(0, &mp);
+        assert(s_last_bake_ms == 200u && s_est_bake_ms == 0u);
         s_last_bake_ms = 0u;
     }
     /* Delete cache for active .cube LUT -> act_rescan_luts() MUST preserve NOCACHE toast & report NOCACHE(-1)! */

@@ -127,6 +127,7 @@ void                     s1_key_set_loading_owner(int32_t owner_slot);
 uint32_t                 s1_key_remove_owner(int32_t owner_slot);
 void                     s1_key_process_packet(uint32_t *pkt, uint32_t tick, uint8_t screen);
 void                     s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int is_hw_stream);
+void                     s1_key_set_ui_intercept(uint8_t active);
 const S1KeyRuntimeState *s1_key_get_state(void);
 
 /* Public plugin-facing Key API */

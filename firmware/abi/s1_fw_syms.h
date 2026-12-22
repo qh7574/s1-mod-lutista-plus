@@ -113,6 +113,12 @@
 #define S1_FW_KEY_FILTER_FN        0x00403B6Eu /* Stock packet filter called at 0x403C8C & 0x4044F4 */
 #define S1_FW_KEY_EVENT_TBL        0x00C3AB10u /* Stock key name table */
 
+/* --- Hardware LCD Touch Panel Pipeline (03_program.bin @ 0x005F1642, uiTSK thread!) --- */
+#define S1_SITE_TOUCH_MSG_FREE     0x005F1654u /* %4 == 0: BL 0x005D5EA8 (runs right after memcpy -> 0x0291C6E0) */
+#define S1_FW_TOUCH_MSG_FREE       0x005D5EA8u /* void(void *msg_buf) RTOS touch msg buffer release */
+#define S1_RAM_TOUCH_PKT           0x0291C6E0u /* Active 22-byte S1TouchPkt: x1(0..639), y1(0..479), state1(0/1/2/3) */
+#define S1_RAM_TOUCH_STATE         0x026D5A88u /* Stock touch state: +0x0C=down, +0x14=dragging */
+
 /* --- Live Stock UI State RAM (QEMU & real-HW verified) --- */
 #define S1_RAM_UI_TICK             0x026D6E2Cu
 #define S1_RAM_UI_ROUTE            0x026C6ABCu
