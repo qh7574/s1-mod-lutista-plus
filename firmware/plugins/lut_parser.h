@@ -332,8 +332,11 @@ static __attribute__((noinline)) int lut_load_s1l_file(const S1SdkApi *api, cons
     if (api->vfs_open64(sc->hnd, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return -1;
 
-    int32_t n = lut_vfs_read_dma(api, sc->hnd, io_buf, S1L_HEADER_SIZE);
-    if (n != (int32_t)S1L_HEADER_SIZE) { api->vfs_close64(sc->hnd); return -2; }
+    /* Coalesce 64B header + 2920B BEEF9 + first Direct-YCbCr bytes into ONE io_cap read
+     * (cuts 2 dfs IPC round-trips per LUT switch; 17^3 .S1L loads in just 2 reads total!) */
+    const uint32_t prefix_len = S1L_HEADER_SIZE + S1L_BEEF9_BYTES;
+    int32_t first = lut_vfs_read_dma(api, sc->hnd, io_buf, io_cap);
+    if (first < (int32_t)prefix_len) { api->vfs_close64(sc->hnd); return -2; }
 
     S1LHeader *hdr = &sc->hdr;
     const uint8_t *hb = io_buf;
@@ -360,20 +363,21 @@ static __attribute__((noinline)) int lut_load_s1l_file(const S1SdkApi *api, cons
     uint32_t y_bytes = grid * grid * grid * 4u;
     uint32_t crc = 0xFFFFFFFFu;
 
-    /* Read & CRC beef9 block (discarding since we derive beef9 from high-prec composite) */
-    uint32_t rem = S1L_BEEF9_BYTES;
-    while (rem > 0u) {
-        uint32_t ch = (rem > io_cap) ? io_cap : rem;
-        int32_t r = lut_vfs_read_dma(api, sc->hnd, io_buf, ch);
-        if (r != (int32_t)ch) { api->vfs_close64(sc->hnd); return -2; }
-        crc = lut_crc32_update(crc, io_buf, ch);
-        rem -= ch;
+    /* CRC beef9 block already present in io_buf[64..prefix_len) */
+    crc = lut_crc32_update(crc, io_buf + S1L_HEADER_SIZE, S1L_BEEF9_BYTES);
+
+    /* Copy & CRC any Direct-YCbCr bytes already fetched in the first coalesced read */
+    uint8_t *dst = (uint8_t *)out_ycbcr;
+    uint32_t off = (uint32_t)first - prefix_len;
+    if (off > y_bytes) off = y_bytes;
+    if (off > 0u) {
+        const uint8_t *yp = io_buf + prefix_len;
+        crc = lut_crc32_update(crc, yp, off);
+        for (uint32_t i = 0u; i < off; ++i) dst[i] = yp[i];
     }
 
-    /* Stream Direct-YCbCr table into out_ycbcr */
-    uint8_t *dst = (uint8_t *)out_ycbcr;
-    uint32_t off = 0u;
-    rem = y_bytes;
+    /* Stream remaining Direct-YCbCr bytes into out_ycbcr */
+    uint32_t rem = y_bytes - off;
     while (rem > 0u) {
         uint32_t ch = (rem > io_cap) ? io_cap : rem;
         int32_t r = lut_vfs_read_dma(api, sc->hnd, io_buf, ch);
@@ -578,7 +582,25 @@ static __attribute__((noinline)) int lut_load_entry_ex(const S1SdkApi *api, cons
         return lut_load_s1l_file(api, sc->path, io_buf, io_cap, 0, out_ycbcr, out_grid, 0);
     }
 
-    /* Compute O(1) source fingerprint: size + head 4 KiB CRC + tail 4 KiB CRC (fixed 4 KiB for ABI compat!) */
+    lut_make_cache_name(ent->fname, ent->fmt, sc->cname);
+    lut_build_path(sc->cpath, sizeof(sc->cpath), ent->drv, "CACHE", sc->cname);
+
+    /* Fast live-switching path (allow_bake == 0):
+     * Skip opening/seeking/reading the source .CUBE/.VLT file entirely! Directly read
+     * CACHE\<id>.S1L with full S1L header + payload IEEE CRC32 validation (saves 6 dfs IPCs).
+     * Full source fingerprint validation still runs on every batch cache build (allow_bake == 1). */
+    if (!allow_bake) {
+        int cache_rc = lut_load_s1l_file(api, sc->cpath, io_buf, io_cap, 0, out_ycbcr, out_grid, 0);
+        if (cache_rc == -1 || cache_rc == -2) {
+            if (api->yield_ms) api->yield_ms(2u);
+            cache_rc = lut_load_s1l_file(api, sc->cpath, io_buf, io_cap, 0, out_ycbcr, out_grid, 0);
+        }
+        sc->last_cache_rc = cache_rc;
+        return (cache_rc == 0) ? 0 : LUT_ERR_NO_CACHE;
+    }
+
+    /* Batch cache build path (allow_bake != 0): compute full O(1) source fingerprint
+     * (size + head 4 KiB CRC + tail 4 KiB CRC) to detect edited/replaced .CUBE/.VLT files. */
     if (api->vfs_open64(sc->hnd, sc->path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return -1;
     int64_t fsz = api->vfs_size64(sc->hnd);
@@ -613,9 +635,7 @@ static __attribute__((noinline)) int lut_load_entry_ex(const S1SdkApi *api, cons
     sc->cmeta.tail_crc = tail_crc;
     sc->cmeta.src_grid = 0u;
 
-    /* Fast path: check persistent CACHE\<id>.S1L (retry once on transient dfs open/read error) */
-    lut_make_cache_name(ent->fname, ent->fmt, sc->cname);
-    lut_build_path(sc->cpath, sizeof(sc->cpath), ent->drv, "CACHE", sc->cname);
+    /* Check persistent CACHE\<id>.S1L against live source fingerprint */
     int cache_rc = lut_load_s1l_file(api, sc->cpath, io_buf, io_cap, &sc->cmeta, out_ycbcr, out_grid, 0);
     if (cache_rc == -1 || cache_rc == -2) {
         if (api->yield_ms) api->yield_ms(2u);
@@ -624,9 +644,6 @@ static __attribute__((noinline)) int lut_load_entry_ex(const S1SdkApi *api, cons
     sc->last_cache_rc = cache_rc;
     if (cache_rc == 0)
         return 0;
-
-    if (!allow_bake)
-        return LUT_ERR_NO_CACHE;
 
     /* Slow path: streaming fixed-point parse of .CUBE / .VLT (using up to 64 KiB IO buffer!) */
     if (api->vfs_open64(sc->hnd, sc->path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)

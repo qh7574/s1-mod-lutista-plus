@@ -74,19 +74,36 @@ static int map_cam_to_host(const char *cam, char *out, size_t cap) {
     return 0;
 }
 
+static uint32_t g_vfs_open_src_cube = 0u;
+static uint32_t g_vfs_open_s1l      = 0u;
+static uint32_t g_vfs_read_calls    = 0u;
+
+static void host_vfs_reset_counters(void) {
+    g_vfs_open_src_cube = 0u;
+    g_vfs_open_s1l      = 0u;
+    g_vfs_read_calls    = 0u;
+}
+
 static int32_t host_vfs_open64(void *hnd, const char *path, uint32_t disp, uint32_t mode) {
     char hp[512];
     if (map_cam_to_host(path, hp, sizeof(hp)) != 0) return -1;
     const char *fm = (mode == S1_VFS_MODE_WRITE_ONLY || disp == S1_VFS_DISP_CREATE_ALWAYS) ? "wb" : "rb";
     FILE *fp = fopen(hp, fm);
     if (!fp) return -1;
+    if (mode == S1_VFS_MODE_READ_ONLY) {
+        if (strstr(path, ".S1L") || strstr(path, ".s1l")) g_vfs_open_s1l++;
+        else if (strstr(path, ".CUB") || strstr(path, ".cub") || strstr(path, ".VLT") || strstr(path, ".vlt"))
+            g_vfs_open_src_cube++;
+    }
     *(FILE **)hnd = fp;
     return 0;
 }
 
 static int32_t host_vfs_read64(void *hnd, void *buf, uint32_t len) {
     FILE *fp = *(FILE **)hnd;
-    return fp ? (int32_t)fread(buf, 1, len, fp) : -1;
+    if (!fp) return -1;
+    g_vfs_read_calls++;
+    return (int32_t)fread(buf, 1, len, fp);
 }
 
 static int32_t host_vfs_write64(void *hnd, const void *buf, uint32_t len) {
@@ -1260,6 +1277,124 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
     printf("[PASS] test_real_sd_lut_batch_all (13/13 real SD LUTs cached, Slot-B rescan & precision verified)\n");
 }
 
+static void test_zero_blocking_live_switch(const char *sample_sd_root) {
+    strncpy(g_root_a, sample_sd_root, sizeof(g_root_a) - 1u);
+    g_root_a[sizeof(g_root_a) - 1u] = '\0';
+    g_root_b[0] = '\0';
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+
+    s1_hook_init(0);
+    s1_heap_init();
+    s1_photo_test_reset();
+    s1_kv_host_set_io(kv_rd, kv_wr);
+    s1_fs_host_set_roots(g_root_a, 0);
+    s1_style_host_reset(0x00u);
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+
+    S1SdkApi api = build_host_api();
+    s1_kv_set_loading_owner("LUT.S1P");
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(plugin_init(&api) == 0);
+    assert(s_cat_cnt >= 3u);
+
+    /* Ensure all sample LUTs have caches built first */
+    assert(act_build_lut_cache(0) == 0);
+
+    /* 1. Optimization #1: live cache-only load of a cached .CUB MUST NOT open the source .CUB,
+     *    and coalesced 16 KiB S1L read finishes a 22,636 B 17^3 .S1L in exactly 2 vfs_read64 calls! */
+    int idx_vlog = find_catalog_by_fname("VLOG709.CUB");
+    int idx_warm = find_catalog_by_fname("KODAK23.S1L");
+    assert(idx_vlog > 0 && idx_warm > 0);
+    int idx_third = 0;
+    for (uint32_t i = 0u; i < s_cat_cnt; ++i) {
+        int id = (int)(i + 1u);
+        if (id != idx_vlog && id != idx_warm) { idx_third = id; break; }
+    }
+    assert(idx_third > 0);
+
+    host_vfs_reset_counters();
+    uint32_t io_cap = 0u;
+    uint8_t *io_ptr = get_dfs_io_buf(&io_cap);
+    assert(io_cap == S1_LUT_BATCH_IO);
+    uint32_t og = 0u;
+    uint8_t rb = 1u;
+    assert(lut_load_entry_ex(&api, &s_mem->catalog[idx_vlog - 1], io_ptr, io_cap,
+                             s_beef_buf[s_beef_idx ^ 1u], s_mem->lut2_raw, &og, &rb,
+                             0 /* allow_bake=0 */, 0, 0, 0) == 0);
+    assert(rb == 0u && og == 17u);
+    assert(g_vfs_open_src_cube == 0u); /* ZERO source .cube opens during live switch! */
+    assert(g_vfs_open_s1l == 1u);      /* Single CACHE\*.S1L open */
+    assert(g_vfs_read_calls == 2u);    /* 16384 B + 6252 B = 2 coalesced reads! */
+
+    /* 2. Optimization #2: debounced async heartbeat switch in Live View Float coalesces rapid spins! */
+    s_defer_mode_en = 1u;
+    s_enabled = 1;
+    s_work_mode = LUT_WORK_FREE;
+    s_free_l1_idx = 0; s_free_l1_name[0] = '\0';
+    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+    s_comp_ready = 0u; s_beef_ready = 0u;
+    uint32_t dummy_pkt[22];
+    memset(dummy_pkt, 0, sizeof(dummy_pkt));
+    s1_key_process_packet(dummy_pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_key_get_screen_state() == S1_KEY_SCOPE_LIVEVIEW);
+
+    s_host_bake_tick_step = 0u;
+    s_host_bake_tick_ms   = 5000u;
+    host_vfs_reset_counters();
+
+    /* Rapidly spin through 3 LUTs at 20 ms intervals with intermediate heartbeats -> ZERO SD I/O! */
+    on_free_l1_chg(idx_warm);
+    assert(s_defer_apply == 1u && g_vfs_open_s1l == 0u && g_vfs_open_src_cube == 0u);
+    s_host_bake_tick_ms = 5015u; lut_heartbeat_tick();
+    assert(s_defer_apply == 1u && g_vfs_open_s1l == 0u);
+
+    on_free_l1_chg(idx_third);
+    s_host_bake_tick_ms = 5035u; lut_heartbeat_tick();
+    assert(s_defer_apply == 1u && g_vfs_open_s1l == 0u);
+
+    on_free_l1_chg(idx_vlog);
+    s_host_bake_tick_ms = 5090u; lut_heartbeat_tick(); /* 55 ms < 70 ms */
+    assert(s_defer_apply == 1u && g_vfs_open_s1l == 0u);
+
+    /* Finger pauses >= 70 ms -> single heartbeat applies ONLY the final LUT (VLOG709.CUB)! */
+    s_host_bake_tick_ms = 5105u; lut_heartbeat_tick(); /* 70 ms >= 70 ms */
+    assert(s_defer_apply == 0u);
+    assert(g_vfs_open_src_cube == 0u && g_vfs_open_s1l == 1u);
+    assert(s_comp_ready == 1u && s_beef_ready == 1u);
+    assert(lut_str_ieq(s_loaded_l1, "VLOG709.CUB"));
+    assert(s1_style_get_fw_raw() == 0x0Au); /* Style linkage also applied! */
+
+    /* 3. Pressing SHUTTER_HALF during debounce window flushes IMMEDIATELY (0 ms wait before capture!) */
+    host_vfs_reset_counters();
+    s_host_bake_tick_ms = 5200u;
+    on_free_l1_chg(idx_warm);
+    assert(s_defer_apply == 1u && g_vfs_open_s1l == 0u);
+    s_host_bake_tick_ms = 5205u;
+    S1KeyEventInfo sh_ev = { S1_KEY_ID_SHUTTER_HALF, S1_KEY_EV_PRESS, S1_KEY_SCOPE_LIVEVIEW, 120u, 0u, 0u, 0u, 0u };
+    assert(on_batch_key_hook(&sh_ev, 0) == S1_KEY_PASS);
+    assert(s_defer_apply == 0u && g_vfs_open_s1l == 1u && lut_str_ieq(s_loaded_l1, "KODAK23.S1L"));
+
+    /* 4. Pressing SET (confirm) during debounce window flushes IMMEDIATELY too! */
+    host_vfs_reset_counters();
+    s_host_bake_tick_ms = 5300u;
+    on_free_l1_chg(idx_vlog);
+    assert(s_defer_apply == 1u && g_vfs_open_s1l == 0u);
+    s_host_bake_tick_ms = 5310u;
+    S1KeyEventInfo set_ev = { S1_KEY_ID_CENTER, S1_KEY_EV_PRESS, S1_KEY_SCOPE_LIVEVIEW, 125u, 0u, 0u, 0u, 0u };
+    assert(on_batch_key_hook(&set_ev, 0) == S1_KEY_PASS);
+    assert(s_defer_apply == 0u && g_vfs_open_s1l == 1u && lut_str_ieq(s_loaded_l1, "VLOG709.CUB"));
+
+    /* 5. Turning LUT OFF applies immediately (0 SD I/O, no debounce lag!) */
+    on_enabled_chg(0);
+    assert(s_defer_apply == 0u && s_comp_ready == 0u && s_beef_ready == 0u);
+
+    s_defer_mode_en = 0u;
+    s_host_bake_tick_step = 42u;
+    printf("[PASS] test_zero_blocking_live_switch\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_lut_math_and_dual_compose();
@@ -1270,6 +1405,7 @@ int main(int argc, char **argv) {
     test_exfat_manifest_list_txt(argv[1]);
     test_smp_pri_and_avio_pingpong();
     test_real_sd_lut_batch_all(argv[1]);
+    test_zero_blocking_live_switch(argv[1]);
     printf("[ALL LUT.S1P STAGE-1 & STAGE-2 HOST TESTS PASSED]\n");
     return 0;
 }

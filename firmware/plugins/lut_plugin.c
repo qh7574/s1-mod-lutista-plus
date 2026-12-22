@@ -94,6 +94,19 @@ static s1_lv_apply_fn  s_next_lv_apply   = 0;
 static S1HookId        s_hid_style_gate  = S1_HOOK_INVALID_ID;
 static S1HookId        s_hid_lv_apply    = S1_HOOK_INVALID_ID;
 
+typedef void (*s1_ui_hb_fn)(void);
+static s1_ui_hb_fn     s_next_ui_hb      = 0;
+static S1HookId        s_hid_ui_hb       = S1_HOOK_INVALID_ID;
+
+/* Zero-blocking debounced Live View switching (coalesces rapid wheel spins & slider drags!) */
+#define LUT_SWITCH_DEBOUNCE_MS    70u /* ~5.4 ticks @ 77.16 Hz */
+#define LUT_SWITCH_DEBOUNCE_TICKS 6u  /* Fallback heartbeat count if 1ms timer is static */
+static uint8_t           s_defer_mode_en  = 0u;
+static volatile uint8_t  s_defer_apply    = 0u;
+static volatile uint8_t  s_defer_style    = 0u;
+static volatile uint8_t  s_defer_hb_ticks = 0u;
+static volatile uint32_t s_defer_last_ms  = 0u;
+
 static S1PhotoHandle   s_photo_h         = S1_PHOTO_INVALID_HANDLE;
 static S1SmpPool       s_smp             __attribute__((aligned(64)));
 static uint32_t        s_baked_shots     = 0u;
@@ -158,6 +171,8 @@ static const char *const k_prec_opts[2] = {
 /* Forward declarations */
 static void sync_ui_visibility(void);
 static void lut_apply_all(int allow_style_switch);
+static void lut_schedule_apply(int allow_style_switch);
+static void lut_flush_deferred(void);
 static void lut_save_kv(int do_flush);
 
 /* --- Small string helpers --- */
@@ -622,6 +637,10 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
 }
 
 static void lut_apply_all(int allow_style_switch) {
+    /* Any direct apply supersedes pending debounced requests */
+    s_defer_apply    = 0u;
+    s_defer_style    = 0u;
+    s_defer_hb_ticks = 0u;
 #ifndef S1_HOST_TEST
     if (__sync_lock_test_and_set(&s_reconfig_busy, 1u) != 0u)
         return;
@@ -729,6 +748,59 @@ out_unlock:
 #else
     s_reconfig_busy = 0u;
 #endif
+}
+
+/* Zero-blocking switch scheduler for Live View 2-Row Quick Float:
+ *   - Updates UI labels, mirrors & visibility immediately (0 ms visual lag).
+ *   - When turning OFF (0 SD I/O) or outside Live View (Main Menu): applies immediately.
+ *   - During Live View Float scrolling/dragging: coalesces rapid wheel spins & slider
+ *     drags and defers SD read + LUT compose to uiTSK heartbeat (0x002BD8AC) once the
+ *     user pauses for ~70 ms — or flushes immediately on SET / UP / BACK / Shutter! */
+static void lut_schedule_apply(int allow_style_switch) {
+    lut_ensure_catalog();
+    sync_edit_and_float_mirrors();
+    sync_ui_visibility();
+
+    if (s_defer_mode_en && !s_batch_busy && s_enabled && has_active_lut_recipe() &&
+        s_api && s_api->key_get_screen_state &&
+        s_api->key_get_screen_state() == S1_KEY_SCOPE_LIVEVIEW) {
+        if (allow_style_switch) s_defer_style = 1u;
+        s_defer_last_ms  = lut_bake_now_ms();
+        s_defer_hb_ticks = 0u;
+        s_defer_apply    = 1u;
+        return;
+    }
+    lut_apply_all(allow_style_switch);
+}
+
+static void lut_flush_deferred(void) {
+    if (!s_defer_apply || s_batch_busy) return;
+    int allow_style = (s_defer_style != 0u) ? 1 : 0;
+    s_defer_apply    = 0u;
+    s_defer_style    = 0u;
+    s_defer_hb_ticks = 0u;
+    lut_apply_all(allow_style);
+}
+
+static void lut_heartbeat_tick(void) {
+    if (s_batch_busy) return;
+    if (s_deferred_uitsk_sync) {
+        s_deferred_uitsk_sync = 0u;
+        lut_apply_style_linkage();
+        s1_lv_avio_sync(&s_lv, lv_want_enable());
+    }
+    if (s_defer_apply) {
+        s_defer_hb_ticks++;
+        uint32_t dt = (uint32_t)(lut_bake_now_ms() - s_defer_last_ms);
+        if (dt >= LUT_SWITCH_DEBOUNCE_MS || s_defer_hb_ticks >= LUT_SWITCH_DEBOUNCE_TICKS)
+            lut_flush_deferred();
+    }
+}
+
+static void hook_ui_heartbeat(void) {
+    /* Paint updated Float title / slider bar FIRST (zero perceived UI lag!), then service deferred load */
+    if (s_next_ui_hb) s_next_ui_hb();
+    lut_heartbeat_tick();
 }
 
 /* --- AVIO Live View 9^3 Hardware 3-Hook Handlers --- */
@@ -880,13 +952,13 @@ static void pick_preset_label(uint16_t idx, char *buf, uint32_t cap, void *ctx) 
 /* --- UI Change Callbacks --- */
 static void on_enabled_chg(int32_t v) {
     s_enabled = v ? 1 : 0;
-    lut_apply_all(1);
+    lut_schedule_apply(1);
     lut_save_kv(0);
 }
 
 static void on_work_mode_chg(int32_t v) {
     s_work_mode = (v == LUT_WORK_PRESET) ? LUT_WORK_PRESET : LUT_WORK_FREE;
-    lut_apply_all(1);
+    lut_schedule_apply(1);
     lut_save_kv(0);
 }
 
@@ -935,13 +1007,13 @@ static void on_free_l1_chg(int32_t idx) {
         s_free_l1_name[0] = '\0';
         s_free_style = (int32_t)S1_STYLE_UNSET;
     }
-    lut_apply_all(1);
+    lut_schedule_apply(1);
     lut_save_kv(0);
 }
 
 static void on_free_str1_chg(int32_t v) {
     s_free_str1 = v;
-    lut_apply_all(0);
+    lut_schedule_apply(0);
     lut_save_kv(0);
 }
 
@@ -951,13 +1023,13 @@ static void on_free_l2_chg(int32_t idx) {
         lut_str_copy(s_free_l2_name, sizeof(s_free_l2_name), s_mem->catalog[idx - 1].fname);
     else
         s_free_l2_name[0] = '\0';
-    lut_apply_all(0);
+    lut_schedule_apply(0);
     lut_save_kv(0);
 }
 
 static void on_free_str2_chg(int32_t v) {
     s_free_str2 = v;
-    lut_apply_all(0);
+    lut_schedule_apply(0);
     lut_save_kv(0);
 }
 
@@ -971,7 +1043,7 @@ static void on_preset_sel_chg(int32_t idx) {
     if (s_preset_cnt == 0) { s_preset_idx = 0; return; }
     if (idx < 0 || idx > s_preset_cnt) idx = 0;
     s_preset_idx = idx;
-    lut_apply_all(1);
+    lut_schedule_apply(1);
     lut_save_kv(0);
 }
 
@@ -984,7 +1056,7 @@ static void on_float_str1_chg(int32_t v) {
         s_presets[s_preset_idx - 1].str1 = (uint8_t)v;
         s_ed_str1 = v;
     }
-    lut_apply_all(0);
+    lut_schedule_apply(0);
     lut_save_kv(0);
 }
 
@@ -996,7 +1068,7 @@ static void on_float_str2_chg(int32_t v) {
         s_presets[s_preset_idx - 1].str2 = (uint8_t)v;
         s_ed_str2 = v;
     }
-    lut_apply_all(0);
+    lut_schedule_apply(0);
     lut_save_kv(0);
 }
 
@@ -1134,13 +1206,24 @@ static int act_delete_preset(void *ctx) {
 }
 
 static int on_batch_key_hook(const S1KeyEventInfo *ev, void *ctx) {
-    (void)ev; (void)ctx;
+    (void)ctx;
     if (s_batch_busy)
         return S1_KEY_CONSUME_ALL;
     if (s_deferred_uitsk_sync) {
         s_deferred_uitsk_sync = 0u;
         lut_apply_style_linkage();
         s1_lv_avio_sync(&s_lv, lv_want_enable());
+    }
+    /* Immediately flush any debounced Live View LUT switch before capture, confirm, or UI exit! */
+    if (s_defer_apply && ev && ev->ev_type == S1_KEY_EV_PRESS) {
+        uint16_t k = ev->key_id;
+        if (k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL ||
+            k == S1_KEY_ID_CENTER       || k == S1_KEY_ID_JOY_CENTER ||
+            k == S1_KEY_ID_UP           || k == S1_KEY_ID_JOY_UP ||
+            k == S1_KEY_ID_BACK         || k == S1_KEY_ID_BACK_ALT ||
+            k == S1_KEY_ID_Q_MENU) {
+            lut_flush_deferred();
+        }
     }
     return S1_KEY_PASS;
 }
@@ -1823,12 +1906,22 @@ int plugin_init(const S1SdkApi *api) {
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
 
-    /* Install verified %4 == 0 AVIO Live View 9^3 LUT BL hooks inside 0x004A4B02 */
+    /* Install verified %4 == 0 AVIO Live View 9^3 LUT & uiTSK heartbeat BL hooks */
+    s_defer_mode_en  = 0u;
+    s_defer_apply    = 0u;
+    s_defer_style    = 0u;
+    s_defer_hb_ticks = 0u;
     if (api->hook_bl) {
         (void)api->hook_bl(S1_SITE_LV_STYLE_GATE, (void *)hook_lv_style_gate,
                            &s_hid_style_gate, (void **)&s_next_style_gate);
         (void)api->hook_bl(S1_SITE_LV_LUT_APPLY, (void *)hook_lv_lut_apply,
                            &s_hid_lv_apply, (void **)&s_next_lv_apply);
+        if (api->hook_bl(S1_SITE_UI_HEARTBEAT, (void *)hook_ui_heartbeat,
+                         &s_hid_ui_hb, (void **)&s_next_ui_hb) == S1_HOOK_OK) {
+#ifndef S1_HOST_TEST
+            s_defer_mode_en = 1u;
+#endif
+        }
     }
 
     /* Register permanent batch key-lockout & uiTSK deferred sync hook (zero cross-thread register/unregister!).

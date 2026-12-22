@@ -125,10 +125,12 @@
 #define S1_RAM_UI_SELECTOR         0x026C6A8Cu
 #define S1_RAM_UI_MODAL            0x026C6A94u
 
-/* --- Native Menu Entry & OSD Redraw Commit (%4 == 0 BL!) --- */
+/* --- Native Menu Entry, OSD Redraw Commit & uiTSK Heartbeat (%4 == 0 BL!) --- */
 #define S1_SITE_ONLINE_MANUAL_CALL 0x005CAFD4u /* %4 == 0: BL 0x006550C6 (mode=0, flag=1) */
 #define S1_FW_ONLINE_MANUAL_OPEN   0x006550C6u
 #define S1_FW_COMMIT_UI            0x0058421Cu /* void(void) OSD dirty/repaint commit (called at 0x5CB43A) */
+#define S1_SITE_UI_HEARTBEAT       0x002BD8ACu /* %4 == 0: BL 0x00584530 (UI_DisplayUpdate in uiTSK main loop) */
+#define S1_FW_UI_DISPLAY_UPDATE    0x00584530u
 
 /* --- Official EGL 1.4 / DMP API (from eglGetProcAddress table @ 0x00DEF010) --- */
 #define S1_FW_EGL_GET_ERROR        0x0038C67Cu
