@@ -286,8 +286,23 @@ static const char *resolve_bilingual(const char *src, char *tmp, uint32_t cap) {
     return sep + 1;
 }
 
+static int32_t estimate_text_px(const char *src, uint8_t sz) {
+    char btmp[64];
+    const char *s = resolve_bilingual(src, btmp, sizeof(btmp));
+    int32_t px = 0;
+    uint32_t p = 0u;
+    while (s[p]) {
+        uint8_t c = (uint8_t)s[p];
+        uint32_t clen = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
+        int32_t cw = (c < 0x80u) ? (((int32_t)sz * 60) / 100) : (int32_t)sz;
+        p += clen;
+        px += cw;
+    }
+    return px;
+}
+
 static void fit_cell_text(const char *src, char *dst, uint32_t cap, int32_t max_px, uint8_t sz) {
-    char btmp[48];
+    char btmp[64];
     const char *s = resolve_bilingual(src, btmp, sizeof(btmp));
     if (!dst || cap < 4u) return;
     int32_t px = 0;
@@ -297,7 +312,7 @@ static void fit_cell_text(const char *src, char *dst, uint32_t cap, int32_t max_
     while (s[p]) {
         uint8_t c = (uint8_t)s[p];
         uint32_t clen = (c < 0x80u) ? 1u : ((c & 0xE0u) == 0xC0u ? 2u : ((c & 0xF0u) == 0xE0u ? 3u : 4u));
-        int32_t cw = (c < 0x80u) ? (((int32_t)sz * 58) / 100) : (int32_t)sz;
+        int32_t cw = (c < 0x80u) ? (((int32_t)sz * 60) / 100) : (int32_t)sz;
         if (px + cw > max_px || p + clen >= cap) {
             truncated = 1;
             break;
@@ -668,7 +683,9 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         /* Right-aligned value widget */
         int32_t vx = lx + lw - (hi ? 470 : 330);
         char vbuf[64];
+        char fit_v[64];
         vbuf[0] = '\0';
+        fit_v[0] = '\0';
 
         if (it->type == S1_UI_TOGGLE && it->u.toggle.val) {
             int on = (*it->u.toggle.val != 0);
@@ -680,13 +697,13 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.opts && it->u.enm.count > 0u) {
             int32_t vi = *it->u.enm.val;
             if (vi < 0 || vi >= (int32_t)it->u.enm.count) vi = 0;
-            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, it->u.enm.opts[vi]);
+            fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), (lx + lw - 24) - vx, f_sub);
+            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
         } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
             uint16_t pcnt = s1_ui_picker_count(it);
             int32_t vi = *it->u.picker.val;
             if (pcnt > 0u && (vi < 0 || vi >= (int32_t)pcnt)) vi = 0;
             s1_ui_picker_label(it, (uint16_t)vi, vbuf, sizeof(vbuf));
-            char fit_v[64];
             fit_cell_text(vbuf, fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
             draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
             draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
@@ -714,11 +731,23 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                              cfm ? "确认|CONFIRM" : (it->u.action.btn_text ? it->u.action.btn_text : "RUN"));
         } else if (it->type == S1_UI_SUBPAGE) {
             if (it->u.subpage.fmt_summary) it->u.subpage.fmt_summary(vbuf, sizeof(vbuf));
-            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, vbuf[0] ? vbuf : "SUB");
+            fit_cell_text(vbuf[0] ? vbuf : "SUB", fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
+            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, fit_v);
             draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
         } else if (it->type == S1_UI_INFO) {
             if (it->u.info.fmt_value) it->u.info.fmt_value(vbuf, sizeof(vbuf));
-            draw_text(surf_h, vx, ty_sub, f_sub, COL_CYAN, vbuf);
+            int32_t lbl_end = lx + 26 + estimate_text_px(it->label, f_main) + (hi ? 36 : 24);
+            int32_t min_ix = lx + (hi ? 300 : 210);
+            if (lbl_end > min_ix) min_ix = lbl_end;
+            int32_t right_edge = lx + lw - 24;
+            int32_t avail_w = right_edge - min_ix;
+            if (avail_w > 32) {
+                fit_cell_text(vbuf, fit_v, sizeof(fit_v), avail_w, f_sub);
+                int32_t est_w = estimate_text_px(fit_v, f_sub);
+                int32_t ix = right_edge - est_w;
+                if (ix < min_ix) ix = min_ix;
+                draw_text(surf_h, ix, ty_sub, f_sub, COL_CYAN, fit_v);
+            }
         }
     }
 

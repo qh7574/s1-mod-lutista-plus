@@ -1441,8 +1441,10 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
     uint32_t p = 0u;
     p = append_str(buf, p, cap, "A:");
     p = append_u32(buf, p, cap, s_cat_cnt_a);
-    p = append_str(buf, p, cap, " B:");
-    p = append_u32(buf, p, cap, s_cat_cnt_b);
+    if (s_cat_cnt == 0u || s_cat_cnt_b > 0u) {
+        p = append_str(buf, p, cap, " B:");
+        p = append_u32(buf, p, cap, s_cat_cnt_b);
+    }
     if (s_cat_cnt_c > 0u) {
         p = append_str(buf, p, cap, " C:");
         p = append_u32(buf, p, cap, s_cat_cnt_c);
