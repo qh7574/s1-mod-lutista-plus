@@ -224,6 +224,31 @@ static void test_lut_math_and_dual_compose(void) {
     /* 50% strength on LUT2 -> chroma half-desaturated */
     (void)s1_lut_compose_dual(t1, 17u, 100, t2, 17u, 50, comp, y17, beef, &is_mono);
     assert(is_mono == 0u);
+
+    /* 4. Zero-rebuild 33^3 -> 17^3 fast cap & simultaneous 33^3 + 17^3 extraction (Scheme 1 + Scheme 3) */
+    static uint32_t t33[S1L_YCBCR33_NODES];
+    static uint32_t comp33[S1L_YCBCR33_NODES];
+    static uint32_t comp17_a[S1L_YCBCR17_NODES];
+    static uint32_t comp17_b[S1L_YCBCR17_NODES];
+    static uint8_t  y17_a[S1L_YCBCR17_NODES];
+    static uint8_t  y17_b[S1L_YCBCR17_NODES];
+    s1_lut_fill_identity(t33, 33u);
+    for (uint32_t i = 0u; i < S1L_YCBCR33_NODES; ++i) {
+        uint32_t y  = t33[i] & 0xFFu;
+        uint32_t cb = (t33[i] >> 8) & 0xFFu;
+        uint32_t cr = (t33[i] >> 16) & 0xFFu;
+        uint32_t yo = (y * 9u) / 10u + 15u;
+        uint32_t co = (cb * 15u + 128u) / 16u;
+        t33[i] = (yo > 255u ? 255u : yo) | ((co & 0xFFu) << 8) | (cr << 16);
+    }
+    uint32_t g33 = s1_lut_compose_dual_ex(t33, 33u, 80, 0, 0u, 0, 33u,
+                                          comp33, comp17_a, y17_a, beef, &is_mono);
+    uint32_t g17 = s1_lut_compose_dual_ex(t33, 33u, 80, 0, 0u, 0, 17u,
+                                          comp17_b, 0, y17_b, beef, &is_mono);
+    assert(g33 == 33u && g17 == 17u);
+    /* Simultaneous 17^3 sub-grid extracted during 33^3 compose MUST be 0-LSB identical to direct 17^3 cap! */
+    assert(memcmp(comp17_a, comp17_b, sizeof(comp17_a)) == 0);
+    assert(memcmp(y17_a, y17_b, sizeof(y17_a)) == 0);
     printf("[PASS] test_lut_math_and_dual_compose\n");
 }
 
@@ -341,32 +366,40 @@ static void test_lut_plugin_e2e_and_linkage(const char *sample_sd_root) {
     s1_ui_open_menu();
     const S1UiItem *vis[24];
     uint16_t mcnt = s1_ui_get_active_items(vis, 24u);
-    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, StyleLink, Dither, Rescan, BuildCache, Status + 2 core float rows = 11 */
-    assert(mcnt == 11u);
+    /* In Preset mode (empty): Enable, Mode, ActivePreset, NewPreset, StyleLink, Dither, Prec, Rescan, BuildCache, Status + 2 core float rows = 12 */
+    assert(mcnt == 12u);
 
     /* Create preset "CINEMA_1" via callback */
     on_new_preset_named(1, "CINEMA_1", 0);
     assert(s_preset_cnt == 1 && s_preset_idx == 1);
     assert(strcmp(s_presets[0].name, "CINEMA_1") == 0);
     assert(s_presets[0].str2 == 65u); /* Seeded from Free recipe! */
-    /* Now Edit + Delete appear -> 13 items! */
-    assert(s1_ui_get_active_items(vis, 24u) == 13u);
+    /* Now Edit + Delete appear -> 14 items! */
+    assert(s1_ui_get_active_items(vis, 24u) == 14u);
 
     /* Rename -> "KODAK_709" */
     on_rename_preset_done(1, "KODAK_709", 0);
     assert(strcmp(s_presets[0].name, "KODAK_709") == 0);
 
-    /* Flush KV and simulate reboot: verify Free LUT strengths AND Presets both survive! */
+    /* Toggle Bake Precision (17^3 Fast -> 33^3 Fine) and verify KV persistence + zero-rebuild toast! */
+    assert(s_bake_prec == 0); /* Defaults to 17^3 Fast */
+    on_prec_chg(1);
+    assert(s_bake_prec == 1);
+    tmsg = s1_ui_get_toast(&tkind);
+    assert(tmsg != 0 && strstr(tmsg, "33^3") != 0);
+
+    /* Flush KV and simulate reboot: verify Free LUT strengths, Precision AND Presets all survive! */
     on_free_str1_chg(80);
     lut_save_kv(1);
-    s_free_str1 = 0; s_free_str2 = 0; s_preset_cnt = 0; s_preset_idx = 0;
+    s_free_str1 = 0; s_free_str2 = 0; s_preset_cnt = 0; s_preset_idx = 0; s_bake_prec = 0;
     s_mem = 0;
     s1_kv_init(0u);
     s1_kv_set_loading_owner("LUT.S1P");
     s_kv = s1_kv_open_self();
     lut_load_kv();
-    assert(s_free_str1 == 80 && s_free_str2 == 65);
+    assert(s_free_str1 == 80 && s_free_str2 == 65 && s_bake_prec == 1);
     assert(s_preset_cnt == 1 && s_preset_idx == 1 && strcmp(s_presets[0].name, "KODAK_709") == 0);
+    on_prec_chg(0); /* Restore default 17^3 Fast for downstream tests */
 
     /* Delete preset -> back to empty (0) */
     assert(act_delete_preset(0) == 0);
@@ -730,6 +763,76 @@ static void test_jpeg_bake_17_33_nv16_nv12_bayer(void) {
     assert(memcmp(y_buf, y_2p, sizeof(y_buf)) == 0);
     assert(memcmp(c_buf, c_2p, sizeof(c_buf)) == 0);
 
+    /* 5. Uncached 1024-px L1 burst-bounce tiling + unified multi-slice dispatch:
+     *    Must be 0-LSB BIT-EXACT against direct cached baking on non-1024-multiple width (w=1620)! */
+    const uint32_t BW = 1620u, BH = 24u;
+    static uint8_t by_unc[1620u * 24u], by_dir[1620u * 24u];
+    static int8_t  bc_unc[1620u * 24u], bc_dir[1620u * 24u];
+    static S1BakeBounce host_bounce[3];
+    for (uint32_t r = 0u; r < BH; ++r) {
+        for (uint32_t x = 0u; x < BW; ++x) {
+            by_dir[r * BW + x] = (uint8_t)((r * 13u + x * 5u) & 0xFFu);
+            bc_dir[r * BW + x] = (int8_t)((((r * 7u + x * 3u) & 0x7Fu) - 64));
+        }
+    }
+    /* Test both NV16 color (33^3, 2-slice k=2 remainder) and NV12 mono (17^3) */
+    memcpy(by_unc, by_dir, sizeof(by_unc));
+    memcpy(bc_unc, bc_dir, sizeof(bc_unc));
+    S1PhotoPass pass_dir, pass_unc;
+    memset(&pass_dir, 0, sizeof(pass_dir));
+    pass_dir.w = BW; pass_dir.h = BH; pass_dir.bake_h = BH; pass_dir.phys_h = BH;
+    pass_dir.row_span = (BW + 31u) & ~31u;
+    pass_dir.is_nv16 = 1u; pass_dir.y_cached = 1; pass_dir.c_cached = 1;
+    pass_dir.slice_count = 2u;
+    pass_dir.slices[0].y_va = (uint32_t)(uintptr_t)by_dir;
+    pass_dir.slices[0].c_va = (uint32_t)(uintptr_t)bc_dir;
+    pass_dir.slices[0].h = BH / 2u; pass_dir.slices[0].ys = BW * 2u; pass_dir.slices[0].cs = BW * 2u;
+    pass_dir.slices[0].phys_row0 = 0u; pass_dir.slices[0].phys_step = 2u;
+    pass_dir.slices[1].y_va = (uint32_t)(uintptr_t)(by_dir + BW);
+    pass_dir.slices[1].c_va = (uint32_t)(uintptr_t)(bc_dir + BW);
+    pass_dir.slices[1].h = BH / 2u; pass_dir.slices[1].ys = BW * 2u; pass_dir.slices[1].cs = BW * 2u;
+    pass_dir.slices[1].phys_row0 = 1u; pass_dir.slices[1].phys_step = 2u;
+
+    pass_unc = pass_dir;
+    pass_unc.y_cached = 0; pass_unc.c_cached = 0;
+    pass_unc.slices[0].y_va = (uint32_t)(uintptr_t)by_unc;
+    pass_unc.slices[0].c_va = (uint32_t)(uintptr_t)bc_unc;
+    pass_unc.slices[1].y_va = (uint32_t)(uintptr_t)(by_unc + BW);
+    pass_unc.slices[1].c_va = (uint32_t)(uintptr_t)(bc_unc + BW);
+
+    s_s1_bake_host_hi = (uintptr_t)by_dir & ~(uintptr_t)0xFFFFFFFFu;
+    assert(((uintptr_t)bc_dir & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+    assert(((uintptr_t)by_unc & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+    assert(((uintptr_t)bc_unc & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+    s1_lut_bake_pass(0, 0, &pass_dir, 33u, 0u, S1_LUT_DITHER_STD, 0, lut33, host_bounce);
+    s1_lut_bake_pass(0, 0, &pass_unc, 33u, 0u, S1_LUT_DITHER_STD, 0, lut33, host_bounce);
+    assert(memcmp(by_dir, by_unc, sizeof(by_dir)) == 0);
+    assert(memcmp(bc_dir, bc_unc, sizeof(bc_dir)) == 0);
+
+    /* NV12 mono with uncached burst_zero */
+    for (uint32_t r = 0u; r < BH; ++r) {
+        for (uint32_t x = 0u; x < BW; ++x) {
+            by_dir[r * BW + x] = (uint8_t)((r * 11u + x * 9u) & 0xFFu);
+            bc_dir[r * BW + x] = (int8_t)((((r * 3u + x * 7u) & 0x7Fu) - 64));
+        }
+    }
+    memcpy(by_unc, by_dir, sizeof(by_unc));
+    memcpy(bc_unc, bc_dir, sizeof(bc_unc));
+    pass_dir.is_nv16 = 0u; pass_dir.slice_count = 1u;
+    pass_dir.slices[0].y_va = (uint32_t)(uintptr_t)by_dir;
+    pass_dir.slices[0].c_va = (uint32_t)(uintptr_t)bc_dir;
+    pass_dir.slices[0].h = BH; pass_dir.slices[0].ys = BW; pass_dir.slices[0].cs = BW;
+    pass_dir.slices[0].phys_row0 = 0u; pass_dir.slices[0].phys_step = 1u;
+    pass_unc = pass_dir;
+    pass_unc.y_cached = 0; pass_unc.c_cached = 0;
+    pass_unc.slices[0].y_va = (uint32_t)(uintptr_t)by_unc;
+    pass_unc.slices[0].c_va = (uint32_t)(uintptr_t)bc_unc;
+    s1_lut_bake_pass(0, 0, &pass_dir, 17u, 1u, S1_LUT_DITHER_STRONG, y17, lut17, host_bounce);
+    s1_lut_bake_pass(0, 0, &pass_unc, 17u, 1u, S1_LUT_DITHER_STRONG, y17, lut17, host_bounce);
+    assert(memcmp(by_dir, by_unc, sizeof(by_dir)) == 0);
+    assert(memcmp(bc_dir, bc_unc, BW * (BH / 2u)) == 0);
+    for (uint32_t i = 0u; i < BW * (BH / 2u); ++i) assert(bc_unc[i] == 0);
+
     printf("[PASS] test_jpeg_bake_17_33_nv16_nv12_bayer\n");
 }
 
@@ -795,6 +898,7 @@ static void test_smp_pri_and_avio_pingpong(void) {
      *    Worker priority MUST be strictly higher priority (< 217) and below real stock tasks (> 209). */
     assert(S1_SMP_BG_WORKER_PRI >= 210u && S1_SMP_BG_WORKER_PRI <= 213u);
     assert(S1_SMP_BG_WORKER_PRI < 217u);
+    assert(S1_SMP_COOP_YIELD_MS >= 8u && S1_SMP_COOP_YIELD_MS <= 16u);
     assert(S1_SMP_JOIN_TIMEOUT_MS >= 1000u && S1_SMP_JOIN_TIMEOUT_MS <= 10000u);
 
     /* 2. AVIO ping-pong buffer swap MUST preserve stock Slot 1 pointer and handle Playback HOLD cleanly */
@@ -901,6 +1005,41 @@ static void test_real_sd_lut_batch_all(const char *tmp_root) {
                                  &og, &rb, 0 /* cache-only */, 0, 0, 0) == 0);
         assert(rb == 0u && (og == 17u || og == 33u));
     }
+
+    /* Verify Scheme 1 + Scheme 3 precision toggling on real 33^3 SD LUT (Filmlike-V2.cube):
+     *   - Default s_bake_prec == 0 -> s_comp_grid == 17 (instant RAM cap, zero cache rebuild!)
+     *   - Toggle s_bake_prec == 1  -> s_comp_grid == 33 + simultaneous comp_ycbcr17 ready! */
+    assert(s_bake_prec == 0 && s_comp_grid == 17u);
+    on_prec_chg(1);
+    assert(s_comp_ready == 1u && s_comp_grid == 33u);
+    /* Scheme 3 verification: lut_on_photo_pass bakes 1920x1280 preview via comp_ycbcr17 (17^3)! */
+    {
+        static uint8_t py[1920u * 4u], py_ref[1920u * 4u];
+        static int8_t  pc[1920u * 4u], pc_ref[1920u * 4u];
+        for (uint32_t i = 0u; i < sizeof(py); ++i) {
+            py[i] = py_ref[i] = (uint8_t)((i * 7u) & 0xFFu);
+            pc[i] = pc_ref[i] = (int8_t)(((i * 5u) & 0x7Fu) - 64);
+        }
+        S1PhotoPass pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.w = 1920u; pp.h = 4u; pp.bake_h = 4u; pp.phys_h = 4u;
+        pp.row_span = 1920u; pp.is_nv16 = 1u; pp.slice_count = 1u;
+        pp.slices[0].y_va = (uint32_t)(uintptr_t)py;
+        pp.slices[0].c_va = (uint32_t)(uintptr_t)pc;
+        pp.slices[0].h = 4u; pp.slices[0].ys = 1920u; pp.slices[0].cs = 1920u;
+        pp.slices[0].phys_row0 = 0u; pp.slices[0].phys_step = 1u;
+        s_s1_bake_host_hi = (uintptr_t)py & ~(uintptr_t)0xFFFFFFFFu;
+        assert(((uintptr_t)pc & ~(uintptr_t)0xFFFFFFFFu) == s_s1_bake_host_hi);
+        lut_on_photo_pass(0, &pp);
+
+        /* Must match direct 17^3 bake with s_mem->comp_ycbcr17 bit-for-bit! */
+        s1_lut_bake_host_slice(py_ref, pc_ref, 1920u, 4u, 1920u, 1920u, 0u, 1u, 1u, 17u,
+                               s_comp_is_mono, S1_LUT_DITHER_STD, s_mem->y17_hot, s_mem->comp_ycbcr17);
+        assert(memcmp(py, py_ref, sizeof(py)) == 0);
+        assert(memcmp(pc, pc_ref, sizeof(pc)) == 0);
+    }
+    on_prec_chg(0);
+    assert(s_comp_ready == 1u && s_comp_grid == 17u);
 
     snprintf(cmd, sizeof(cmd), "rm -rf \"%s\"", work_root);
     sys_rc = system(cmd);

@@ -117,7 +117,7 @@ static inline void s1_bake_dsb(void) {
  * Used directly on host tests and as the <16 px tail on ARMv7 NEON.
  * ============================================================================ */
 
-static inline void s1_bake_pair_17(const uint32_t *p_uv, uint8_t y0, uint8_t y1,
+static __attribute__((noinline)) void s1_bake_pair_17(const uint32_t *p_uv, uint8_t y0, uint8_t y1,
                                    uint32_t cb_w, uint32_t cr_w, int cb_ge_cr,
                                    int32_t dy0, int32_t dy1, int32_t dc,
                                    uint8_t *yp, int8_t *cp) {
@@ -163,7 +163,7 @@ static inline void s1_bake_pair_17(const uint32_t *p_uv, uint8_t y0, uint8_t y1,
     yp[1] = s1_bake_shr_clamp_u8(oy1, 4u);
 }
 
-static inline void s1_bake_pair_33(const uint32_t *p_uv, uint8_t y0, uint8_t y1,
+static __attribute__((noinline)) void s1_bake_pair_33(const uint32_t *p_uv, uint8_t y0, uint8_t y1,
                                    uint32_t cb_w, uint32_t cr_w, int cb_ge_cr,
                                    int32_t dy0, int32_t dy1, int32_t dc,
                                    uint8_t *yp, int8_t *cp) {
@@ -236,11 +236,13 @@ typedef struct {
     uint8_t  cd[8];
 } S1GatherBuf;
 
+__attribute__((optimize("O3"), always_inline))
 static inline int16x8_t s1_pack_vd_y(int16_t d0, int16_t d1) {
     int16_t tmp[8] = { d0, d1, d0, d1, d0, d1, d0, d1 };
     return vld1q_s16(tmp);
 }
 
+__attribute__((optimize("O3"), always_inline))
 static inline int16x8_t s1_pack_vd_c(int16_t dy0, int16_t dc0, int16_t dy1, int16_t dc1) {
     int16_t tmp[8] = { dy0, dc0, dc0, 0, dy1, dc1, dc1, 0 };
     return vld1q_s16(tmp);
@@ -496,123 +498,402 @@ static inline void s1_neon_ycbcr8_33(const uint8_t *lut4_b, const uint32_t *tet4
 #endif /* __ARM_NEON */
 
 /* ============================================================================
- * Row & Pair Dispatchers (NEON + Exact Scalar Tail / Host Test)
+ * Per-Core L1-Hot 1024-px Tile Bounce Buffers & 64B NEON AXI Burst Copy
+ *
+ * On DC-S1 (MC892), 24MP photo pools (Pool 0x2C / 0x22) are Normal Non-Cacheable
+ * (0x00011C02): PLD is a hardware NOP and alternating 16B vld2/vst2 stalls DDR.
+ * Tiling through a 1 KiB/plane (2 KiB NV16 / 3 KiB NV12) Cached L1 buffer:
+ *   1. Keeps 24.5 KiB 17^3 LUT + 2 KiB bounce buffer 100% inside 32 KiB L1 D-Cache!
+ *   2. Turns alternating 16B R/W into unidirectional 64B NEON bursts (vld1.8/vst1.8),
+ *      alignment-safe even on 2B-aligned optical crop_x rows!
+ *   3. Tile width 1024 is a multiple of 16 (and 4/8), preserving 0-LSB bit-exact
+ *      4x4 Bayer luma & chroma phases across every tile boundary!
+ * ============================================================================ */
+#define S1_BAKE_BOUNCE_TILE_W  1024u
+#define S1_BAKE_STRIP_ROWS     8u   /* 8 luma rows/strip -> ~4-6ms yield granularity & fine 3C balance */
+
+typedef struct S1BakeBounce {
+    uint8_t y0[S1_BAKE_BOUNCE_TILE_W] __attribute__((aligned(64)));
+    uint8_t y1[S1_BAKE_BOUNCE_TILE_W] __attribute__((aligned(64)));
+    int8_t  c[S1_BAKE_BOUNCE_TILE_W]  __attribute__((aligned(64)));
+} S1BakeBounce;
+
+#ifdef S1_HOST_TEST
+static uintptr_t s_s1_bake_host_hi = 0u;
+static inline uintptr_t s1_bake_va(uint32_t lo) {
+    return s_s1_bake_host_hi | (uintptr_t)lo;
+}
+#else
+static inline uintptr_t s1_bake_va(uint32_t lo) {
+    return (uintptr_t)lo;
+}
+#endif
+
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns", "no-tree-vectorize"), noinline))
+#endif
+static void s1_burst_copy(uint8_t *dst, const uint8_t *src, uint32_t n) {
+    uint32_t i = 0u;
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+    if (n >= 64u) {
+        const uint8_t *sp = src;
+        uint8_t       *dp = dst;
+        uint32_t      cnt = n >> 6;
+        __asm__ volatile(
+            "1:\n\t"
+            "vld1.8 {d0-d3}, [%0]!\n\t"
+            "vld1.8 {d4-d7}, [%0]!\n\t"
+            "vst1.8 {d0-d3}, [%1]!\n\t"
+            "vst1.8 {d4-d7}, [%1]!\n\t"
+            "subs %2, %2, #1\n\t"
+            "bne 1b\n\t"
+            : "+r"(sp), "+r"(dp), "+r"(cnt)
+            :
+            : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "cc", "memory");
+        i = n & ~63u;
+    }
+    for (; i + 16u <= n; i += 16u)
+        vst1q_u8(dst + i, vld1q_u8(src + i));
+#endif
+    for (; i < n; ++i)
+        dst[i] = src[i];
+}
+
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns", "no-tree-vectorize"), noinline))
+#endif
+static void s1_burst_zero(uint8_t *dst, uint32_t n) {
+    uint32_t i = 0u;
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+    if (n >= 64u) {
+        uint8_t *dp  = dst;
+        uint32_t cnt = n >> 6;
+        __asm__ volatile(
+            "veor q0, q0, q0\n\t"
+            "veor q1, q1, q1\n\t"
+            "veor q2, q2, q2\n\t"
+            "veor q3, q3, q3\n\t"
+            "1:\n\t"
+            "vst1.8 {d0-d3}, [%0]!\n\t"
+            "vst1.8 {d4-d7}, [%0]!\n\t"
+            "subs %1, %1, #1\n\t"
+            "bne 1b\n\t"
+            : "+r"(dp), "+r"(cnt)
+            :
+            : "d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7", "cc", "memory");
+        i = n & ~63u;
+    }
+    for (; i + 16u <= n; i += 16u)
+        vst1q_u8(dst + i, vdupq_n_u8(0u));
+#endif
+    for (; i < n; ++i)
+        dst[i] = 0u;
+}
+
+/* ============================================================================
+ * Dedicated -O3 Hot Row & Pair Bakers (Zero -Os Register Spilling!)
  * ============================================================================ */
 
-static void s1_bake_row_nv16(uint8_t *y_row, int8_t *c_row, uint32_t w,
-                             uint8_t grid, uint8_t is_mono,
-                             const uint8_t *y17, const uint32_t *lut4,
-                             const int16_t *dy, const int16_t *dc) {
-    uint32_t x = 0u;
 #if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_row_nv16_17_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                     const uint8_t *y17, const uint32_t *lut4,
+                                     const int16_t *dy, const int16_t *dc) {
     const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
+    const int16x8_t vdo   = s1_pack_vd_y(dy[1], dy[3]);
+    const int16x8_t vc01  = s1_pack_vd_c(dy[0], dc[0], dy[2], dc[1]);
+    const int16x8_t vc23  = s1_pack_vd_c(dy[0], dc[2], dy[2], dc[3]);
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 1, 0);
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
+        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
+        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri = vshr_n_u8(vcr, 4);
+        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
+                                  vshr_n_u8(vcb, 4), vdup_n_u8(17u));
+        uint8x8_t oy1 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, vdo);
+        uint8x8_t oy0, ocb, ocr;
+        s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy.val[0], cbw, crw, mc, uvb, vc01, vc23, &oy0, &ocb, &ocr);
+        uint8x8x2_t yo = {{ oy0, oy1 }};
+        uint8x8x2_t co = {{ veor_u8(ocb, vdup_n_u8(0x80u)), veor_u8(ocr, vdup_n_u8(0x80u)) }};
+        vst2_u8(y_row + x, yo);
+        vst2_u8((uint8_t *)(c_row + x), co);
+    }
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+        uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
+        s1_bake_pair_17(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy[x & 3u], (int32_t)dy[(x + 1u) & 3u],
+                        (int32_t)dc[(x >> 1) & 3u], y_row + x, c_row + x);
+    }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_row_nv16_17_mono_neon(uint8_t *y_row, const int8_t *c_row, uint32_t w,
+                                          const uint8_t *y17, const uint32_t *lut4,
+                                          const int16_t *dy) {
+    const int16x8_t vde    = s1_pack_vd_y(dy[0], dy[2]);
+    const int16x8_t vdo    = s1_pack_vd_y(dy[1], dy[3]);
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 0, 0);
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
+        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
+        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri = vshr_n_u8(vcr, 4);
+        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
+                                  vshr_n_u8(vcb, 4), vdup_n_u8(17u));
+        uint8x8_t oy0 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[0], cbw, crw, mc, uvb, vde);
+        uint8x8_t oy1 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, vdo);
+        uint8x8x2_t yo = {{ oy0, oy1 }};
+        vst2_u8(y_row + x, yo);
+    }
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+        uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
+        int8_t ctmp[2];
+        s1_bake_pair_17(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy[x & 3u], (int32_t)dy[(x + 1u) & 3u], 8, y_row + x, ctmp);
+    }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_row_nv16_33_neon(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                     const uint32_t *lut4,
+                                     const int16_t *dy, const int16_t *dc) {
+    const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
+    const int16x8_t vdo   = s1_pack_vd_y(dy[1], dy[3]);
+    const int16x8_t vc01  = s1_pack_vd_c(dy[0], dc[0], dy[2], dc[1]);
+    const int16x8_t vc23  = s1_pack_vd_c(dy[0], dc[2], dy[2], dc[3]);
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 1, 0);
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
+        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
+                                  cbi, vdup_n_u8(33u));
+        uint8x8_t oy0, ocb, ocr;
+        s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb, vc01, vc23, &oy0, &ocb, &ocr);
+        uint8x8x2_t co = {{ veor_u8(ocb, vdup_n_u8(0x80u)), veor_u8(ocr, vdup_n_u8(0x80u)) }};
+        vst2_u8((uint8_t *)(c_row + x), co);
+        uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, vdo);
+        uint8x8x2_t yo = {{ oy0, oy1 }};
+        vst2_u8(y_row + x, yo);
+    }
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+        uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
+        s1_bake_pair_33(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy[x & 3u], (int32_t)dy[(x + 1u) & 3u],
+                        (int32_t)dc[(x >> 1) & 3u], y_row + x, c_row + x);
+    }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_row_nv16_33_mono_neon(uint8_t *y_row, const int8_t *c_row, uint32_t w,
+                                          const uint32_t *lut4,
+                                          const int16_t *dy) {
+    const uint8_t *lut4_b  = (const uint8_t *)(const void *)lut4;
+    const int16x8_t vde    = s1_pack_vd_y(dy[0], dy[2]);
+    const int16x8_t vdo    = s1_pack_vd_y(dy[1], dy[3]);
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        __builtin_prefetch(y_row + x + 128u, 1, 0);
+        __builtin_prefetch(c_row + x + 128u, 0, 0);
+        uint8x8x2_t vy = vld2_u8(y_row + x);
+        uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
+        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
+                                  cbi, vdup_n_u8(33u));
+        uint8x8_t oy0 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb, vde);
+        uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, vdo);
+        uint8x8x2_t yo = {{ oy0, oy1 }};
+        vst2_u8(y_row + x, yo);
+    }
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+        uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
+        int8_t ctmp[2];
+        s1_bake_pair_33(p_uv, y_row[x], y_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy[x & 3u], (int32_t)dy[(x + 1u) & 3u], 4, y_row + x, ctmp);
+    }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_pair_nv12_17_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, uint32_t w,
+                                      const uint8_t *y17, const uint32_t *lut4,
+                                      const int16_t *dy0, const int16_t *dy1, const int16_t *dc) {
+    const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
+    const int16x8_t v0o   = s1_pack_vd_y(dy0[1], dy0[3]);
+    const int16x8_t v0c1  = s1_pack_vd_c(dy0[0], dc[0], dy0[2], dc[1]);
+    const int16x8_t v0c2  = s1_pack_vd_c(dy0[0], dc[2], dy0[2], dc[3]);
+    const int16x8_t v1o   = s1_pack_vd_y(dy1[1], dy1[3]);
+    const int16x8_t v1c1  = s1_pack_vd_c(dy1[0], dc[0], dy1[2], dc[1]);
+    const int16x8_t v1c2  = s1_pack_vd_c(dy1[0], dc[2], dy1[2], dc[3]);
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
+        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
+        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
+        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
+        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri = vshr_n_u8(vcr, 4);
+        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
+                                  vshr_n_u8(vcb, 4), vdup_n_u8(17u));
+        uint8x8_t oy00, ocb0, ocr0, oy10, ocb1, ocr1;
+        uint8x8_t oy01 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy0.val[1], cbw, crw, mc, uvb, v0o);
+        s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy0.val[0], cbw, crw, mc, uvb, v0c1, v0c2, &oy00, &ocb0, &ocr0);
+        uint8x8x2_t y0o = {{ oy00, oy01 }};
+        vst2_u8(y0_row + x, y0o);
+        uint8x8_t oy11 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy1.val[1], cbw, crw, mc, uvb, v1o);
+        s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy1.val[0], cbw, crw, mc, uvb, v1c1, v1c2, &oy10, &ocb1, &ocr1);
+        uint8x8x2_t y1o = {{ oy10, oy11 }};
+        vst2_u8(y1_row + x, y1o);
+        uint8x8x2_t co = {{ veor_u8(vhadd_u8(ocb0, ocb1), vdup_n_u8(0x80u)),
+                            veor_u8(vhadd_u8(ocr0, ocr1), vdup_n_u8(0x80u)) }};
+        vst2_u8((uint8_t *)(c_row + x), co);
+    }
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        int8_t c0[2], c1[2];
+        const uint32_t *p_uv = lut4 + (cr_u >> 4) * 289u + (cb_u >> 4) * 17u;
+        uint32_t cb_w = (cb_u & 15u) + (cb_u >= 248u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 15u) + (cr_u >= 248u ? 1u : 0u);
+        s1_bake_pair_17(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy0[x & 3u], (int32_t)dy0[(x + 1u) & 3u], (int32_t)dc[(x >> 1) & 3u],
+                        y0_row + x, c0);
+        s1_bake_pair_17(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy1[x & 3u], (int32_t)dy1[(x + 1u) & 3u], (int32_t)dc[(x >> 1) & 3u],
+                        y1_row + x, c1);
+        int32_t a0 = (int32_t)c0[0] + 128, b0 = (int32_t)c1[0] + 128;
+        int32_t a1 = (int32_t)c0[1] + 128, b1 = (int32_t)c1[1] + 128;
+        c_row[x]      = (int8_t)(((a0 + b0) >> 1) - 128);
+        c_row[x + 1u] = (int8_t)(((a1 + b1) >> 1) - 128);
+    }
+}
+
+__attribute__((optimize("O3", "no-tree-loop-distribute-patterns"), hot, noinline))
+static void s1_bake_pair_nv12_33_neon(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, uint32_t w,
+                                      const uint32_t *lut4,
+                                      const int16_t *dy0, const int16_t *dy1, const int16_t *dc) {
+    const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
+    const int16x8_t v0o   = s1_pack_vd_y(dy0[1], dy0[3]);
+    const int16x8_t v0c1  = s1_pack_vd_c(dy0[0], dc[0], dy0[2], dc[1]);
+    const int16x8_t v0c2  = s1_pack_vd_c(dy0[0], dc[2], dy0[2], dc[3]);
+    const int16x8_t v1o   = s1_pack_vd_y(dy1[1], dy1[3]);
+    const int16x8_t v1c1  = s1_pack_vd_c(dy1[0], dc[0], dy1[2], dc[1]);
+    const int16x8_t v1c2  = s1_pack_vd_c(dy1[0], dc[2], dy1[2], dc[3]);
+    uint32_t x = 0u;
+    for (; x + 16u <= w; x += 16u) {
+        uint8x8x2_t vy0 = vld2_u8(y0_row + x);
+        uint8x8x2_t vy1 = vld2_u8(y1_row + x);
+        uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
+        uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
+        uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
+        uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
+        uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
+        uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
+        uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
+        uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
+                                  cbi, vdup_n_u8(33u));
+        uint8x8_t oy00, ocb0, ocr0, oy10, ocb1, ocr1;
+        s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy0.val[0], cbw, crw, mc, uvb, v0c1, v0c2, &oy00, &ocb0, &ocr0);
+        uint8x8_t oy01 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy0.val[1], cbw, crw, mc, uvb, v0o);
+        uint8x8x2_t y0o = {{ oy00, oy01 }};
+        vst2_u8(y0_row + x, y0o);
+        s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy1.val[0], cbw, crw, mc, uvb, v1c1, v1c2, &oy10, &ocb1, &ocr1);
+        uint8x8_t oy11 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy1.val[1], cbw, crw, mc, uvb, v1o);
+        uint8x8x2_t y1o = {{ oy10, oy11 }};
+        vst2_u8(y1_row + x, y1o);
+        uint8x8x2_t co = {{ veor_u8(vhadd_u8(ocb0, ocb1), vdup_n_u8(0x80u)),
+                            veor_u8(vhadd_u8(ocr0, ocr1), vdup_n_u8(0x80u)) }};
+        vst2_u8((uint8_t *)(c_row + x), co);
+    }
+    for (; x + 1u < w; x += 2u) {
+        uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
+        uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
+        int8_t c0[2], c1[2];
+        const uint32_t *p_uv = lut4 + (cr_u >> 3) * 1089u + (cb_u >> 3) * 33u;
+        uint32_t cb_w = (cb_u & 7u) + (cb_u >= 252u ? 1u : 0u);
+        uint32_t cr_w = (cr_u & 7u) + (cr_u >= 252u ? 1u : 0u);
+        s1_bake_pair_33(p_uv, y0_row[x], y0_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy0[x & 3u], (int32_t)dy0[(x + 1u) & 3u], (int32_t)dc[(x >> 1) & 3u],
+                        y0_row + x, c0);
+        s1_bake_pair_33(p_uv, y1_row[x], y1_row[x + 1u], cb_w, cr_w, cb_w >= cr_w,
+                        (int32_t)dy1[x & 3u], (int32_t)dy1[(x + 1u) & 3u], (int32_t)dc[(x >> 1) & 3u],
+                        y1_row + x, c1);
+        int32_t a0 = (int32_t)c0[0] + 128, b0 = (int32_t)c1[0] + 128;
+        int32_t a1 = (int32_t)c0[1] + 128, b1 = (int32_t)c1[1] + 128;
+        c_row[x]      = (int8_t)(((a0 + b0) >> 1) - 128);
+        c_row[x + 1u] = (int8_t)(((a1 + b1) >> 1) - 128);
+    }
+}
+
+#endif /* __ARM_NEON && !S1_HOST_TEST */
+
+static inline void s1_bake_row_nv16(uint8_t *y_row, int8_t *c_row, uint32_t w,
+                                    uint8_t grid, uint8_t is_mono,
+                                    const uint8_t *y17, const uint32_t *lut4,
+                                    const int16_t *dy, const int16_t *dc, int zero_c) {
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
     if (grid == 17u && y17) {
-        if (is_mono && y17) {
-            const uint8x16_t vzero = vdupq_n_u8(0u);
-            const int16x8_t vde = s1_pack_vd_y(dy[0], dy[2]);
-            const int16x8_t vdo = s1_pack_vd_y(dy[1], dy[3]);
-            for (; x + 16u <= w; x += 16u) {
-                __builtin_prefetch(y_row + x + 128u, 1, 0);
-                __builtin_prefetch(c_row + x + 128u, 1, 0);
-                uint8x8x2_t vy = vld2_u8(y_row + x);
-                uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
-                uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-                uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-                uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
-                uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
-                uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-                uint8x8_t cri = vshr_n_u8(vcr, 4);
-                uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
-                                          vshr_n_u8(vcb, 4), vdup_n_u8(17u));
-                uint8x8_t oy0 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[0], cbw, crw, mc, uvb, vde);
-                uint8x8_t oy1 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, vdo);
-                uint8x8x2_t yo = {{ oy0, oy1 }};
-                vst2_u8(y_row + x, yo);
-                vst1q_u8((uint8_t *)(c_row + x), vzero);
-            }
+        if (is_mono) {
+            s1_bake_row_nv16_17_mono_neon(y_row, c_row, w, y17, lut4, dy);
+            if (zero_c) s1_burst_zero((uint8_t *)c_row, w);
         } else {
-            const int16x8_t vdo  = s1_pack_vd_y(dy[1], dy[3]);
-            const int16x8_t vc01 = s1_pack_vd_c(dy[0], dc[0], dy[2], dc[1]);
-            const int16x8_t vc23 = s1_pack_vd_c(dy[0], dc[2], dy[2], dc[3]);
-            for (; x + 16u <= w; x += 16u) {
-                __builtin_prefetch(y_row + x + 128u, 1, 0);
-                __builtin_prefetch(c_row + x + 128u, 1, 0);
-                uint8x8x2_t vy = vld2_u8(y_row + x);
-                uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
-                uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-                uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-                uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
-                uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
-                uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-                uint8x8_t cri = vshr_n_u8(vcr, 4);
-                uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
-                                          vshr_n_u8(vcb, 4), vdup_n_u8(17u));
-                uint8x8_t oy0, ocb, ocr;
-                s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy.val[0], cbw, crw, mc, uvb, vc01, vc23, &oy0, &ocb, &ocr);
-                uint8x8_t oy1 = y17 ? s1_neon_y8_17(y17, S1_TET17_OFF1, vy.val[1], cbw, crw, mc, uvb, vdo)
-                                    : oy0;
-                uint8x8x2_t yo = {{ oy0, oy1 }};
-                uint8x8x2_t co = {{ veor_u8(ocb, vdup_n_u8(0x80u)), veor_u8(ocr, vdup_n_u8(0x80u)) }};
-                vst2_u8(y_row + x, yo);
-                vst2_u8((uint8_t *)(c_row + x), co);
-            }
+            s1_bake_row_nv16_17_neon(y_row, c_row, w, y17, lut4, dy, dc);
         }
     } else {
         if (is_mono) {
-            const uint8x16_t vzero = vdupq_n_u8(0u);
-            const int16x8_t vde = s1_pack_vd_y(dy[0], dy[2]);
-            const int16x8_t vdo = s1_pack_vd_y(dy[1], dy[3]);
-            for (; x + 16u <= w; x += 16u) {
-                __builtin_prefetch(y_row + x + 128u, 1, 0);
-                __builtin_prefetch(c_row + x + 128u, 1, 0);
-                uint8x8x2_t vy = vld2_u8(y_row + x);
-                uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
-                uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-                uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-                uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
-                uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
-                uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-                uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
-                uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
-                                          cbi, vdup_n_u8(33u));
-                uint8x8_t oy0 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb, vde);
-                uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, vdo);
-                uint8x8x2_t yo = {{ oy0, oy1 }};
-                vst2_u8(y_row + x, yo);
-                vst1q_u8((uint8_t *)(c_row + x), vzero);
-            }
+            s1_bake_row_nv16_33_mono_neon(y_row, c_row, w, lut4, dy);
+            if (zero_c) s1_burst_zero((uint8_t *)c_row, w);
         } else {
-            const int16x8_t vdo  = s1_pack_vd_y(dy[1], dy[3]);
-            const int16x8_t vc01 = s1_pack_vd_c(dy[0], dc[0], dy[2], dc[1]);
-            const int16x8_t vc23 = s1_pack_vd_c(dy[0], dc[2], dy[2], dc[3]);
-            for (; x + 16u <= w; x += 16u) {
-                __builtin_prefetch(y_row + x + 128u, 1, 0);
-                __builtin_prefetch(c_row + x + 128u, 1, 0);
-                uint8x8x2_t vy = vld2_u8(y_row + x);
-                uint8x8x2_t vc = vld2_u8((const uint8_t *)(c_row + x));
-                uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-                uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-                uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
-                uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
-                uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-                uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
-                uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
-                                          cbi, vdup_n_u8(33u));
-                uint8x8_t oy0, ocb, ocr;
-                s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy.val[0], cbw, crw, mc, uvb, vc01, vc23, &oy0, &ocb, &ocr);
-                uint8x8x2_t co = {{ veor_u8(ocb, vdup_n_u8(0x80u)), veor_u8(ocr, vdup_n_u8(0x80u)) }};
-                vst2_u8((uint8_t *)(c_row + x), co);
-                uint8x8_t oy1 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy.val[1], cbw, crw, mc, uvb, vdo);
-                uint8x8x2_t yo = {{ oy0, oy1 }};
-                vst2_u8(y_row + x, yo);
-            }
+            s1_bake_row_nv16_33_neon(y_row, c_row, w, lut4, dy, dc);
         }
     }
 #else
     (void)y17;
-#endif
-
-    for (; x + 1u < w; x += 2u) {
+    for (uint32_t x = 0u; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
         uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
         int8_t ctmp[2];
@@ -633,98 +914,29 @@ static void s1_bake_row_nv16(uint8_t *y_row, int8_t *c_row, uint32_t w,
                             is_mono ? 4 : (int32_t)dc[(x >> 1) & 3u],
                             y_row + x, is_mono ? ctmp : (c_row + x));
         }
-        if (is_mono) {
+        if (is_mono && zero_c) {
             c_row[x]      = 0;
             c_row[x + 1u] = 0;
         }
     }
+#endif
 }
 
-static void s1_bake_pair_nv12(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, uint32_t w,
-                              uint8_t grid, uint8_t is_mono,
-                              const uint8_t *y17, const uint32_t *lut4,
-                              const int16_t *dy0, const int16_t *dy1, const int16_t *dc) {
-    uint32_t x = 0u;
+static inline void s1_bake_pair_nv12(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, uint32_t w,
+                                     uint8_t grid, uint8_t is_mono,
+                                     const uint8_t *y17, const uint32_t *lut4,
+                                     const int16_t *dy0, const int16_t *dy1, const int16_t *dc,
+                                     int zero_c) {
 #if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
-    const uint8_t *lut4_b = (const uint8_t *)(const void *)lut4;
-    if (grid == 17u && y17) {
-        const int16x8_t v0o  = s1_pack_vd_y(dy0[1], dy0[3]);
-        const int16x8_t v0c1 = s1_pack_vd_c(dy0[0], dc[0], dy0[2], dc[1]);
-        const int16x8_t v0c2 = s1_pack_vd_c(dy0[0], dc[2], dy0[2], dc[3]);
-        const int16x8_t v1o  = s1_pack_vd_y(dy1[1], dy1[3]);
-        const int16x8_t v1c1 = s1_pack_vd_c(dy1[0], dc[0], dy1[2], dc[1]);
-        const int16x8_t v1c2 = s1_pack_vd_c(dy1[0], dc[2], dy1[2], dc[3]);
-        for (; x + 16u <= w; x += 16u) {
-            uint8x8x2_t vy0 = vld2_u8(y0_row + x);
-            uint8x8x2_t vy1 = vld2_u8(y1_row + x);
-            uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
-            uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-            uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-            uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(15u)), vcge_u8(vcb, vdup_n_u8(248u)));
-            uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(15u)), vcge_u8(vcr, vdup_n_u8(248u)));
-            uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-            uint8x8_t cri = vshr_n_u8(vcr, 4);
-            uint16x8_t uvb = vmlal_u8(vmlal_u8(vshll_n_u8(cri, 8), cri, vdup_n_u8(33u)),
-                                      vshr_n_u8(vcb, 4), vdup_n_u8(17u));
-            uint8x8_t oy00, ocb0, ocr0, oy10, ocb1, ocr1;
-            s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy0.val[0], cbw, crw, mc, uvb, v0c1, v0c2, &oy00, &ocb0, &ocr0);
-            uint8x8_t oy01 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy0.val[1], cbw, crw, mc, uvb, v0o);
-            uint8x8x2_t y0o = {{ oy00, oy01 }};
-            vst2_u8(y0_row + x, y0o);
-            s1_neon_ycbcr8_17(lut4_b, S1_TET17_OFF4, vy1.val[0], cbw, crw, mc, uvb, v1c1, v1c2, &oy10, &ocb1, &ocr1);
-            uint8x8_t oy11 = s1_neon_y8_17(y17, S1_TET17_OFF1, vy1.val[1], cbw, crw, mc, uvb, v1o);
-            uint8x8x2_t y1o = {{ oy10, oy11 }};
-            vst2_u8(y1_row + x, y1o);
-            if (is_mono) {
-                vst1q_u8((uint8_t *)(c_row + x), vdupq_n_u8(0u));
-            } else {
-                uint8x8x2_t co = {{ veor_u8(vhadd_u8(ocb0, ocb1), vdup_n_u8(0x80u)),
-                                    veor_u8(vhadd_u8(ocr0, ocr1), vdup_n_u8(0x80u)) }};
-                vst2_u8((uint8_t *)(c_row + x), co);
-            }
-        }
-    } else {
-        const int16x8_t v0o  = s1_pack_vd_y(dy0[1], dy0[3]);
-        const int16x8_t v0c1 = s1_pack_vd_c(dy0[0], dc[0], dy0[2], dc[1]);
-        const int16x8_t v0c2 = s1_pack_vd_c(dy0[0], dc[2], dy0[2], dc[3]);
-        const int16x8_t v1o  = s1_pack_vd_y(dy1[1], dy1[3]);
-        const int16x8_t v1c1 = s1_pack_vd_c(dy1[0], dc[0], dy1[2], dc[1]);
-        const int16x8_t v1c2 = s1_pack_vd_c(dy1[0], dc[2], dy1[2], dc[3]);
-        for (; x + 16u <= w; x += 16u) {
-            uint8x8x2_t vy0 = vld2_u8(y0_row + x);
-            uint8x8x2_t vy1 = vld2_u8(y1_row + x);
-            uint8x8x2_t vc  = vld2_u8((const uint8_t *)(c_row + x));
-            uint8x8_t vcb = veor_u8(vc.val[0], vdup_n_u8(0x80u));
-            uint8x8_t vcr = veor_u8(vc.val[1], vdup_n_u8(0x80u));
-            uint8x8_t cbw = vsub_u8(vand_u8(vcb, vdup_n_u8(7u)), vcge_u8(vcb, vdup_n_u8(252u)));
-            uint8x8_t crw = vsub_u8(vand_u8(vcr, vdup_n_u8(7u)), vcge_u8(vcr, vdup_n_u8(252u)));
-            uint8x8_t mc  = vand_u8(vcge_u8(cbw, crw), vdup_n_u8(2u));
-            uint8x8_t cri = vshr_n_u8(vcr, 3), cbi = vshr_n_u8(vcb, 3);
-            uint16x8_t uvb = vmlal_u8(vmlal_u8(vshlq_n_u16(vmovl_u8(cri), 10), cri, vdup_n_u8(65u)),
-                                      cbi, vdup_n_u8(33u));
-            uint8x8_t oy00, ocb0, ocr0, oy10, ocb1, ocr1;
-            s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy0.val[0], cbw, crw, mc, uvb, v0c1, v0c2, &oy00, &ocb0, &ocr0);
-            uint8x8_t oy01 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy0.val[1], cbw, crw, mc, uvb, v0o);
-            uint8x8x2_t y0o = {{ oy00, oy01 }};
-            vst2_u8(y0_row + x, y0o);
-            s1_neon_ycbcr8_33(lut4_b, S1_TET33_OFF4, vy1.val[0], cbw, crw, mc, uvb, v1c1, v1c2, &oy10, &ocb1, &ocr1);
-            uint8x8_t oy11 = s1_neon_y8_33(lut4_b, S1_TET33_OFF4, vy1.val[1], cbw, crw, mc, uvb, v1o);
-            uint8x8x2_t y1o = {{ oy10, oy11 }};
-            vst2_u8(y1_row + x, y1o);
-            if (is_mono) {
-                vst1q_u8((uint8_t *)(c_row + x), vdupq_n_u8(0u));
-            } else {
-                uint8x8x2_t co = {{ veor_u8(vhadd_u8(ocb0, ocb1), vdup_n_u8(0x80u)),
-                                    veor_u8(vhadd_u8(ocr0, ocr1), vdup_n_u8(0x80u)) }};
-                vst2_u8((uint8_t *)(c_row + x), co);
-            }
-        }
-    }
+    if (grid == 17u && y17)
+        s1_bake_pair_nv12_17_neon(y0_row, y1_row, c_row, w, y17, lut4, dy0, dy1, dc);
+    else
+        s1_bake_pair_nv12_33_neon(y0_row, y1_row, c_row, w, lut4, dy0, dy1, dc);
+    if (is_mono && zero_c)
+        s1_burst_zero((uint8_t *)c_row, w);
 #else
     (void)y17;
-#endif
-
-    for (; x + 1u < w; x += 2u) {
+    for (uint32_t x = 0u; x + 1u < w; x += 2u) {
         uint32_t cb_u = (uint32_t)((int32_t)c_row[x] + 128);
         uint32_t cr_u = (uint32_t)((int32_t)c_row[x + 1u] + 128);
         int8_t c0[2], c1[2];
@@ -750,8 +962,7 @@ static void s1_bake_pair_nv12(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, u
                             y1_row + x, c1);
         }
         if (is_mono) {
-            c_row[x]      = 0;
-            c_row[x + 1u] = 0;
+            if (zero_c) { c_row[x] = 0; c_row[x + 1u] = 0; }
         } else {
             int32_t a0 = (int32_t)c0[0] + 128, b0 = (int32_t)c1[0] + 128;
             int32_t a1 = (int32_t)c0[1] + 128, b1 = (int32_t)c1[1] + 128;
@@ -759,14 +970,17 @@ static void s1_bake_pair_nv12(uint8_t *y0_row, uint8_t *y1_row, int8_t *c_row, u
             c_row[x + 1u] = (int8_t)(((a1 + b1) >> 1) - 128);
         }
     }
+#endif
 }
 
 /* ============================================================================
- * Strip-Batched SMP Job Dispatcher (16-row chunks, 1 DSB per strip!)
+ * Unified Multi-Slice SMP Job Dispatcher (8-row strips, 1 launch/join per pass!)
  * ============================================================================ */
 
 typedef struct {
-    const S1PhotoSlice *sl;
+    const S1PhotoSlice *slices;
+    uint32_t            slice_count;
+    uint32_t            strip_end[S1_PHOTO_MAX_SLICES];
     uint32_t            w;
     uint32_t            row_span;
     int                 y_cached;
@@ -777,13 +991,17 @@ typedef struct {
     uint8_t             dither_mode;
     const uint8_t      *y17;
     const uint32_t     *lut4;
+    S1BakeBounce       *bounce; /* Optional array of 3 per-core Cached L1 bounce tiles */
 } S1LutBakeJob;
 
 static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t worker_idx) {
-    (void)worker_idx;
     const S1LutBakeJob *job = (const S1LutBakeJob *)vctx;
-    const S1PhotoSlice *sl  = job->sl;
-    const int16_t (*bt)[4]  =
+    uint32_t wi = (worker_idx < 3u) ? worker_idx : 0u;
+    S1BakeBounce *bb = job->bounce ? &job->bounce[wi] : 0;
+    int bounce_y = (bb && !job->y_cached);
+    int bounce_c = (bb && !job->c_cached);
+
+    const int16_t (*bt)[4] =
         (job->grid == 17u)
             ? ((job->dither_mode == S1_LUT_DITHER_STRONG) ? S1_BAYER4_17_STRONG
                : (job->dither_mode == S1_LUT_DITHER_STD)  ? S1_BAYER4_17_STD
@@ -792,63 +1010,147 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                : (job->dither_mode == S1_LUT_DITHER_STD)  ? S1_BAYER4_33_STD
                                                           : S1_BAYER4_33_OFF);
 
-    if (job->is_nv16) {
-        if (job->y_cached || job->c_cached) {
-            for (uint32_t r = u0; r < u1; ++r) {
-                if (job->y_cached) s1_bake_dcache_clean_inv_nodsb(sl->y_va + r * sl->ys, job->row_span);
-                if (job->c_cached) s1_bake_dcache_clean_inv_nodsb(sl->c_va + r * sl->cs, job->row_span);
-            }
-            s1_bake_dsb();
-        }
-        for (uint32_t r = u0; r < u1; ++r) {
-            uint32_t ph = (sl->phys_row0 + r * sl->phys_step) & 3u;
-            uint8_t *yr = (uint8_t *)(uintptr_t)(sl->y_va + r * sl->ys);
-            int8_t  *cr = (int8_t  *)(uintptr_t)(sl->c_va + r * sl->cs);
-            s1_bake_row_nv16(yr, cr, job->w, job->grid, job->is_mono,
-                             job->y17, job->lut4, bt[ph], bt[ph]);
-        }
-        if (job->y_cached || job->c_cached) {
-            for (uint32_t r = u0; r < u1; ++r) {
-                if (job->y_cached) s1_bake_dcache_clean_nodsb(sl->y_va + r * sl->ys, job->row_span);
-                if (job->c_cached) s1_bake_dcache_clean_nodsb(sl->c_va + r * sl->cs, job->row_span);
-            }
-            s1_bake_dsb();
-        }
-    } else {
-        /* NV12: units are 2-row chroma pairs */
-        if (job->y_cached || job->c_cached) {
-            for (uint32_t p = u0; p < u1; ++p) {
-                uint32_t r = p << 1;
-                if (job->y_cached) {
-                    s1_bake_dcache_clean_inv_nodsb(sl->y_va + r * sl->ys, job->row_span);
-                    s1_bake_dcache_clean_inv_nodsb(sl->y_va + (r + 1u) * sl->ys, job->row_span);
+    for (uint32_t s = u0; s < u1; ++s) {
+        uint32_t si = 0u;
+        while (si + 1u < job->slice_count && s >= job->strip_end[si])
+            si++;
+        const S1PhotoSlice *sl = &job->slices[si];
+        uint32_t base_s = (si > 0u) ? job->strip_end[si - 1u] : 0u;
+
+        if (job->is_nv16) {
+            uint32_t r0 = (s - base_s) * S1_BAKE_STRIP_ROWS;
+            if (r0 >= sl->h) continue;
+            uint32_t r1 = r0 + S1_BAKE_STRIP_ROWS;
+            if (r1 > sl->h) r1 = sl->h;
+
+            if (job->y_cached || job->c_cached) {
+                for (uint32_t r = r0; r < r1; ++r) {
+                    if (job->y_cached) s1_bake_dcache_clean_inv_nodsb(sl->y_va + r * sl->ys, job->row_span);
+                    if (job->c_cached) s1_bake_dcache_clean_inv_nodsb(sl->c_va + r * sl->cs, job->row_span);
                 }
-                if (job->c_cached)
-                    s1_bake_dcache_clean_inv_nodsb(sl->c_va + p * sl->cs, job->row_span);
+                s1_bake_dsb();
             }
-            s1_bake_dsb();
-        }
-        for (uint32_t p = u0; p < u1; ++p) {
-            uint32_t r  = p << 1;
-            uint32_t pr = sl->phys_row0 + r * sl->phys_step;
-            uint32_t c_ph = (pr >> 1) & 3u;
-            uint8_t *y0 = (uint8_t *)(uintptr_t)(sl->y_va + r * sl->ys);
-            uint8_t *y1 = (uint8_t *)(uintptr_t)(sl->y_va + (r + 1u) * sl->ys);
-            int8_t  *cr = (int8_t  *)(uintptr_t)(sl->c_va + p * sl->cs);
-            s1_bake_pair_nv12(y0, y1, cr, job->w, job->grid, job->is_mono,
-                              job->y17, job->lut4, bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph]);
-        }
-        if (job->y_cached || job->c_cached) {
-            for (uint32_t p = u0; p < u1; ++p) {
-                uint32_t r = p << 1;
-                if (job->y_cached) {
-                    s1_bake_dcache_clean_nodsb(sl->y_va + r * sl->ys, job->row_span);
-                    s1_bake_dcache_clean_nodsb(sl->y_va + (r + 1u) * sl->ys, job->row_span);
+
+            if (bounce_y || bounce_c) {
+                for (uint32_t r = r0; r < r1; ++r) {
+                    uint32_t ph = (sl->phys_row0 + r * sl->phys_step) & 3u;
+                    uint8_t *yr = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
+                    int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + r * sl->cs);
+                    for (uint32_t tx = 0u; tx < job->w; tx += S1_BAKE_BOUNCE_TILE_W) {
+                        uint32_t tw = job->w - tx;
+                        if (tw > S1_BAKE_BOUNCE_TILE_W) tw = S1_BAKE_BOUNCE_TILE_W;
+                        uint8_t *py = yr + tx;
+                        int8_t  *pc = cr + tx;
+                        if (bounce_y) { s1_burst_copy(bb->y0, py, tw); py = bb->y0; }
+                        if (bounce_c) { s1_burst_copy((uint8_t *)bb->c, (const uint8_t *)pc, tw); pc = bb->c; }
+                        s1_bake_row_nv16(py, pc, tw, job->grid, job->is_mono,
+                                         job->y17, job->lut4, bt[ph], bt[ph],
+                                         bounce_c ? 0 : 1);
+                        if (bounce_y) s1_burst_copy(yr + tx, bb->y0, tw);
+                        if (bounce_c) {
+                            if (job->is_mono) s1_burst_zero((uint8_t *)(cr + tx), tw);
+                            else              s1_burst_copy((uint8_t *)(cr + tx), (const uint8_t *)bb->c, tw);
+                        }
+                    }
                 }
-                if (job->c_cached)
-                    s1_bake_dcache_clean_nodsb(sl->c_va + p * sl->cs, job->row_span);
+            } else {
+                for (uint32_t r = r0; r < r1; ++r) {
+                    uint32_t ph = (sl->phys_row0 + r * sl->phys_step) & 3u;
+                    uint8_t *yr = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
+                    int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + r * sl->cs);
+                    s1_bake_row_nv16(yr, cr, job->w, job->grid, job->is_mono,
+                                     job->y17, job->lut4, bt[ph], bt[ph], 1);
+                }
             }
-            s1_bake_dsb();
+
+            if (job->y_cached || job->c_cached) {
+                for (uint32_t r = r0; r < r1; ++r) {
+                    if (job->y_cached) s1_bake_dcache_clean_nodsb(sl->y_va + r * sl->ys, job->row_span);
+                    if (job->c_cached) s1_bake_dcache_clean_nodsb(sl->c_va + r * sl->cs, job->row_span);
+                }
+                s1_bake_dsb();
+            }
+        } else {
+            /* NV12: 4 chroma pairs (8 luma rows) per strip */
+            uint32_t pairs = sl->h >> 1;
+            uint32_t p0 = (s - base_s) * (S1_BAKE_STRIP_ROWS >> 1);
+            if (p0 >= pairs) continue;
+            uint32_t p1 = p0 + (S1_BAKE_STRIP_ROWS >> 1);
+            if (p1 > pairs) p1 = pairs;
+
+            if (job->y_cached || job->c_cached) {
+                for (uint32_t p = p0; p < p1; ++p) {
+                    uint32_t r = p << 1;
+                    if (job->y_cached) {
+                        s1_bake_dcache_clean_inv_nodsb(sl->y_va + r * sl->ys, job->row_span);
+                        s1_bake_dcache_clean_inv_nodsb(sl->y_va + (r + 1u) * sl->ys, job->row_span);
+                    }
+                    if (job->c_cached)
+                        s1_bake_dcache_clean_inv_nodsb(sl->c_va + p * sl->cs, job->row_span);
+                }
+                s1_bake_dsb();
+            }
+
+            if (bounce_y || bounce_c) {
+                for (uint32_t p = p0; p < p1; ++p) {
+                    uint32_t r    = p << 1;
+                    uint32_t pr   = sl->phys_row0 + r * sl->phys_step;
+                    uint32_t c_ph = (pr >> 1) & 3u;
+                    uint8_t *y0 = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
+                    uint8_t *y1 = (uint8_t *)s1_bake_va(sl->y_va + (r + 1u) * sl->ys);
+                    int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + p * sl->cs);
+                    for (uint32_t tx = 0u; tx < job->w; tx += S1_BAKE_BOUNCE_TILE_W) {
+                        uint32_t tw = job->w - tx;
+                        if (tw > S1_BAKE_BOUNCE_TILE_W) tw = S1_BAKE_BOUNCE_TILE_W;
+                        uint8_t *py0 = y0 + tx, *py1 = y1 + tx;
+                        int8_t  *pc  = cr + tx;
+                        if (bounce_y) {
+                            s1_burst_copy(bb->y0, py0, tw); py0 = bb->y0;
+                            s1_burst_copy(bb->y1, py1, tw); py1 = bb->y1;
+                        }
+                        if (bounce_c) {
+                            s1_burst_copy((uint8_t *)bb->c, (const uint8_t *)pc, tw); pc = bb->c;
+                        }
+                        s1_bake_pair_nv12(py0, py1, pc, tw, job->grid, job->is_mono,
+                                          job->y17, job->lut4,
+                                          bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph],
+                                          bounce_c ? 0 : 1);
+                        if (bounce_y) {
+                            s1_burst_copy(y0 + tx, bb->y0, tw);
+                            s1_burst_copy(y1 + tx, bb->y1, tw);
+                        }
+                        if (bounce_c) {
+                            if (job->is_mono) s1_burst_zero((uint8_t *)(cr + tx), tw);
+                            else              s1_burst_copy((uint8_t *)(cr + tx), (const uint8_t *)bb->c, tw);
+                        }
+                    }
+                }
+            } else {
+                for (uint32_t p = p0; p < p1; ++p) {
+                    uint32_t r    = p << 1;
+                    uint32_t pr   = sl->phys_row0 + r * sl->phys_step;
+                    uint32_t c_ph = (pr >> 1) & 3u;
+                    uint8_t *y0 = (uint8_t *)s1_bake_va(sl->y_va + r * sl->ys);
+                    uint8_t *y1 = (uint8_t *)s1_bake_va(sl->y_va + (r + 1u) * sl->ys);
+                    int8_t  *cr = (int8_t  *)s1_bake_va(sl->c_va + p * sl->cs);
+                    s1_bake_pair_nv12(y0, y1, cr, job->w, job->grid, job->is_mono,
+                                      job->y17, job->lut4,
+                                      bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph], 1);
+                }
+            }
+
+            if (job->y_cached || job->c_cached) {
+                for (uint32_t p = p0; p < p1; ++p) {
+                    uint32_t r = p << 1;
+                    if (job->y_cached) {
+                        s1_bake_dcache_clean_nodsb(sl->y_va + r * sl->ys, job->row_span);
+                        s1_bake_dcache_clean_nodsb(sl->y_va + (r + 1u) * sl->ys, job->row_span);
+                    }
+                    if (job->c_cached)
+                        s1_bake_dcache_clean_nodsb(sl->c_va + p * sl->cs, job->row_span);
+                }
+                s1_bake_dsb();
+            }
         }
     }
 }
@@ -856,26 +1158,40 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
 static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
                                     S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
                                     uint8_t dither_mode,
-                                    const uint8_t *y17, const uint32_t *lut4) {
-    if (!pass || !lut4 || (grid != 17u && grid != 33u)) return;
-    for (uint32_t i = 0u; i < pass->slice_count; ++i) {
-        const S1PhotoSlice *sl = &pass->slices[i];
-        uint32_t units = pass->is_nv16 ? sl->h : (sl->h >> 1);
-        if (units == 0u) continue;
-        S1LutBakeJob job;
-        job.sl          = sl;
-        job.w           = pass->w;
-        job.row_span    = pass->row_span;
-        job.y_cached    = pass->y_cached;
-        job.c_cached    = pass->c_cached;
-        job.is_nv16     = pass->is_nv16;
-        job.grid        = grid;
-        job.is_mono     = is_mono;
-        job.dither_mode = dither_mode;
-        job.y17         = y17;
-        job.lut4        = lut4;
-        uint32_t chunk = pass->is_nv16 ? 16u : 8u;
-        s1_smp_pool_run(smp, api, units, chunk, 64u, s1_bake_strip_worker, &job);
+                                    const uint8_t *y17, const uint32_t *lut4,
+                                    S1BakeBounce bounce_3x[3]) {
+    if (!pass || !lut4 || (grid != 17u && grid != 33u) || pass->slice_count == 0u)
+        return;
+
+    S1LutBakeJob job;
+    job.slices      = pass->slices;
+    job.slice_count = (pass->slice_count <= S1_PHOTO_MAX_SLICES) ? pass->slice_count : S1_PHOTO_MAX_SLICES;
+    job.w           = pass->w;
+    job.row_span    = pass->row_span;
+    job.y_cached    = pass->y_cached;
+    job.c_cached    = pass->c_cached;
+    job.is_nv16     = pass->is_nv16;
+    job.grid        = grid;
+    job.is_mono     = is_mono;
+    job.dither_mode = dither_mode;
+    job.y17         = y17;
+    job.lut4        = lut4;
+    job.bounce      = bounce_3x;
+
+    uint32_t total_strips = 0u;
+    for (uint32_t si = 0u; si < job.slice_count; ++si) {
+        if (pass->is_nv16) {
+            total_strips += (pass->slices[si].h + (S1_BAKE_STRIP_ROWS - 1u)) / S1_BAKE_STRIP_ROWS;
+        } else {
+            uint32_t pairs = pass->slices[si].h >> 1;
+            uint32_t p_per = S1_BAKE_STRIP_ROWS >> 1;
+            total_strips += (pairs + (p_per - 1u)) / p_per;
+        }
+        job.strip_end[si] = total_strips;
+    }
+    if (total_strips > 0u) {
+        /* ONE single SMP launch & dormancy join across ALL slices (0 mid-frame barriers!) */
+        s1_smp_pool_run(smp, api, total_strips, 1u, 4u, s1_bake_strip_worker, &job);
     }
     pass->modified        = 1u;
     pass->touched_partial = 0u;
@@ -901,7 +1217,7 @@ static inline void s1_lut_bake_host_slice(uint8_t *y_base, int8_t *c_base,
         for (uint32_t r = 0u; r < h; ++r) {
             uint32_t ph = (phys_row0 + r * phys_step) & 3u;
             s1_bake_row_nv16(y_base + r * ys, c_base + r * cs, w, grid, is_mono,
-                             y17, lut4, bt[ph], bt[ph]);
+                             y17, lut4, bt[ph], bt[ph], 1);
         }
     } else {
         uint32_t pairs = h >> 1;
@@ -911,7 +1227,7 @@ static inline void s1_lut_bake_host_slice(uint8_t *y_base, int8_t *c_base,
             uint32_t c_ph = (pr >> 1) & 3u;
             s1_bake_pair_nv12(y_base + r * ys, y_base + (r + 1u) * ys,
                               c_base + p * cs, w, grid, is_mono,
-                              y17, lut4, bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph]);
+                              y17, lut4, bt[pr & 3u], bt[(pr + 1u) & 3u], bt[c_ph], 1);
         }
     }
 }

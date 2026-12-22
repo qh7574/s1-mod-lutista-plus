@@ -37,6 +37,7 @@
 /* --- ThreadX SMP / uITRON Kernel Primitives (03_program.bin 100% verified) --- */
 #define S1_VA_TX_CUR_PTR           0x00020040u /* _tx_thread_current_ptr[0..2] */
 #define S1_VA_TX_EXEC_PTR          0x0002004Cu /* _tx_thread_execute_ptr[0..2] */
+#define S1_VA_RTOS_TICK_MS         0x026E9E58u /* ThreadX _tx_timer_system_clock (1ms, inc @ 0x6C5C9C) */
 #define S1_VA_RTOS_MAX_TID         0x026D708Cu /* uITRON max task ID (0 in single-core QEMU) */
 #define S1_VA_RTOS_TCB_TBL         0x02A5FBE4u /* void *tcb_tbl[max_tid] indexed [tid - 1] */
 #define S1_FW_RTOS_CRE_TSK         0x0021F5B0u /* ER cre_tsk(ID tid, const T_CTSK *pk_ctsk) */

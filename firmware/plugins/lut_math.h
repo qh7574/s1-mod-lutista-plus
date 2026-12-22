@@ -250,13 +250,17 @@ static inline void s1_lut_build_beef9_from_ycbcr(const uint32_t *ycbcr_tbl, uint
 }
 
 /* Compose Dual LUT (LUT1 @ pct1 -> LUT2 @ pct2) in Q8 intermediate precision
- * into a single Direct-YCbCr table + 9^3 0xBEEF Live View table.
+ * into a single Direct-YCbCr table + optional simultaneous 17^3 sub-grid + 9^3 0xBEEF Live View.
+ *   - max_out_grid: 17 (17^3 Fast, exact 2x even-node extract from 33^3 cache -> zero SD rebuild!)
+ *                or 33 (33^3 Fine when either source is 33^3; also populates out_ycbcr17 & out_y17
+ *                   so preview/thumbnail passes can run L1-hot 17^3 automatically!).
  * Either lut1 or lut2 may be NULL (or have pct == 0).
  * Returns out_grid (17 or 33) and sets *out_is_mono. */
-static inline uint32_t s1_lut_compose_dual(
+static inline uint32_t s1_lut_compose_dual_ex(
     const uint32_t *lut1, uint32_t grid1, int32_t pct1,
     const uint32_t *lut2, uint32_t grid2, int32_t pct2,
-    uint32_t *out_ycbcr, uint8_t *out_y17,
+    uint32_t max_out_grid,
+    uint32_t *out_ycbcr, uint32_t *out_ycbcr17, uint8_t *out_y17,
     uint16_t out_beef9[S1L_BEEF9_WORDS], uint8_t *out_is_mono)
 {
     int use1 = (lut1 != 0 && (grid1 == 17u || grid1 == 33u) && pct1 > 0);
@@ -264,7 +268,8 @@ static inline uint32_t s1_lut_compose_dual(
     if (pct1 > 100) pct1 = 100;
     if (pct2 > 100) pct2 = 100;
 
-    uint32_t out_grid = ((use1 && grid1 == 33u) || (use2 && grid2 == 33u)) ? 33u : 17u;
+    uint32_t nat_grid = ((use1 && grid1 == 33u) || (use2 && grid2 == 33u)) ? 33u : 17u;
+    uint32_t out_grid = (max_out_grid == 17u) ? 17u : nat_grid;
     uint32_t sh = (out_grid == 33u) ? 3u : 4u;
     uint32_t a1 = (uint32_t)((pct1 * 256 + 50) / 100);
     uint32_t a2 = (uint32_t)((pct2 * 256 + 50) / 100);
@@ -290,6 +295,12 @@ static inline uint32_t s1_lut_compose_dual(
                         ty = (int32_t)(raw & 0xFFu) << 8;
                         tc = (int32_t)((raw >> 8) & 0xFFu) << 8;
                         tr = (int32_t)((raw >> 16) & 0xFFu) << 8;
+                    } else if (out_grid == 17u && grid1 == 33u) {
+                        /* Exact 2x subset: 17^3 nodes (0,16..240,255) == even nodes of 33^3! */
+                        uint32_t raw = lut1[(cr_i << 1) * 1089u + (cb_i << 1) * 33u + (y_i << 1)];
+                        ty = (int32_t)(raw & 0xFFu) << 8;
+                        tc = (int32_t)((raw >> 8) & 0xFFu) << 8;
+                        tr = (int32_t)((raw >> 16) & 0xFFu) << 8;
                     } else {
                         s1_lut_eval_tetra_q8(lut1, grid1, cy, cc, cr, &ty, &tc, &tr);
                     }
@@ -306,6 +317,11 @@ static inline uint32_t s1_lut_compose_dual(
                     int32_t ty, tc, tr;
                     if (!use1 && grid2 == out_grid) {
                         uint32_t raw = lut2[idx];
+                        ty = (int32_t)(raw & 0xFFu) << 8;
+                        tc = (int32_t)((raw >> 8) & 0xFFu) << 8;
+                        tr = (int32_t)((raw >> 16) & 0xFFu) << 8;
+                    } else if (!use1 && out_grid == 17u && grid2 == 33u) {
+                        uint32_t raw = lut2[(cr_i << 1) * 1089u + (cb_i << 1) * 33u + (y_i << 1)];
                         ty = (int32_t)(raw & 0xFFu) << 8;
                         tc = (int32_t)((raw >> 8) & 0xFFu) << 8;
                         tr = (int32_t)((raw >> 16) & 0xFFu) << 8;
@@ -328,8 +344,14 @@ static inline uint32_t s1_lut_compose_dual(
                 if ((packed & 0x00FFFF00u) != 0x00808000u)
                     is_mono = 0;
                 out_ycbcr[idx] = packed;
-                if (out_y17 && out_grid == 17u)
-                    out_y17[idx] = (uint8_t)oy;
+                if (out_grid == 17u) {
+                    if (out_ycbcr17) out_ycbcr17[idx] = packed;
+                    if (out_y17)     out_y17[idx]     = (uint8_t)oy;
+                } else if (((cr_i | cb_i | y_i) & 1u) == 0u) {
+                    uint32_t idx17 = (cr_i >> 1) * 289u + (cb_i >> 1) * 17u + (y_i >> 1);
+                    if (out_ycbcr17) out_ycbcr17[idx17] = packed;
+                    if (out_y17)     out_y17[idx17]     = (uint8_t)oy;
+                }
                 idx++;
             }
         }
@@ -339,6 +361,16 @@ static inline uint32_t s1_lut_compose_dual(
     if (out_beef9)
         s1_lut_build_beef9_from_ycbcr(out_ycbcr, out_grid, out_beef9);
     return out_grid;
+}
+
+static inline uint32_t s1_lut_compose_dual(
+    const uint32_t *lut1, uint32_t grid1, int32_t pct1,
+    const uint32_t *lut2, uint32_t grid2, int32_t pct2,
+    uint32_t *out_ycbcr, uint8_t *out_y17,
+    uint16_t out_beef9[S1L_BEEF9_WORDS], uint8_t *out_is_mono)
+{
+    return s1_lut_compose_dual_ex(lut1, grid1, pct1, lut2, grid2, pct2, 33u,
+                                  out_ycbcr, 0, out_y17, out_beef9, out_is_mono);
 }
 
 #endif /* S1_LUT_MATH_H */

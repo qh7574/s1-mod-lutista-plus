@@ -54,14 +54,15 @@ typedef struct S1LutPreset {
     uint8_t  flags;
 } S1LutPreset;
 
-/* Heap-allocated heavy buffers (~466 KiB in PB3 tail RAM, 0 bloat in 64 KiB slot) */
+/* Heap-allocated heavy buffers (~495 KiB in PB3 tail RAM, 0 bloat in 64 KiB slot) */
 typedef struct S1LutHeapMem {
     uint32_t          lut1_raw[S1L_YCBCR33_NODES];
     uint32_t          lut2_raw[S1L_YCBCR33_NODES];
     uint32_t          comp_ycbcr[S1L_YCBCR33_NODES];
-    uint8_t           y17_hot[S1L_YCBCR17_NODES];
-    uint32_t          smp_stk[2][1024] __attribute__((aligned(64)));
-    uint32_t          batch_stk[2048]  __attribute__((aligned(64))); /* 8 KiB dedicated async batch cache stack */
+    uint32_t          comp_ycbcr17[S1L_YCBCR17_NODES]; /* Simultaneous 17^3 sub-grid for 17^3 Fast & preview fast path */
+    uint8_t           y17_hot[S1L_YCBCR17_NODES]       __attribute__((aligned(64)));
+    S1BakeBounce      bounce[3]                        __attribute__((aligned(64))); /* 3x3 KiB Cached L1 burst tiles */
+    uint32_t          smp_stk[2][2048]                 __attribute__((aligned(64))); /* 2x8 KiB shared SMP & Batch stacks */
     S1LutCatalogEntry catalog[LUT_MAX_CATALOG];
 } S1LutHeapMem;
 
@@ -86,11 +87,6 @@ static volatile uint32_t s_reconfig_busy       = 0u;
 static volatile uint32_t s_batch_busy          = 0u;
 static volatile uint32_t s_deferred_uitsk_sync = 0u;
 static char            s_batch_msg[96];
-#ifndef S1_HOST_TEST
-static int32_t         s_batch_tid       = 0;
-static const volatile uint32_t *s_batch_tcb = 0;
-static uint32_t        s_batch_aff       = 0u;
-#endif
 
 static S1LvAvioState   s_lv;
 static s1_lv_style_fn  s_next_style_gate = 0;
@@ -123,6 +119,7 @@ static int32_t         s_enabled       = 0; /* Master LUT switch (forces LV + SO
 static int32_t         s_work_mode     = LUT_WORK_FREE;
 static int32_t         s_style_link    = 1; /* Photo Style linkage switch */
 static int32_t         s_dither        = 1; /* 4x4 Bayer ordered dithering */
+static int32_t         s_bake_prec     = 0; /* 0 = 17^3 Fast (L1-hot, default), 1 = 33^3 Fine (previews still 17^3) */
 
 /* Free LUT mode state (all persisted in s_kv) */
 static int32_t         s_free_l1_idx   = 0;   /* 0=OFF, 1..s_cat_cnt */
@@ -150,6 +147,11 @@ static int32_t         s_flt_str2      = 50;
 static const char *const k_work_mode_opts[2] = {
     "自由 LUT|Free LUT",
     "预设组|Presets"
+};
+
+static const char *const k_prec_opts[2] = {
+    "17^3 高速|17^3 Fast",
+    "33^3 精细|33^3 Fine"
 };
 
 /* Forward declarations */
@@ -571,8 +573,16 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         dmode = (pass->photo_style_raw == 0x0Au || pass->photo_style_raw == 0x24u)
                 ? S1_LUT_DITHER_STRONG : S1_LUT_DITHER_STD;
     }
-    s1_lut_bake_pass(&s_smp, s_api, pass, (uint8_t)s_comp_grid, s_comp_is_mono,
-                     dmode, s_mem->y17_hot, s_mem->comp_ycbcr);
+    uint8_t         bake_grid = (uint8_t)s_comp_grid;
+    const uint32_t *bake_lut  = s_mem->comp_ycbcr;
+    /* Scheme 3: Even in 33^3 Fine mode, bake RW2 (1920x1280) & MPF (1620x1080) preview
+     * passes (w < 2560) using the L1-hot 17^3 sub-grid (0 perceptible loss, faster write-out!). */
+    if (bake_grid == 33u && pass->w < 2560u) {
+        bake_grid = 17u;
+        bake_lut  = s_mem->comp_ycbcr17;
+    }
+    s1_lut_bake_pass(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
+                     dmode, s_mem->y17_hot, bake_lut, s_mem->bounce);
     if (!pass->is_est)
         s_baked_shots++;
 }
@@ -648,10 +658,11 @@ static void lut_apply_all(int allow_style_switch) {
     /* Compose into INACTIVE ping-pong 0xBEEF buffer so live AVIO DMA never sees torn data */
     uint8_t next_idx = (uint8_t)(s_beef_idx ^ 1u);
     uint16_t *next_beef = s_beef_buf[next_idx];
-    s_comp_grid = s1_lut_compose_dual(
+    s_comp_grid = s1_lut_compose_dual_ex(
         p1, s_lut1_grid, s1,
         p2, s_lut2_grid, s2,
-        s_mem->comp_ycbcr, s_mem->y17_hot,
+        s_bake_prec ? 33u : 17u,
+        s_mem->comp_ycbcr, s_mem->comp_ycbcr17, s_mem->y17_hot,
         next_beef, &s_comp_is_mono
     );
 
@@ -705,6 +716,7 @@ static void lut_save_kv(int do_flush) {
     (void)s_api->kv_set_i32(s_kv, "mode",  s_work_mode);
     (void)s_api->kv_set_i32(s_kv, "slink", s_style_link ? 1 : 0);
     (void)s_api->kv_set_i32(s_kv, "dith",  s_dither ? 1 : 0);
+    (void)s_api->kv_set_i32(s_kv, "prec",  s_bake_prec ? 1 : 0);
 
     (void)s_api->kv_set_str(s_kv, "f_l1",  s_free_l1_name);
     (void)s_api->kv_set_i32(s_kv, "f_s1",  s_free_str1);
@@ -730,6 +742,7 @@ static void lut_load_kv(void) {
     if (s_api->kv_get_i32(s_kv, "mode", &v) == S1_KV_OK)  s_work_mode  = (v == LUT_WORK_PRESET) ? LUT_WORK_PRESET : LUT_WORK_FREE;
     if (s_api->kv_get_i32(s_kv, "slink", &v) == S1_KV_OK) s_style_link = v ? 1 : 0;
     if (s_api->kv_get_i32(s_kv, "dith", &v) == S1_KV_OK)  s_dither     = v ? 1 : 0;
+    if (s_api->kv_get_i32(s_kv, "prec", &v) == S1_KV_OK)  s_bake_prec  = v ? 1 : 0;
 
     if (s_api->kv_get_str(s_kv, "f_l1", s_free_l1_name, sizeof(s_free_l1_name), 0) != S1_KV_OK)
         s_free_l1_name[0] = '\0';
@@ -850,6 +863,27 @@ static void on_dither_chg(int32_t v) {
     if (s_api && s_api->photo_bump_cfg_gen)
         s_api->photo_bump_cfg_gen();
     lut_save_kv(0);
+}
+
+static void on_prec_chg(int32_t v) {
+    s_bake_prec = v ? 1 : 0;
+    lut_apply_all(0);
+    lut_save_kv(1);
+    if (s_api && s_api->ui_show_toast) {
+        if (!s_bake_prec) {
+            s_api->ui_show_toast(
+                "已切至 17^3 高速 (无需重建缓存)|17^3 Fast (No rebuild needed)",
+                S1_UI_TOAST_OK);
+        } else if (s_comp_ready && s_comp_grid == 17u) {
+            s_api->ui_show_toast(
+                "33^3 精细 (当前LUT原生为17^3)|33^3 Fine (LUT is native 17^3)",
+                S1_UI_TOAST_INFO);
+        } else {
+            s_api->ui_show_toast(
+                "已切至 33^3 精细 (无需重建缓存)|33^3 Fine (No rebuild needed)",
+                S1_UI_TOAST_OK);
+        }
+    }
 }
 
 static void on_free_l1_chg(int32_t idx) {
@@ -1061,8 +1095,6 @@ static int act_delete_preset(void *ctx) {
     return 0;
 }
 
-#define S1_BATCH_WORKER_PRI 212u /* Unused band 210..213: below all camera/UI/SD tasks, above SMP(213) & Idle(217..219) */
-
 static int on_batch_key_hook(const S1KeyEventInfo *ev, void *ctx) {
     (void)ev; (void)ctx;
     if (s_batch_busy)
@@ -1119,10 +1151,11 @@ static void lut_prepare_active_from_worker(void) {
 
     uint8_t next_idx = (uint8_t)(s_beef_idx ^ 1u);
     uint16_t *next_beef = s_beef_buf[next_idx];
-    s_comp_grid = s1_lut_compose_dual(
+    s_comp_grid = s1_lut_compose_dual_ex(
         p1, s_lut1_grid, s1,
         p2, s_lut2_grid, s2,
-        s_mem->comp_ycbcr, s_mem->y17_hot,
+        s_bake_prec ? 33u : 17u,
+        s_mem->comp_ycbcr, s_mem->comp_ycbcr17, s_mem->y17_hot,
         next_beef, &s_comp_is_mono
     );
 
@@ -1287,76 +1320,16 @@ static int lut_batch_worker_body(int is_async) {
 }
 
 #ifndef S1_HOST_TEST
-static void lut_batch_worker_entry(uint32_t arg) {
-    (void)arg;
+static void lut_batch_aux_entry(void *ctx) {
+    (void)ctx;
     (void)lut_batch_worker_body(1);
 }
 
-/* Spawn batch cache builder on a dedicated background uITRON task (pri 212) so uiTSK
- * returns immediately and PB1 eglSwapBuffers repaints the live Progress Bar Modal! */
+/* Reuse dormant SMP worker 0 (TID 297, 8 KiB stack) for async batch cache generation so
+ * we NEVER consume DC-S1's 3rd free TID -> photo baking ALWAYS gets full 3-Core SMP (3C)! */
 static int lut_batch_launch_async(void) {
     if (!s_mem) return 0;
-    uint32_t cur_core = s1_smp_read_mpidr() & 3u;
-    if (!s1_smp_rtos_is_live(cur_core))
-        return 0;
-
-    uint32_t max_tid = *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_MAX_TID;
-    void *const volatile *tcb_tbl = (void *const volatile *)(uintptr_t)S1_VA_RTOS_TCB_TBL;
-    s1_rtos_cre_tsk_fn fn_cre = (s1_rtos_cre_tsk_fn)(uintptr_t)(S1_FW_RTOS_CRE_TSK | 1u);
-    s1_rtos_set_aff_fn fn_aff = (s1_rtos_set_aff_fn)(uintptr_t)(S1_FW_RTOS_SET_AFF | 1u);
-    s1_rtos_sta_tsk_fn fn_sta = (s1_rtos_sta_tsk_fn)(uintptr_t)(S1_FW_RTOS_STA_TSK | 1u);
-
-    uint32_t my_entry = (uint32_t)(uintptr_t)&lut_batch_worker_entry;
-    uint32_t my_stk   = (uint32_t)(uintptr_t)&s_mem->batch_stk[0];
-    uint32_t my_stksz = (uint32_t)sizeof(s_mem->batch_stk);
-
-    if (s_batch_tid == 0) {
-        uint32_t free_tids = 0u;
-        int32_t free_cand = 0;
-        for (int32_t tid = (int32_t)max_tid; tid >= 16; --tid) {
-            uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[tid - 1];
-            if (tva == 0u) {
-                free_tids++;
-                if (free_cand == 0) free_cand = tid;
-                continue;
-            }
-            if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u))
-                continue;
-            const volatile uint32_t *tcb = (const volatile uint32_t *)(uintptr_t)tva;
-            if (tcb[0xD8u / 4u] == my_entry && tcb[0x0Cu / 4u] == my_stk && tcb[0x14u / 4u] == my_stksz) {
-                if (!s1_smp_tcb_is_dormant(tcb, 1)) return 0;
-                s_batch_tid = tid;
-                s_batch_tcb = tcb;
-                break;
-            }
-        }
-        if (s_batch_tid == 0) {
-            if (free_tids < 2u || free_cand == 0) return 0;
-            S1RtosCtsk ct;
-            ct.tskatr  = 0u;
-            ct.exinf   = 0u;
-            ct.task    = (void *)(uintptr_t)my_entry;
-            ct.itskpri = S1_BATCH_WORKER_PRI;
-            ct.stksz   = my_stksz;
-            ct.stk     = (void *)(uintptr_t)my_stk;
-            if (fn_cre(free_cand, &ct) != 0) return 0;
-            uint32_t tva = (uint32_t)(uintptr_t)tcb_tbl[free_cand - 1];
-            if (tva < 0x00130000u || tva >= 0x16100000u || (tva & 3u)) return 0;
-            s_batch_tid = free_cand;
-            s_batch_tcb = (const volatile uint32_t *)(uintptr_t)tva;
-        }
-    }
-
-    if (!s1_smp_tcb_is_dormant(s_batch_tcb, 1))
-        return 0;
-    const volatile uint32_t *cur_ptr = (const volatile uint32_t *)(uintptr_t)S1_VA_TX_CUR_PTR;
-    uint32_t sib = (cur_core + 1u) % 3u;
-    if (cur_ptr[sib] >= 0x00130000u && cur_ptr[sib] < 0x16100000u) {
-        uint32_t want_aff = 1u << sib;
-        if (s_batch_aff != want_aff && fn_aff(s_batch_tid, want_aff) == 0)
-            s_batch_aff = want_aff;
-    }
-    return (fn_sta(s_batch_tid, 1u) == 0) ? 1 : 0;
+    return s1_smp_pool_launch_aux(&s_smp, s_api, lut_batch_aux_entry, 0);
 }
 #endif
 
@@ -1554,6 +1527,7 @@ enum {
     MI_PR_DEL,
     MI_STYLE_LINK,
     MI_DITHER,
+    MI_PREC,
     MI_RESCAN,
     MI_BUILD_CACHE,
     MI_STATUS,
@@ -1625,6 +1599,11 @@ static S1UiItem s_main_items[MI_COUNT] = {
         .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
         .label = "Bayer 防断层|Bayer Dither",
         .u.toggle = { &s_dither, on_dither_chg }
+    },
+    [MI_PREC] = {
+        .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
+        .label = "直出精度|Bake Precision",
+        .u.enm = { &s_bake_prec, k_prec_opts, 2u, on_prec_chg }
     },
     [MI_RESCAN] = {
         .type = S1_UI_ACTION, .flags = 0u, .persist_id = 0u,

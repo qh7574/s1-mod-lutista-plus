@@ -30,7 +30,9 @@
 #include "s1_fw_syms.h"
 
 #define S1_SMP_BG_WORKER_PRI    213u /* 100% unused band 210..213, strictly above WFI Idle (217/218/219)! */
+#define S1_SMP_COOP_YIELD_MS    12u  /* Main-core cooperative 1ms yield cadence (< 16.6ms 60fps LV!) */
 #define S1_SMP_JOIN_TIMEOUT_MS  5000u
+#define S1_SMP_AUX_SENTINEL     0xAAu
 
 typedef struct {
     uint32_t tskatr;
@@ -46,6 +48,7 @@ typedef int32_t (*s1_rtos_set_aff_fn)(int32_t tid, uint32_t core_mask);
 typedef int32_t (*s1_rtos_sta_tsk_fn)(int32_t tid, uint32_t stacd);
 
 typedef void (*s1_smp_chunk_fn)(void *user_ctx, uint32_t u0, uint32_t u1, uint32_t worker_idx);
+typedef void (*s1_smp_aux_fn)(void *aux_ctx);
 
 struct S1SmpPool;
 typedef struct {
@@ -63,6 +66,9 @@ typedef struct S1SmpPool {
     const volatile uint32_t *w_tcb[2];
     uint32_t        w_aff[2];
     S1SmpWorkerCtx  w_ctx[2];
+    S1SmpWorkerCtx  aux_wctx;
+    s1_smp_aux_fn   aux_fn;
+    void           *aux_ctx;
 
     s1_smp_chunk_fn   job_fn;
     void             *job_ctx;
@@ -87,6 +93,8 @@ static inline void s1_smp_pool_init(S1SmpPool *pool, void *stacks_2x, uint32_t s
     pool->w_ctx[0].idx  = 0u;
     pool->w_ctx[1].pool = pool;
     pool->w_ctx[1].idx  = 1u;
+    pool->aux_wctx.pool = pool;
+    pool->aux_wctx.idx  = S1_SMP_AUX_SENTINEL;
 }
 
 #ifndef S1_HOST_TEST
@@ -94,6 +102,10 @@ static inline uint32_t s1_smp_read_mpidr(void) {
     uint32_t m = 0u;
     __asm__ volatile("mrc p15, 0, %0, c0, c0, 5" : "=r"(m));
     return m;
+}
+
+static inline uint32_t s1_smp_tick_ms(void) {
+    return *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_TICK_MS;
 }
 
 static inline int s1_smp_rtos_is_live(uint32_t cur_core) {
@@ -132,8 +144,18 @@ static void s1_smp_worker_entry(uint32_t arg) {
     if (!arg) return;
     S1SmpWorkerCtx *wctx = (S1SmpWorkerCtx *)(uintptr_t)arg;
     S1SmpPool *pool = wctx->pool;
-    uint32_t idx = (wctx->idx > 1u) ? 0u : wctx->idx;
     if (!pool) return;
+
+    if (wctx->idx == S1_SMP_AUX_SENTINEL) {
+        __asm__ volatile("dmb sy" ::: "memory");
+        s1_smp_aux_fn afn = pool->aux_fn;
+        void *actx = pool->aux_ctx;
+        if (afn) afn(actx);
+        __asm__ volatile("dsb sy" ::: "memory");
+        return;
+    }
+
+    uint32_t idx = (wctx->idx > 1u) ? 0u : wctx->idx;
 
     uint32_t bit = 1u << idx;
     __sync_fetch_and_or(&pool->active_mask, bit);
@@ -275,6 +297,35 @@ static inline void s1_smp_ensure_init(S1SmpPool *pool, uint32_t cur_core) {
     pool->workers = (uint8_t)created;
     pool->state   = (created > 0u) ? 1u : 2u;
 }
+
+/* Reuse dormant worker 0 (TID 297) for mutually-exclusive async menu jobs (e.g. batch LUT cache),
+ * avoiding burning a 3rd TID out of DC-S1's 3 free TIDs (max_tid=297 vs 294 static tasks) so
+ * photo baking ALWAYS gets full 3-Core SMP (TID 297 + TID 296, preserving TID 295 as spare)! */
+static inline int s1_smp_pool_launch_aux(S1SmpPool *pool, const S1SdkApi *api,
+                                         s1_smp_aux_fn fn, void *ctx) {
+    if (!pool || !fn) return 0;
+    uint32_t cur_core = s1_smp_read_mpidr() & 3u;
+    s1_smp_ensure_init(pool, cur_core);
+    if (pool->state != 1u || pool->workers == 0u)
+        return 0;
+
+    /* Briefly wait if worker 0 is finishing a preceding job */
+    for (uint32_t w = 0u; w < 500u; ++w) {
+        if (s1_smp_tcb_is_dormant(pool->w_tcb[0], 1))
+            break;
+        if (api && api->yield_ms) api->yield_ms(1u);
+        else __asm__ volatile("yield" ::: "memory");
+    }
+    if (!s1_smp_tcb_is_dormant(pool->w_tcb[0], 1))
+        return 0;
+
+    pool->aux_fn  = fn;
+    pool->aux_ctx = ctx;
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    s1_rtos_sta_tsk_fn fn_sta = (s1_rtos_sta_tsk_fn)(uintptr_t)(S1_FW_RTOS_STA_TSK | 1u);
+    return (fn_sta(pool->w_tid[0], (uint32_t)(uintptr_t)&pool->aux_wctx) == 0) ? 1 : 0;
+}
 #endif
 
 static inline void s1_smp_pool_run(S1SmpPool *pool, const S1SdkApi *api,
@@ -292,22 +343,45 @@ static inline void s1_smp_pool_run(S1SmpPool *pool, const S1SdkApi *api,
         fn(user_ctx, u0, u1, 0u);
     }
 #else
+    uint32_t cur_core = s1_smp_read_mpidr() & 3u;
+    int      can_yield = (api && api->yield_ms && s1_smp_rtos_is_live(cur_core));
+
     if (!pool || total_units < min_units_for_smp) {
+        uint32_t last_ms = can_yield ? s1_smp_tick_ms() : 0u;
+        uint32_t ch_cnt  = 0u;
         for (uint32_t u0 = 0u; u0 < total_units; u0 += chunk_units) {
             uint32_t u1 = u0 + chunk_units;
             if (u1 > total_units) u1 = total_units;
             fn(user_ctx, u0, u1, 0u);
+            if (can_yield) {
+                uint32_t now = s1_smp_tick_ms();
+                if ((uint32_t)(now - last_ms) >= S1_SMP_COOP_YIELD_MS || ++ch_cnt >= 16u) {
+                    api->yield_ms(1u);
+                    last_ms = s1_smp_tick_ms();
+                    ch_cnt = 0u;
+                }
+            }
         }
         return;
     }
 
-    uint32_t cur_core = s1_smp_read_mpidr() & 3u;
     s1_smp_ensure_init(pool, cur_core);
     if (pool->state != 1u || pool->workers == 0u) {
+        /* 1-core fallback: still yield every 12ms so high-pri CDU never starves Core-0 Live View! */
+        uint32_t last_ms = can_yield ? s1_smp_tick_ms() : 0u;
+        uint32_t ch_cnt  = 0u;
         for (uint32_t u0 = 0u; u0 < total_units; u0 += chunk_units) {
             uint32_t u1 = u0 + chunk_units;
             if (u1 > total_units) u1 = total_units;
             fn(user_ctx, u0, u1, 0u);
+            if (can_yield) {
+                uint32_t now = s1_smp_tick_ms();
+                if ((uint32_t)(now - last_ms) >= S1_SMP_COOP_YIELD_MS || ++ch_cnt >= 16u) {
+                    api->yield_ms(1u);
+                    last_ms = s1_smp_tick_ms();
+                    ch_cnt = 0u;
+                }
+            }
         }
         return;
     }
@@ -330,17 +404,23 @@ static inline void s1_smp_pool_run(S1SmpPool *pool, const S1SdkApi *api,
         }
     }
 
-    uint32_t strips_since_yield = 0u;
+    /* Main CDU core (pri 33/35) steals chunks in parallel with 12ms cooperative yield so
+     * 60fps Live View / AVIO / UI on Core 0 stay smooth while Core 1 & Core 2 keep baking! */
+    uint32_t last_ms = can_yield ? s1_smp_tick_ms() : 0u;
+    uint32_t ch_cnt  = 0u;
     for (;;) {
         uint32_t u0 = __sync_fetch_and_add(&pool->next_unit, chunk_units);
         if (u0 >= total_units) break;
         uint32_t u1 = u0 + chunk_units;
         if (u1 > total_units) u1 = total_units;
         fn(user_ctx, u0, u1, 0u);
-        uint32_t yield_lim = (cur_core == 0u) ? 8u : 16u;
-        if ((++strips_since_yield >= yield_lim) && api && api->yield_ms) {
-            api->yield_ms(1u);
-            strips_since_yield = 0u;
+        if (can_yield) {
+            uint32_t now = s1_smp_tick_ms();
+            if ((uint32_t)(now - last_ms) >= S1_SMP_COOP_YIELD_MS || ++ch_cnt >= 16u) {
+                api->yield_ms(1u);
+                last_ms = s1_smp_tick_ms();
+                ch_cnt = 0u;
+            }
         }
     }
 
