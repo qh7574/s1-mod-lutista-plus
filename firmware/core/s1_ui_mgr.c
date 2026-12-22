@@ -694,7 +694,9 @@ static void trigger_item(const S1UiItem *it) {
         adjust_item(it, 1, 0);
     } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
         if (s_ui.mode == S1_UI_MODE_FLOAT) {
-            adjust_item(it, 1, 0);
+            /* In Float mode, picker already live-previews on scroll; SET confirms & returns to Row 1 */
+            s_float_row2_focus = 0u;
+            s_ui.dirty = 1u;
         } else {
             uint16_t pcnt = s1_ui_picker_count(it);
             if (pcnt > 0u) {
@@ -803,7 +805,16 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
                 s_float_row2_focus = 0u;
                 s_ui.dirty = 1u;
             } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
-                trigger_item(focused);
+                if (focused && (focused->type == S1_UI_TOGGLE ||
+                                (focused->type == S1_UI_ENUM && focused->u.enm.count <= 2u) ||
+                                focused->type == S1_UI_ACTION)) {
+                    trigger_item(focused);
+                } else {
+                    /* PICKER / INT / multi-option ENUM already apply live on scroll:
+                     * SET confirms current choice and returns focus to Row 1 Tab bar! */
+                    s_float_row2_focus = 0u;
+                    s_ui.dirty = 1u;
+                }
             }
         }
         if (s_ui.dirty) s1_ui_invalidate();

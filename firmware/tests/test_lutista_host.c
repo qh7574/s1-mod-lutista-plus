@@ -677,15 +677,33 @@ static void test_control_wheel_scrolling(void) {
     wpkt[0] = wpkt[1] = 0x08000000u; /* CW (RIGHT) on Row 1 -> tab 1 (PICKER) & zero leak! */
     s1_key_process_packet(wpkt, 748u, S1_KEY_SCOPE_LIVEVIEW);
     assert(s1_ui_get_active_cursor() == 1u && g_lut_preset == 0 && wpkt[0] == 0u && wpkt[1] == 0u);
-    send_press(0x04000000u, 0u, 749u, S1_KEY_SCOPE_LIVEVIEW); /* CCW (LEFT) on Row 1 -> tab 0 */
+    send_press(0x04000000u, 0u, 749u, S1_KEY_SCOPE_LIVEVIEW); /* CCW (LEFT) on Row 1 -> tab 0 (TOGGLE) */
     assert(s1_ui_get_active_cursor() == 0u);
-    send_press(0x08000000u, 0u, 750u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) on Row 1 -> tab 1 */
-    send_press(0x00000008u, 0u, 751u, S1_KEY_SCOPE_LIVEVIEW); /* DOWN -> focus Row 2 */
+    /* Float Row 2 SET on TOGGLE: flips ON/OFF intuitively and stays on Row 2 */
+    send_press(0x00000010u, 0u, 750u, S1_KEY_SCOPE_LIVEVIEW); /* SET -> enter Row 2 */
+    assert(s1_ui_is_float_row2_focused() == 1 && g_lut_en == 1);
+    send_press(0x00000010u, 0u, 751u, S1_KEY_SCOPE_LIVEVIEW); /* SET on TOGGLE -> flips 1 -> 0 */
+    assert(s1_ui_is_float_row2_focused() == 1 && g_lut_en == 0);
+    send_press(0x00000010u, 0u, 752u, S1_KEY_SCOPE_LIVEVIEW); /* SET on TOGGLE -> flips 0 -> 1 */
+    assert(s1_ui_is_float_row2_focused() == 1 && g_lut_en == 1);
+    send_press(0x00000004u, 0u, 753u, S1_KEY_SCOPE_LIVEVIEW); /* UP -> back to Row 1 */
+    assert(s1_ui_is_float_row2_focused() == 0);
+    /* Float Row 2 SET on PICKER: confirms selected LUT (does NOT advance!) and returns to Row 1 */
+    send_press(0x08000000u, 0u, 754u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) on Row 1 -> tab 1 (PICKER) */
+    send_press(0x00000010u, 0u, 755u, S1_KEY_SCOPE_LIVEVIEW); /* SET -> enter Row 2 */
     assert(s1_ui_is_float_row2_focused() == 1);
-    send_press(0x08000000u, 0u, 752u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) on Row 2 -> KODAK (1) */
+    send_press(0x08000000u, 0u, 756u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) on Row 2 -> KODAK (1) */
     assert(g_lut_preset == 1);
-    send_press(0x04000000u, 0u, 754u, S1_KEY_SCOPE_LIVEVIEW); /* CCW (LEFT) on Row 2 -> V-LOG (0) */
-    assert(g_lut_preset == 0);
+    send_press(0x00000010u, 0u, 757u, S1_KEY_SCOPE_LIVEVIEW); /* SET on PICKER -> confirms KODAK (1) & returns Row 1! */
+    assert(g_lut_preset == 1 && s1_ui_is_float_row2_focused() == 0);
+    /* Float Row 2 SET on INT slider: confirms value and returns to Row 1 */
+    send_press(0x08000000u, 0u, 758u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) on Row 1 -> tab 2 (INT) */
+    send_press(0x00000010u, 0u, 759u, S1_KEY_SCOPE_LIVEVIEW); /* SET -> enter Row 2 */
+    assert(s1_ui_get_active_cursor() == 2u && s1_ui_is_float_row2_focused() == 1 && g_lut_str == 50);
+    send_press(0x08000000u, 0u, 760u, S1_KEY_SCOPE_LIVEVIEW); /* CW (RIGHT) -> 55 */
+    assert(g_lut_str == 55);
+    send_press(0x00000010u, 0u, 761u, S1_KEY_SCOPE_LIVEVIEW); /* SET on INT -> confirms 55 & returns Row 1! */
+    assert(g_lut_str == 55 && s1_ui_is_float_row2_focused() == 0);
     s1_ui_close();
     printf("[PASS] test_control_wheel_scrolling\n");
 }

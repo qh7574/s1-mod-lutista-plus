@@ -805,10 +805,15 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
     draw_text(surf_h, mx + (hi ? 440 : 320), fy + (hdr_h - (int32_t)f_sub) / 2,
               f_sub, r2_foc ? COL_CYAN : COL_ORANGE, r2_foc ? "VAL" : "TAB");
     int32_t close_w = hi ? 78 : 56;
+    int r2_is_toggle = (act->type == S1_UI_TOGGLE ||
+                        (act->type == S1_UI_ENUM && act->u.enm.count <= 2u) ||
+                        act->type == S1_UI_ACTION);
+    const char *flt_hint =
+        !r2_foc      ? "左右:切项  下/SET:调值  BACK:退|L/R:Tab  DN/SET:Val  BACK:Exit"
+        : r2_is_toggle ? "左右/SET:切  上:回顶栏  BACK:退|L/R/SET:Set  UP:Tab  BACK:Exit"
+                       : "左右:调值  上/SET:回顶栏  BACK:退|L/R:Val  UP/SET:Tab  BACK:Exit";
     draw_text(surf_h, mx + (hi ? 545 : 395), fy + (hdr_h - (int32_t)f_sub) / 2,
-              f_sub, COL_TEXT_MUTED,
-              r2_foc ? "左右:调值  上:回顶栏  BACK:退|L/R:Val  UP:Tab  BACK:Exit"
-                     : "左右:切项  下/SET:调值  BACK:退|L/R:Tab  DN/SET:Val  BACK:Exit");
+              f_sub, COL_TEXT_MUTED, flt_hint);
     draw_rect(surf_h, mx + fw - close_w, fy + 4, close_w - 6, hdr_h - 8, COL_BG_HDR, VG_FILL_PATH);
     draw_rect(surf_h, mx + fw - close_w, fy + 4, close_w - 6, hdr_h - 8, COL_BORDER, VG_STROKE_PATH);
     draw_text_center(surf_h, mx + fw - close_w / 2 - 3, fy + hdr_h / 2, f_sub, COL_TEXT_DIM, "X");
