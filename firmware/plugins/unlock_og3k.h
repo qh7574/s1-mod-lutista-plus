@@ -546,7 +546,42 @@ static __attribute__((naked, noinline)) void og3k_stub_disp_c4k(void) {
     );
 }
 
-/* 17. hook_vcl_c4k @ 0x01699348 (07_postboot3 ARM32 StcRcpManager::getResolution C4K epilogue):
+/* 17. hook_lv_aspect @ 0x003BE0DA -> 0x003BE0DE (replaces 4B stmdb sp!, {r4, r5, r6, r7, r8, lr}):
+ *     Exact S1 counterpart of S5 0x0679FA9A: overrides LiveView/EVF aspect 16:9 (0x00090010)
+ *     or C4K 256:135 (0x00870100) -> 3:2 Open Gate (0x00020003) when 3K OG is active in LV! */
+static __attribute__((naked, noinline)) void og3k_stub_lv_aspect(void) {
+    __asm__ volatile(
+        ".syntax unified\n\t"
+        "stmdb sp!, {r4, r5, r6, r7, r8, lr}\n\t"
+        "ldr   r3, 2f\n\t"          /* 0x00090010 (16:9) */
+        "cmp   r1, r3\n\t"
+        "beq   1f\n\t"
+        "ldr   r3, 3f\n\t"          /* 0x00870100 (256:135 C4K) */
+        "cmp   r1, r3\n\t"
+        "bne   9f\n\t"
+        "1:\n\t"
+        "ldr   r3, 4f\n\t"          /* 0x026D1C64: S1_RAM_LV_DISP_MODE (2 == Playback/AutoRev) */
+        "ldrb  r3, [r3]\n\t"
+        "cmp   r3, #2\n\t"
+        "beq   9f\n\t"
+        "push  {r0, r1, r2}\n\t"
+        "bl    og3k_eff_qid\n\t"
+        "mov   r3, r0\n\t"
+        "pop   {r0, r1, r2}\n\t"
+        "cbz   r3, 9f\n\t"
+        "ldr   r1, 5f\n\t"          /* 0x00020003 (3:2 Open Gate) */
+        "9:\n\t"
+        ".balign 4\n\t"
+        "ldr.w pc, [pc, #0]\n\t"
+        ".word 0x003BE0DF\n\t"
+        "2: .word 0x00090010\n\t"
+        "3: .word 0x00870100\n\t"
+        "4: .word 0x026D1C64\n\t"
+        "5: .word 0x00020003\n\t"
+    );
+}
+
+/* 18. hook_vcl_c4k @ 0x01699348 (07_postboot3 ARM32 StcRcpManager::getResolution C4K epilogue):
  *     Replaces `mov r3, #4096; str r3, [r5]; mov r3, #2160; str r3, [r4]; pop {r4,r5,r6,pc}`.
  *     Pure ARM32 (zero BLX, zero stack, zero FPU!): when 3K Open Gate QID (0xD8/0xD9) is active
  *     in MOV/HDMI-RAW mode, returns 2880x1920 so VCL YUV input buffer & DMA stride match ENC/TILE! */
@@ -618,6 +653,7 @@ static void og3k_stub_s4_h(void)     {}
 static void og3k_stub_s4_c4k_w(void) {}
 static void og3k_stub_sel_c4k(void)  {}
 static void og3k_stub_disp_c4k(void) {}
+static void og3k_stub_lv_aspect(void) {}
 #endif
 
 static const Og3kDetour k_og3k_detours[] = {
@@ -637,6 +673,7 @@ static const Og3kDetour k_og3k_detours[] = {
     { 0x0032C198u, 0xF241u, 0x0000u, (void *)og3k_stub_s4_c4k_w },
     { 0x003531FEu, 0xF241u, 0x0400u, (void *)og3k_stub_sel_c4k  },
     { 0x00385B86u, 0xF241u, 0x0200u, (void *)og3k_stub_disp_c4k },
+    { 0x003BE0DAu, 0xE92Du, 0x41F0u, (void *)og3k_stub_lv_aspect },
 };
 
 #define OG3K_DETOUR_COUNT ((uint32_t)(sizeof(k_og3k_detours) / sizeof(k_og3k_detours[0])))
@@ -823,14 +860,12 @@ static void og3k_sync_pb1_t4(uint8_t mask) {
         s_og3k_pb1_ok = 0u;
         return;
     }
-    static const char k_60_stk[]  = "4096x2160,60p,420/10bit";
-    static const char k_60_new[]  = "2880x1920,60p,420/10bit";
-    static const char k_50_stk[]  = "4096x2160,50p,420/10bit";
-    static const char k_50_new[]  = "2880x1920,50p,420/10bit";
-    static const char k_d60_stk[] = "4096x2160,60p";
-    static const char k_d60_new[] = "2880x1920,60p";
-    static const char k_d50_stk[] = "4096x2160,50p";
-    static const char k_d50_new[] = "2880x1920,50p";
+    /* Only swap the dedicated 10-bit list strings (0x011BB29C / 0x011BB35A); leave the
+     * shared "4096x2160,60p/50p" detail header untouched so stock 8-bit C4K stays accurate! */
+    static const char k_60_stk[] = "4096x2160,60p,420/10bit";
+    static const char k_60_new[] = "2880x1920,60p,420/10bit";
+    static const char k_50_stk[] = "4096x2160,50p,420/10bit";
+    static const char k_50_new[] = "2880x1920,50p,420/10bit";
 
     int ok60 = og3k_t4_matches(S1_OG3K_PB1_T4_60P_VA, k_60_stk, k_60_new);
     int ok50 = og3k_t4_matches(S1_OG3K_PB1_T4_50P_VA, k_50_stk, k_50_new);
@@ -839,10 +874,8 @@ static void og3k_sync_pb1_t4(uint8_t mask) {
 
     int on60 = (mask & OG3K_BIT_60) != 0u;
     int on50 = (mask & OG3K_BIT_50) != 0u;
-    og3k_t4_write(S1_OG3K_PB1_T4_60P_VA,  k_60_stk,  k_60_new,  on60);
-    og3k_t4_write(S1_OG3K_PB1_T4_50P_VA,  k_50_stk,  k_50_new,  on50);
-    og3k_t4_write(S1_OG3K_PB1_DTL_60P_VA, k_d60_stk, k_d60_new, on60);
-    og3k_t4_write(S1_OG3K_PB1_DTL_50P_VA, k_d50_stk, k_d50_new, on50);
+    og3k_t4_write(S1_OG3K_PB1_T4_60P_VA, k_60_stk, k_60_new, on60);
+    og3k_t4_write(S1_OG3K_PB1_T4_50P_VA, k_50_stk, k_50_new, on50);
 }
 
 static uint8_t og3k_want_mask(void) {
@@ -962,8 +995,8 @@ static void on_vspec_og3k_chg(int32_t v) {
     s_og3k_applied_en = want;
     if (s_api && s_api->ui_show_toast) {
         s_api->ui_show_toast(
-            want ? "3K Open Gate 已开启 (复用 MOV C4K 60p/50p)|3K Open Gate ON (C4K 60p/50p)"
-                 : "3K Open Gate 已关闭 (已恢复原厂 C4K)|3K Open Gate OFF (Stock C4K)",
+            want ? "3K Open Gate 已开启（请选择 MOV C4K 10Bit 60p/50p）|3K Open Gate ON (Select MOV C4K 10bit 60p/50p)"
+                 : "3K Open Gate 已关闭（已恢复原厂 C4K）|3K Open Gate OFF (Stock C4K)",
             want ? S1_UI_TOAST_OK : S1_UI_TOAST_INFO);
     }
 }
