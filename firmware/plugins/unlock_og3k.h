@@ -31,7 +31,7 @@
 #define OG3K_BIT_50             0x04u /* PAL  QID 0x00D9 (C4K 50.00p -> 2880x1920 50.00p) */
 #define OG3K_BIT_ALL            (OG3K_BIT_60 | OG3K_BIT_50)
 
-#define OG3K_HEAL_PERIOD_MS     250u
+#define OG3K_HEAL_PERIOD_MS     100u
 
 typedef struct {
     uint32_t va;
@@ -54,6 +54,7 @@ static int32_t           s_og3k_applied_en  = 0;
 static volatile uint32_t s_og3k_mask __attribute__((used)) = 0u;
 static uint8_t           s_og3k_anchors_ok  = 0u;
 static uint8_t           s_og3k_active_mask = 0u;
+static uint8_t           s_og3k_tg50_active = 0u;
 static uint8_t           s_og3k_pb1_ok      = 0u;
 static uint8_t           s_og3k_pb3_ok      = 0u;
 static uint8_t           s_og3k_ever_touched = 0u;
@@ -86,13 +87,17 @@ static const Og3kPatchU32 k_og3k_60_u32[] = {
     { 0x007B1348u, 2160u,       1920u       }, /* TILE +0x16C: out core1 h */
 };
 
-/* PAL 50.00p (QID 0x00D9, fps_code=3): TG 0x00CE36A8 + TG_TBL 0x00CE8AD0 + ENC 0x007AC1A4 + TILE 0x007B135C (26 x u32) */
-static const Og3kPatchU32 k_og3k_50_u32[] = {
+/* Shared TG mode 0x07 (0x00CE36A8) + TG_TBL (0x00CE8AD0): dynamically switched 60p <-> 50p (5 x u32) */
+static const Og3kPatchU32 k_og3k_tg50_u32[] = {
     { 0x00CE37F8u, 60u,         50u         }, /* TG mode 0x07 +0x150: fps */
     { 0x00CE381Cu, 1287u,       1500u       }, /* TG mode 0x07 +0x174: vtotal/2 */
     { 0x00CE3940u, 0x020D020Du, 0x021C021Cu }, /* TG mode 0x07 +0x298: h/v blank */
     { 0x00CE3944u, 2574u,       3000u       }, /* TG mode 0x07 +0x29C: vtotal */
     { 0x00CE8AD0u, 5994u,       5000u       }, /* TG_TBL mode 0x07 fps_x100 */
+};
+
+/* PAL 50.00p (QID 0x00D9, fps_code=3): ENC 0x007AC1A4 + TILE 0x007B135C (21 x u32) */
+static const Og3kPatchU32 k_og3k_50_u32[] = {
     { 0x007AC1C4u, 4096u,       2880u       }, /* ENC +0x20: width */
     { 0x007AC1C8u, 2160u,       1920u       }, /* ENC +0x24: height */
     { 0x007AC1F8u, 67u,         60u         }, /* ENC +0x54: ctu_rows_0 */
@@ -676,9 +681,10 @@ static const Og3kDetour k_og3k_detours[] = {
     { 0x003BE0DAu, 0xE92Du, 0x41F0u, (void *)og3k_stub_lv_aspect },
 };
 
-#define OG3K_DETOUR_COUNT ((uint32_t)(sizeof(k_og3k_detours) / sizeof(k_og3k_detours[0])))
-#define OG3K_60_U32_COUNT ((uint32_t)(sizeof(k_og3k_60_u32)  / sizeof(k_og3k_60_u32[0])))
-#define OG3K_50_U32_COUNT ((uint32_t)(sizeof(k_og3k_50_u32)  / sizeof(k_og3k_50_u32[0])))
+#define OG3K_DETOUR_COUNT ((uint32_t)(sizeof(k_og3k_detours)  / sizeof(k_og3k_detours[0])))
+#define OG3K_60_U32_COUNT ((uint32_t)(sizeof(k_og3k_60_u32)   / sizeof(k_og3k_60_u32[0])))
+#define OG3K_50_U32_COUNT ((uint32_t)(sizeof(k_og3k_50_u32)   / sizeof(k_og3k_50_u32[0])))
+#define OG3K_TG50_U32_CNT ((uint32_t)(sizeof(k_og3k_tg50_u32) / sizeof(k_og3k_tg50_u32[0])))
 
 /* ========================= Low-Level B.W Encoding & Atomic Patchers ========================= */
 
@@ -749,6 +755,8 @@ static int og3k_verify_anchors(void) {
     if (!og3k_check_u32_tbl(k_og3k_60_u32, OG3K_60_U32_COUNT))
         return 0;
     if (!og3k_check_u32_tbl(k_og3k_50_u32, OG3K_50_U32_COUNT))
+        return 0;
+    if (!og3k_check_u32_tbl(k_og3k_tg50_u32, OG3K_TG50_U32_CNT))
         return 0;
 
     for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
@@ -880,7 +888,17 @@ static void og3k_sync_pb1_t4(uint8_t mask) {
 
 static uint8_t og3k_want_mask(void) {
     if (!s_og3k_en || !s_og3k_anchors_ok) return 0u;
-    return (hal_rd_u8(S1_RAM_PAL_FLAG) == 1u) ? (uint8_t)OG3K_BIT_50 : (uint8_t)OG3K_BIT_60;
+    /* Patch BOTH 60p (0x00D8) and 50p (0x00D9) simultaneously so Mixed-region DC-S1 bodies
+     * (where 60p & 50p coexist in the same MOV menu) work for both without switching region! */
+    return (uint8_t)OG3K_BIT_ALL;
+}
+
+static uint8_t og3k_want_tg50(void) {
+    if (!s_og3k_en || !s_og3k_anchors_ok) return 0u;
+    uint16_t qid = (uint16_t)(hal_rd_u16(S1_RAM_CUR_MOV_QID) & 0x7FFFu);
+    if (qid == 0x00D9u) return 1u;
+    if (qid == 0x00D8u) return 0u;
+    return (hal_rd_u8(S1_RAM_PAL_FLAG) == 1u) ? 1u : 0u;
 }
 
 static void og3k_heal_timer_cb(void *ctx);
@@ -904,9 +922,11 @@ static int og3k_sync_state(int force_stock, int bypass_idle_for_poweroff) {
         return VID_RC_BUSY;
 
     uint8_t want = force_stock ? 0u : og3k_want_mask();
+    uint8_t tg50 = force_stock ? 0u : og3k_want_tg50();
     if (want == 0u && !s_og3k_ever_touched) {
         s_og3k_mask        = 0u;
         s_og3k_active_mask = 0u;
+        s_og3k_tg50_active = 0u;
         og3k_update_heal_timer(0);
         return VID_RC_OK;
     }
@@ -917,8 +937,9 @@ static int og3k_sync_state(int force_stock, int bypass_idle_for_poweroff) {
     s_og3k_mask = (uint32_t)want;
     hal_dmb();
 
-    og3k_apply_u32_tbl(k_og3k_60_u32, OG3K_60_U32_COUNT, (want & OG3K_BIT_60) != 0u);
-    og3k_apply_u32_tbl(k_og3k_50_u32, OG3K_50_U32_COUNT, (want & OG3K_BIT_50) != 0u);
+    og3k_apply_u32_tbl(k_og3k_60_u32,   OG3K_60_U32_COUNT, (want & OG3K_BIT_60) != 0u);
+    og3k_apply_u32_tbl(k_og3k_50_u32,   OG3K_50_U32_COUNT, (want & OG3K_BIT_50) != 0u);
+    og3k_apply_u32_tbl(k_og3k_tg50_u32, OG3K_TG50_U32_CNT, tg50 != 0u);
 
     for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
         if (want != 0u) {
@@ -934,6 +955,7 @@ static int og3k_sync_state(int force_stock, int bypass_idle_for_poweroff) {
     og3k_sync_pb3_vcl((want != 0u) ? 1 : 0);
     og3k_sync_pb1_t4(want);
     s_og3k_active_mask = want;
+    s_og3k_tg50_active = tg50;
     hal_dmb();
 
     og3k_update_heal_timer((want != 0u && !force_stock) ? 1 : 0);
@@ -945,11 +967,12 @@ static void og3k_heal_timer_cb(void *ctx) {
     if (!s_og3k_en || !s_og3k_anchors_ok || !vid_recorder_strictly_idle())
         return;
 
-    /* Re-sync automatically if user switches NTSC <-> PAL while 3K Open Gate is ON */
-    uint8_t want = og3k_want_mask();
-    if (want != s_og3k_active_mask) {
-        (void)og3k_sync_state(0, 0);
-        return;
+    /* Dynamically flip shared TG mode 0x07 (60p <-> 50p) whenever active MOV QID changes! */
+    uint8_t tg50 = og3k_want_tg50();
+    if (tg50 != s_og3k_tg50_active) {
+        og3k_apply_u32_tbl(k_og3k_tg50_u32, OG3K_TG50_U32_CNT, tg50 != 0u);
+        s_og3k_tg50_active = tg50;
+        hal_dmb();
     }
 
     /* Self-heal PB3 ARM32 StcRcpManager::getResolution C4K detour if PB3 loads/reloads */
@@ -960,12 +983,9 @@ static void og3k_heal_timer_cb(void *ctx) {
 
     /* Self-heal PB1 UTF-16LE detail strings if PB1 reloads back to stock */
     if (hal_rd_u32(S1_DOMAIN_PB1_BASE) == S1_DOMAIN_PB1_MAGIC) {
-        int need_pb1 = 0;
-        if ((want & OG3K_BIT_60) && hal_rd_u16(S1_OG3K_PB1_T4_60P_VA) == (uint16_t)'4')
-            need_pb1 = 1;
-        if ((want & OG3K_BIT_50) && hal_rd_u16(S1_OG3K_PB1_T4_50P_VA) == (uint16_t)'4')
-            need_pb1 = 1;
-        if (need_pb1) og3k_sync_pb1_t4(want);
+        if (hal_rd_u16(S1_OG3K_PB1_T4_60P_VA) == (uint16_t)'4' ||
+            hal_rd_u16(S1_OG3K_PB1_T4_50P_VA) == (uint16_t)'4')
+            og3k_sync_pb1_t4(s_og3k_active_mask);
     }
 }
 
@@ -1007,6 +1027,7 @@ static void og3k_reset_defaults(void) {
     s_og3k_mask         = 0u;
     s_og3k_anchors_ok   = 0u;
     s_og3k_active_mask  = 0u;
+    s_og3k_tg50_active  = 0u;
     s_og3k_pb1_ok       = 0u;
     s_og3k_pb3_ok       = 0u;
     s_og3k_ever_touched = 0u;

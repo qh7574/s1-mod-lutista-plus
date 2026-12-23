@@ -78,6 +78,7 @@ static uint32_t g_pb3_data_ok    = S1_PB3_DATA_VMA_MAGIC;
 static uint32_t g_pb1_magic      = S1_DOMAIN_PB1_MAGIC;
 static uint32_t g_og3k_60_vals[OG3K_60_U32_COUNT];
 static uint32_t g_og3k_50_vals[OG3K_50_U32_COUNT];
+static uint32_t g_og3k_tg50_vals[OG3K_TG50_U32_CNT];
 static uint16_t g_og3k_detour_hw[OG3K_DETOUR_COUNT][2];
 static uint16_t g_og3k_pb1_60[28];
 static uint16_t g_og3k_pb1_50[28];
@@ -240,6 +241,7 @@ static uint8_t mock_rd_u8(uint32_t va) {
 }
 
 static uint16_t mock_rd_u16(uint32_t va) {
+    if (va == S1_RAM_CUR_MOV_QID) return g_cur_qid;
     for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
         if (va == k_og3k_detours[i].va)      return g_og3k_detour_hw[i][0];
         if (va == k_og3k_detours[i].va + 2u) return g_og3k_detour_hw[i][1];
@@ -333,6 +335,8 @@ static uint32_t mock_rd_u32(uint32_t va) {
         if (va == k_og3k_60_u32[i].va) return g_og3k_60_vals[i];
     for (uint32_t i = 0u; i < OG3K_50_U32_COUNT; ++i)
         if (va == k_og3k_50_u32[i].va) return g_og3k_50_vals[i];
+    for (uint32_t i = 0u; i < OG3K_TG50_U32_CNT; ++i)
+        if (va == k_og3k_tg50_u32[i].va) return g_og3k_tg50_vals[i];
     if (va == S1_DOMAIN_PB3_BASE)      return g_pb3_magic;
     if (va == S1_OG3K_PB3_VCL_C4K_VA)      return g_og3k_pb3_vcl_w0;
     if (va == S1_OG3K_PB3_VCL_C4K_VA + 8u) return g_og3k_pb3_vcl_w2;
@@ -377,6 +381,8 @@ static void mock_wr_u32(uint32_t va, uint32_t val) {
         if (va == k_og3k_60_u32[i].va) { g_og3k_60_vals[i] = val; return; }
     for (uint32_t i = 0u; i < OG3K_50_U32_COUNT; ++i)
         if (va == k_og3k_50_u32[i].va) { g_og3k_50_vals[i] = val; return; }
+    for (uint32_t i = 0u; i < OG3K_TG50_U32_CNT; ++i)
+        if (va == k_og3k_tg50_u32[i].va) { g_og3k_tg50_vals[i] = val; return; }
     if (va == S1_VID_CAP_MAIN_VA)        { g_vid_words[0] = val; return; }
     if (va == S1_OG3K_PB3_VCL_C4K_VA)    { g_og3k_pb3_vcl_w0 = val; return; }
     if (va == S1_VID_CAP_REGION_VA)      { g_vid_words[1] = val; return; }
@@ -472,6 +478,7 @@ static void reset_hw_state(void) {
     g_og3k_pb3_vcl_w2     = S1_OG3K_PB3_VCL_STOCK_W2;
     for (uint32_t i = 0u; i < OG3K_60_U32_COUNT; ++i) g_og3k_60_vals[i] = k_og3k_60_u32[i].stock_val;
     for (uint32_t i = 0u; i < OG3K_50_U32_COUNT; ++i) g_og3k_50_vals[i] = k_og3k_50_u32[i].stock_val;
+    for (uint32_t i = 0u; i < OG3K_TG50_U32_CNT; ++i) g_og3k_tg50_vals[i] = k_og3k_tg50_u32[i].stock_val;
     for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
         g_og3k_detour_hw[i][0] = k_og3k_detours[i].stock_hw1;
         g_og3k_detour_hw[i][1] = k_og3k_detours[i].stock_hw2;
@@ -987,30 +994,29 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     boot_core_and_unlock(&api);
     assert(s_og3k_anchors_ok == 1u && s_og3k_en == 0 && s_og3k_active_mask == 0u);
 
-    /* Enable in NTSC (PAL_FLAG == 0) -> patches C4K 60p ENC/TILE, installs 16 detours, updates 60p PB1 label! */
+    /* Enable in Mixed/NTSC (PAL_FLAG == 0) -> patches BOTH 60p AND 50p ENC/TILE/PB1 simultaneously!
+     * Shared TG mode 0x07 stays 60p while QID != 0x00D9, then flips to 50p when user selects 0x00D9! */
     g_pal_flag = 0u;
+    g_cur_qid  = 0x00D8u;
     on_vspec_og3k_chg(1);
-    assert(s_og3k_en == 1 && s_og3k_active_mask == OG3K_BIT_60 && s_og3k_mask == OG3K_BIT_60);
+    assert(s_og3k_en == 1 && s_og3k_active_mask == OG3K_BIT_ALL && s_og3k_mask == OG3K_BIT_ALL);
     assert(g_og3k_60_vals[0] == 2880u && g_og3k_60_vals[1] == 1920u && g_og3k_60_vals[4] == 10800u);
-    assert(g_og3k_50_vals[0] == 60u); /* PAL TG stays stock in NTSC! */
-    assert(g_og3k_pb1_60[0] == (uint16_t)'2' && g_og3k_pb1_60[1] == (uint16_t)'8');
-    assert(g_og3k_pb1_50[0] == (uint16_t)'4');
+    assert(g_og3k_50_vals[0] == 2880u && g_og3k_50_vals[1] == 1920u && g_og3k_50_vals[4] == 10800u);
+    assert(s_og3k_tg50_active == 0u && g_og3k_tg50_vals[0] == 60u && g_og3k_tg50_vals[4] == 5994u);
+    assert(g_og3k_pb1_60[0] == (uint16_t)'2' && g_og3k_pb1_50[0] == (uint16_t)'2');
     /* Verify detour 0 (0x002F7024) holds valid Thumb-2 B.W opcode & PB3 VCL (0x01699348) holds ARM32 B! */
     assert((g_og3k_detour_hw[0][0] & 0xF800u) == 0xF000u && (g_og3k_detour_hw[0][1] & 0xD000u) == 0x9000u);
     assert(s_og3k_pb3_ok == 1u && (g_og3k_pb3_vcl_w0 & 0xFF000000u) == 0xEA000000u);
 
     /* PB3 VCL reload self-heal: simulate PB3 reloading back to stock mov r3,#4096 -> heal tick re-patches! */
     g_og3k_pb3_vcl_w0 = S1_OG3K_PB3_VCL_STOCK_W0;
-    tick_to(250u);
+    tick_to(100u);
     assert((g_og3k_pb3_vcl_w0 & 0xFF000000u) == 0xEA000000u);
 
-    /* Switch NTSC -> PAL while ON -> heal timer (250ms) swaps 60p back to stock & patches 50p TG/ENC/TILE/PB1! */
-    g_pal_flag = 1u;
-    tick_to(500u);
-    assert(s_og3k_active_mask == OG3K_BIT_50 && s_og3k_mask == OG3K_BIT_50);
-    assert(g_og3k_60_vals[0] == 4096u && g_og3k_50_vals[0] == 50u && g_og3k_50_vals[4] == 5000u);
-    assert(g_og3k_50_vals[5] == 2880u && g_og3k_50_vals[6] == 1920u);
-    assert(g_og3k_pb1_60[0] == (uint16_t)'4' && g_og3k_pb1_50[0] == (uint16_t)'2');
+    /* User picks MOV C4K 50p 10-bit (0x00D9) even while PAL_FLAG == 0 -> heal timer flips TG 0x07 to 50p! */
+    g_cur_qid = 0x00D9u;
+    tick_to(200u);
+    assert(s_og3k_tg50_active == 1u && g_og3k_tg50_vals[0] == 50u && g_og3k_tg50_vals[4] == 5000u);
 
     /* PB1 reload self-heal: simulate PB1 resetting 50p label back to '4' -> next heal tick restores '2'! */
     g_og3k_pb1_50[0] = (uint16_t)'4';
@@ -1021,21 +1027,21 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     g_og3k_pb1_50[6] = (uint16_t)'1';
     g_og3k_pb1_50[7] = (uint16_t)'6';
     g_og3k_pb1_50[8] = (uint16_t)'0';
-    tick_to(750u);
+    tick_to(300u);
     assert(g_og3k_pb1_50[0] == (uint16_t)'2' && g_og3k_pb1_50[1] == (uint16_t)'8');
 
     /* Active REC guard refuses toggling 3K Open Gate OFF */
     g_rec_state = 2u;
     on_vspec_og3k_chg(0);
-    assert(s_og3k_en == 1 && s_og3k_active_mask == OG3K_BIT_50);
+    assert(s_og3k_en == 1 && s_og3k_active_mask == OG3K_BIT_ALL);
     g_rec_state = 0u;
 
-    /* Persist _u7 via UI close -> dram_sleep restores all 16 detours + PB3 VCL + TG/ENC/TILE + PB1 back to 100% stock! */
+    /* Persist _u7 via UI close -> dram_sleep restores all detours + PB3 VCL + TG/ENC/TILE + PB1 back to 100% stock! */
     s1_ui_open_menu();
     s1_ui_close();
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
     assert(s_og3k_active_mask == 0u && s_og3k_mask == 0u && s_og3k_heal_tid == S1_SCHED_INVALID_ID);
-    assert(g_og3k_50_vals[0] == 60u && g_og3k_50_vals[5] == 4096u && g_og3k_pb1_50[0] == (uint16_t)'4');
+    assert(g_og3k_tg50_vals[0] == 60u && g_og3k_50_vals[0] == 4096u && g_og3k_pb1_50[0] == (uint16_t)'4');
     assert(g_og3k_pb3_vcl_w0 == S1_OG3K_PB3_VCL_STOCK_W0);
     assert(g_og3k_detour_hw[0][0] == k_og3k_detours[0].stock_hw1 &&
            g_og3k_detour_hw[0][1] == k_og3k_detours[0].stock_hw2);
@@ -1044,7 +1050,7 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     boot_core_and_unlock(&api);
     assert(s_og3k_en == 1 && s_og3k_active_mask == 0u);
     tick_to(180u);
-    assert(s_og3k_active_mask == OG3K_BIT_50 && g_og3k_50_vals[5] == 2880u);
+    assert(s_og3k_active_mask == OG3K_BIT_ALL && g_og3k_50_vals[0] == 2880u && g_og3k_tg50_vals[0] == 50u);
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
 
     printf("[PASS] test_video_spec_unlock_subpage_and_subsets\n");
