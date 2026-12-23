@@ -279,6 +279,55 @@
 #define S1_OG3K_PB3_VCL_STOCK_W0   0xE3A03A01u /* mov r3, #4096 */
 #define S1_OG3K_PB3_VCL_STOCK_W2   0xE3A03E87u /* mov r3, #2160 @ 0x01699350 */
 
+/* --- Power-Off Mechanical Shutter Curtain Protection (TOOLS.S1P, 03_program.bin 100% verified!) --- */
+#define S1_SITE_POFF_S4_BL         0x004BCB20u /* %4==0: State 4 normal power-off BL 0x0055B24C (pre-EEPROM/dram_sleep) */
+#define S1_SITE_POFF_S6_BL         0x004BCF50u /* %4==0: State 6 fast power-off BL 0x0056517E */
+#define S1_VA_POFF_STATE_BASE      0x026D21FCu /* Power-Off FSM state struct */
+#define S1_VA_POFF_REASON_U32      0x026D2238u /* +0x3C: 0x01=Switch, 0x02=AutoOff, 0x04=LowBatt, 0x08=OH, 0x10=Emerg, 0x40=ForcedS6 */
+#define S1_VA_LOW_BATT_FLAG_U32    0x026CE720u /* Returned by 0x002ED34E: !=0 means low-voltage shutdown active */
+#define S1_VA_BATT_ADC_U16         0x00159200u /* 10-bit SAR ADC (0..1023) body battery */
+#define S1_VA_AC_DC_ADC_U16        0x00159218u /* 10-bit SAR ADC (>963 => AC/DC coupler present) */
+#define S1_VA_GRIP_BATT_ADC_U16    0x0015922Cu /* 10-bit SAR ADC (0..1023) grip battery */
+
+#define S1_VA_EEP_MSHUT_T1_U16     0x001BAE64u /* eep_fix t1_us (stock = 512 us) */
+#define S1_VA_EEP_MSHUT_DT_U16     0x001BAE66u /* eep_fix dt_us (stock = 768 us) */
+#define S1_VA_EEP_MSHUT_SIM_U16    0x001BAE78u /* eep_fix dummy/sim flag (0 = real HW active) */
+#define S1_VA_EEP_MSHUT_FLAGS_U16  0x001BAE7Cu /* eep_fix HW polarity flags (bits 0&1 must be 1) */
+#define S1_VA_EEP_MSHUT_T2_OFF_S16 0x0019A002u /* eep_live signed int16_t curtain timing offset (verified @ 0x002D6044) */
+
+#define S1_VA_MSHUT_STATE_BASE     0x026E0E38u /* MSHUT high-level state (+0x04 invalid, +0x18 err, +0x38 ctx, +0x3C disabled) */
+#define S1_VA_MSHUT_INVALID_U32    0x026E0E3Cu
+#define S1_VA_MSHUT_ERR_U32        0x026E0E50u
+#define S1_VA_MSHUT_CTX_U32        0x026E0E70u
+#define S1_VA_MSHUT_DISABLED_U32   0x026E0E74u
+#define S1_VA_MSHUT_DRV_BASE       0x026E0F30u /* MSHUT HW driver state (+0x0C u32 fault_lockout) */
+#define S1_VA_MSHUT_LOCKOUT_U32    0x026E0F3Cu
+#define S1_VA_MSHUT_EV_TYPE_U32    0x02BF516Cu /* Shared event buffer (+0x00 type, +0x08 u16 err) */
+#define S1_VA_MSHUT_EV_ERR_U16     0x02BF5174u
+#define S1_VA_MSHUT_SLOTS_BASE     0x02BF5184u /* 8 x 16B worker queue slots { fn, active, arg, ctx } */
+
+#define S1_FW_MSHUT_INVALID_GET    0x002C2036u /* u32(void): returns *(u32*)0x026E0E3C */
+#define S1_FW_MSHUT_EMIT           0x002C20DAu /* void(type, cb, err): stores to 0x02BF516C, NULL-checks cb */
+#define S1_FW_MSHUT_STAGE1         0x002C2108u /* void(const S1MshutStage1Arg *arg) — 20B struct! */
+#define S1_FW_MSHUT_STAGE2         0x002C21CAu /* void(const S1MshutStage2Arg *arg) — 32B struct! */
+#define S1_FW_MSHUT_W2_THUMB       0x002D71E1u /* Stage 1 Worker 2 (motor coast + ev=1, Thumb bit) */
+#define S1_FW_MSHUT_W3_THUMB       0x002D72C1u /* Stage 1 Worker 3 (ev=3 + exit when skip_bounce=1, Thumb bit) */
+#define S1_FW_MSHUT_MOTOR_V        0x002D6EB0u /* void(u32 mode): 0=OFF */
+#define S1_FW_MSHUT_MG_ALL_OFF     0x002D7AD2u /* void(void): all coils OFF (lockout-checked) */
+#define S1_FW_MSHUT_EMERG_STOP     0x002D7AE4u /* void(void): MG_ALL_OFF + EMERG_LEAF + lockout=1 */
+#define S1_FW_MSHUT_MOTOR_OFF      0x002D7AFCu /* void(void): motor coast */
+#define S1_FW_MSHUT_PI_OFF         0x002D7BE6u /* void(void): photo-interrupter OFF */
+#define S1_FW_MSHUT_PI_ON          0x002D7C34u /* void(void): photo-interrupter ON */
+#define S1_FW_MSHUT_IS_OPEN        0x002D8BFAu /* u32(void): 1 if SW0==0 && SW1==0 && SW2==0 (OPEN/cocked), 0 if closed */
+#define S1_FW_MSHUT_MOTORV_LO_A    0x002D8C38u /* Lockout-independent MotorV GPIO A OFF */
+#define S1_FW_MSHUT_MOTORV_LO_B    0x002D8C4Au /* Lockout-independent MotorV GPIO B OFF */
+#define S1_FW_MSHUT_SW0            0x002D8C6Cu /* u32(void): photo-interrupter SW0 */
+#define S1_FW_MSHUT_SW1            0x002D8C7Cu /* u32(void): photo-interrupter SW1 */
+#define S1_FW_MSHUT_SW2            0x002D8C8Cu /* u32(void): photo-interrupter SW2 */
+#define S1_FW_MSHUT_MOTOR_HW       0x002D8D04u /* void(u32 mode): lockout-independent Motor HW (2=coast) */
+#define S1_FW_MSHUT_EMERG_LEAF     0x002D8DD6u /* void(void): lockout-independent timer4/motor5/IRQ/PI/rail OFF */
+#define S1_FW_MSHUT_MG_HW          0x002D8E0Eu /* void(u32 ch, u32 en): lockout-independent MG HW (2,0=all OFF) */
+
 /* --- Native Official Panasonic FDL Vector Font Engine (05_postboot1.bin) --- */
 #define S1_FDL_ENGINE_PTR_VA       0x04795260u /* FDL engine handle */
 #define S1_FDL_CTX8_PTR_VA         0x04795264u /* Mode-0 / alt FDL ctx */

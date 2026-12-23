@@ -18,14 +18,16 @@ flowchart TD
     STAGE2["卡端 Stage-2 核心 (S1_DK.BIN)<br/>加载至 0x00E00000 (256 KiB RWX)"]
     PLUGS["卡端插件生态 (.S1P)<br/>Arena 0x00E50000..0x00F50000 (16 × 64 KiB)"]
     LUT["LUT.S1P (Slot 0 @ 0x00E50000)<br/>AVIO 9³ 实时预览 + 3C SMP 17³/33³ JPEG 烘焙"]
-    UNL["UNLOCK.S1P (Slot 1 @ 0x00E60000)<br/>视频录制不限时 + Slot 2 SD 总线修复"]
-    BAK["BACKUP.S1P (Slot 2 @ 0x00E70000)<br/>原厂只读加密/数据安全备份"]
+    UNL["UNLOCK.S1P (Slot 1 @ 0x00E60000)<br/>视频录制不限时 / 规格解锁 + Slot 2 SD 总线修复"]
+    TLS["TOOLS.S1P (Slot 2 @ 0x00E70000)<br/>关机机械快门帘保护等实用工具合集"]
+    BAK["BACKUP.S1P (Slot 3 @ 0x00E80000)<br/>原厂只读加密/数据安全备份"]
     SLEEP["dram_sleep 电源卸载钩子<br/>0x00384BC4 (%4==0 BL 0x0038730C)"]
 
     NAND -->|"开机探测 A: -> B:<br/>CRC32 + SHA-256 双校验"| STAGE2
     STAGE2 -->|"读取 S1_PLUG.LST<br/>按 Slot 隔离加载"| PLUGS
     PLUGS --> LUT
     PLUGS --> UNL
+    PLUGS --> TLS
     PLUGS --> BAK
     STAGE2 -->|"关机/待机前 LIFO 执行 deinit<br/>并原子还原全部 Hook、清空 env->loaded"| SLEEP
     SLEEP -.->|"下次开机热唤醒重新探测加载<br/>拔卡自动回退纯原厂"| NAND
@@ -58,7 +60,7 @@ flowchart TD
 | `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 43.9 KiB payload (`44,904 B`) + 62.3 KiB `.bss` (`63,752 B`) = 106.1 KiB（余量 ~150 KiB） |
 | `0x00E41000..0x00E41FFF` | 4 KiB | `S1CoreState` | 核心遥测、16 槽位状态与 1 KiB 环形日志 |
 | `0x00E42000..0x00E43FFF` | 8 KiB | Dynamic Trampoline Pool | 256 × 32 B 单调递增跳板池（永不复用，杜绝跨核 UAF） |
-| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `BACKUP.S1P` (`0x00E70000`) |
+| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `BACKUP.S1P` (`0x00E80000`) |
 | `0x00F50000..0x013CFFFF` | ~4.5 MiB | 原厂 `05_postboot1.bin` | OpenVG/EGL UI、FDL 字库、触摸映射（需检查 `*[0x00F50000] == "LOAD"`） |
 | `0x013F0000..0x018AFFFF` | ~4.75 MiB | 原厂 `07_postboot3.bin` | `.text/.rodata` 止于 `0x01890304`，其后原为 `.data` LMA |
 | `0x018B0000..0x01BBFFFF` | **3.06 MiB** | **`s1_heap` 回收大内存池** | `07_postboot3` `.data` 拷贝至 `0x049E2000` 后回收的连续 RW RAM（需校验 `*[0x049E200C] == 0x80801000`） |

@@ -40,12 +40,13 @@
   - `s1_sched` + `deinit`：核心统一 `uiTSK` 零 FPU 定时器/延迟任务调度器（单一核心持有 `0x002BD8AC` 心跳）与 LIFO 生命周期卸载注册表（`dram_sleep` 关机卸载或插件初始化失败回滚时自动清理）。
   - `s1_kv`：A/B 乒乓掉电容灾 KV 配置存储（`S1_UD_A.BIN` / `S1_UD_B.BIN`，`"S1KV"` + `generation` + IEEE CRC32）。
   - `s1_key` + Touch：实体按键 / 控制拨盘 / 前后波轮 / 摇杆服务、77.16 Hz 长按延迟判别（短按无损回注原厂）与 `0x005F1654` 原生 LCD 触摸管线。
-  - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗（18 项 OpenVG 状态完整保存恢复、基于 PB1 主 OSD 描述符 `0x049363A0` 的 LCD / EVF 60fps / EVF 120fps 自适应、中英双语自动跟随系统语言、大字号 UTF-8 双行 Toast、纯英文 4×10 键盘与全屏锁定进度条）。
+  - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗（支持多插件同快捷键自动合并浮窗、>2 项选项自动全屏列表页与 2 选 `<>` 快捷切换标识、18 项 OpenVG 状态完整保存恢复、基于 PB1 主 OSD 描述符 `0x049363A0` 的 LCD / EVF 60fps / EVF 120fps 自适应、中英双语自动跟随系统语言、大字号 UTF-8 双行 Toast、纯英文 4×10 键盘与全屏锁定进度条）。
   - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、CDU JPEG 入口 Exact-Once 烘焙规划器、3.06 MiB `07_postboot3` 回收大内存堆、双卡槽 exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全联动。
 - **卡内插件 (`*.S1P`)**：
   - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放/自动检视自动防双重叠加）、双 LUT 叠加、自定义预设组、三层照片格调联动、**3-Core ThreadX SMP + NEON 17³/33³ 直出 JPEG 烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动）、基于 `s1_sched` 的 70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` 预烘焙。
   - `UNLOCK.S1P`（Slot 1, Zero-FPU）：**视频录制时长解锁**（`07_postboot3` 三处 `%4 == 0` 原子字，移除 15 分钟与 29 分 59 秒上限并完整保留原厂过热/低电/满卡保护，纯 RTOS 三字录像空闲门禁，关机自动还原）+ **视频规格解锁子页面**（`ALL-I 10-bit 全家桶`、**`3K Open Gate (2880×1920 3:2 59.94p/50.00p 10-bit HEVC)`** 全画幅 2×2 Binning 复用 MOV C4K 60p/50p 槽位、`HEVC 码率上限` 250M/265M 嵌套选择与孤立 QID 自动自愈）+ **Slot 2 (`B:`) SD 卡 Linux `dfs` 实时状态诊断与总线修复**（默认开启回放 UHS-I 防误重挂修复，消除 ~600 ms LV→PB 卡顿，并提供实验性 Wi-Fi 保持 UHS-II 开关）；菜单页签跨语言统一显示 `UNLOCK`。
-  - `BACKUP.S1P`（Slot 2, Zero-FPU）：原厂只读加密/校准数据安全备份插件。
+  - `TOOLS.S1P`（Slot 2, Zero-FPU）：实用小工具合集插件（页签 `TOOLS`）。首发 **关机机械快门帘保护**（关 / 仅下一次关机 / 每次关机，默认关闭），基于原厂两段式 MSHUT 驱动与本机实时 EEPROM 校准参数在物理开关关机时自动闭合快门帘防尘、下次开机原厂自检自动复位，内置 8 处固件指纹、电量/AC-DC、录像空闲、光电开关极性校验与 600 ms 硬超时断电保护；支持长按快捷键并自动合并至同一 Live View 浮窗末尾。
+  - `BACKUP.S1P`（Slot 3, Zero-FPU）：原厂只读加密/校准数据安全备份插件。
 
 ---
 
@@ -83,12 +84,12 @@
 ### 1. 一键编译、宿主单测与安全门禁审计
 
 ```bash
-# 运行全部 x86 宿主单测（Core + LUT + UNLOCK）-> ARMv7 交叉编译 -> Zero-FPU/Zero-ARM-BLX/栈深<=1024B 审计 -> 导出 out/sd_card/
+# 运行全部 x86 宿主单测（Core + LUT + UNLOCK + TOOLS）-> ARMv7 交叉编译 -> Zero-FPU/Zero-ARM-BLX/栈深<=1024B 审计 -> 导出 out/sd_card/
 python3 -B tools/build_lutista.py
 ```
 
 构建通过后，`out/sd_card/` 会生成可直接拷入存储卡根目录的部署包及 `SHA256SUMS.txt`：
-- `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`BACKUP.S1P`、`SHA256SUMS.txt`
+- `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`BACKUP.S1P`、`SHA256SUMS.txt`
 
 ### 2. PC 端离线 `.S1L` 生成脚本 (`tools/bake_s1l.py`)
 
@@ -147,8 +148,8 @@ s1-mod-lutista-plus/
 ├── firmware/
 │   ├── abi/           # Stage-1/SDK/FW-Syms/KV/Key/UI/FS/Heap/Style/Photo/Sched 单一真相源头文件
 │   ├── core/          # S1_DK.BIN 核心运行时源码 (100% Zero-FPU)
-│   ├── plugins/       # .S1P 卡内插件源码（LUT.S1P, UNLOCK.S1P, BACKUP.S1P, DEMO.S1P）
-│   └── tests/         # x86 宿主单元测试（Core Foundation + LUT + UNLOCK）
+│   ├── plugins/       # .S1P 卡内插件源码（LUT.S1P, UNLOCK.S1P, TOOLS.S1P, BACKUP.S1P, DEMO.S1P）
+│   └── tests/         # x86 宿主单元测试（Core Foundation + LUT + UNLOCK + TOOLS）
 ├── tools/
 │   ├── build_lutista.py       # x86 单测 + ARM 交叉编译 + 安全审计 + SD 包导出
 │   ├── bake_s1l.py            # PC 端 .cube -> .S1L 离线预烘焙与示例生成脚本

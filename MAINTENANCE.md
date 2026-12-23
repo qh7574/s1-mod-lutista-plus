@@ -90,6 +90,8 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | `LUT.S1P` | `0x004A4B24` | `%4==0` | `BL` | `03_program` | `BL 0x004A552E` (`is_vlog_style` 实时监看格调放行) | 是 |
 | `LUT.S1P` | `0x004A4C00` | `%4==0` | `BL` | `03_program` | `BL 0x004A4AD2` (`lv_lut_apply` AVIO 9³ 硬件 LUT 注入) | 是 |
 | `UNLOCK.S1P` | `0x002B3004` | `%4==0` | `INLINE` | `03_program` | `slot_set_bus_mode` (`0x460CB570` 2×16b 序言，`dfs cmd 0x4E` 唯一总入口，仅作用于 Slot 2 SD) | 是 |
+| `TOOLS.S1P` | `0x004BCB20` | `%4==0` | `BL` | `03_program` | `BL 0x0055B24C`（关机 FSM State 4 常规关机路径，在 `dram_sleep` 前闭合机械快门帘） | 是 |
+| `TOOLS.S1P` | `0x004BCF50` | `%4==0` | `BL` | `03_program` | `BL 0x0056517E`（关机 FSM State 6 备路径，与 State 4 经 CAS 互斥防重入） | 是 |
 
 #### 原子代码字补丁站点 (`07_postboot3`，由 `s1_deinit` 在 `dram_sleep` 前自动还原)
 
@@ -109,8 +111,9 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | :---: | :--- | :--- |
 | `0` | `0x00E50000` | `LUT.S1P`（实时 3D-LUT 监看与直出烘焙） |
 | `1` | `0x00E60000` | `UNLOCK.S1P`（视频录制不限时与 Slot 2 SD 总线修复，Zero-FPU） |
-| `2` | `0x00E70000` | `BACKUP.S1P`（只读加密区/数据备份，Zero-FPU） |
-| `3..15` | `0x00E80000..0x00F40000` | 空闲可用 |
+| `2` | `0x00E70000` | `TOOLS.S1P`（实用小工具合集：关机机械快门帘保护等，Zero-FPU） |
+| `3` | `0x00E80000` | `BACKUP.S1P`（只读加密区/数据备份，Zero-FPU） |
+| `4..15` | `0x00E90000..0x00F40000` | 空闲可用 |
 
 ### 4.2 插件接入最小骨架
 
@@ -170,10 +173,10 @@ int plugin_init(const S1SdkApi *api) {
 
 ### 6.1 常规更新（无需重刷机内 NAND、无需抠电池）
 1. 拨动相机电源开关至 **OFF**（触发 `dram_sleep` 自动卸载，等待写卡灯熄灭）。
-2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`BACKUP.S1P` 拷贝至存储卡根目录。
+2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`BACKUP.S1P` 拷贝至存储卡根目录。
 3. 在 Windows PowerShell 核对卡内文件 SHA-256 与 `out/sd_card/SHA256SUMS.txt` 完全一致：
    ```powershell
-   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\UNLOCK.S1P,F:\BACKUP.S1P -Algorithm SHA256
+   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\UNLOCK.S1P,F:\TOOLS.S1P,F:\BACKUP.S1P -Algorithm SHA256
    ```
 4. 插卡拨至 **ON**，Stage-1 自动完成双哈希校验并加载新版运行时。
 

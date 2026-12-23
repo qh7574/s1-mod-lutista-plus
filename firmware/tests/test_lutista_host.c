@@ -400,11 +400,11 @@ static void test_lutista_ui_e2e(void) {
     send_press(0x00000010u, 0u, 70u, S1_KEY_SCOPE_MENU); /* SET expands hotkey picker */
     assert(s1_ui_get_active_picker(&pcur) == items[6] && pcur == 0u);
     send_press(0x00000008u, 0u, 70u, S1_KEY_SCOPE_MENU); /* DOWN -> Fn2 (1) */
-    send_press(0x00000010u, 0u, 71u, S1_KEY_SCOPE_MENU); /* SET confirms Fn2 -> conflict with ASSIST! */
+    send_press(0x00000010u, 0u, 71u, S1_KEY_SCOPE_MENU); /* SET confirms Fn2 -> merges with ASSIST! */
     assert(s1_ui_get_active_picker(0) == 0 && *items[6]->u.picker.val == 1);
     uint8_t tkind = 0u;
     const char *tmsg = s1_ui_get_toast(&tkind);
-    assert(tmsg != 0 && tkind == S1_UI_TOAST_WARN && strstr(tmsg, "冲突") != 0);
+    assert(tmsg != 0 && tkind == S1_UI_TOAST_INFO && strstr(tmsg, "合并") != 0);
 
     /* Verify Toast lasts 1.0 second (77 ticks @ 77.16 Hz): active at +76 ticks, auto-expired at +77 ticks! */
     send_press(0u, 0u, 147u, S1_KEY_SCOPE_MENU);
@@ -595,7 +595,7 @@ static void test_toast_wrap_and_touch_ui(void) {
     assert(s1_ui_get_active_picker(0) == 0 && *t_items[6]->u.picker.val == 1);
     uint8_t hk_kind = 0u;
     const char *hk_toast = s1_ui_get_toast(&hk_kind);
-    assert(hk_toast != 0 && hk_kind == S1_UI_TOAST_WARN && strstr(hk_toast, "冲突") != 0);
+    assert(hk_toast != 0 && hk_kind == S1_UI_TOAST_INFO && strstr(hk_toast, "合并") != 0);
     touch_tap(200u, 414u, 1); /* reopen hotkey picker */
     assert(s1_ui_get_active_picker(0) == t_items[6]);
     touch_tap(200u, 89u, 1);  /* picker row 0 (Fn1) vy=126 -> raw_y=89 */
@@ -872,8 +872,12 @@ static void test_nested_subpage_persist(void) {
     send_press(0x00000008u, 0u, 903u, S1_KEY_SCOPE_MENU); /* DOWN -> Row 1 (Open L2) */
     send_press(0x00000002u, 0u, 904u, S1_KEY_SCOPE_MENU); /* RIGHT -> L2 Subpage (depth 2) */
     assert(s1_ui_get_state()->nav_depth == 2u);
-    send_press(0x00000002u, 0u, 905u, S1_KEY_SCOPE_MENU); /* RIGHT -> B (1) */
-    send_press(0x00000002u, 0u, 906u, S1_KEY_SCOPE_MENU); /* RIGHT -> C (2) */
+    send_press(0x00000002u, 0u, 905u, S1_KEY_SCOPE_MENU); /* RIGHT -> opens full-screen option page (>2 opts) */
+    assert(s1_ui_get_active_picker(0) != 0);
+    send_press(0x00000008u, 0u, 906u, S1_KEY_SCOPE_MENU); /* DOWN -> B (1) */
+    send_press(0x00000008u, 0u, 907u, S1_KEY_SCOPE_MENU); /* DOWN -> C (2) */
+    send_press(0x00000010u, 0u, 908u, S1_KEY_SCOPE_MENU); /* SET -> commit C (2) & close option page */
+    assert(s1_ui_get_active_picker(0) == 0);
     assert(g_nested_l2_mode == 2);
     s1_ui_close(); /* Flushes KV recursively across nested subpages! */
 

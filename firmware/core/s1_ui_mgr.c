@@ -77,6 +77,8 @@ static const S1UiItem  *s_picker_item = 0;
 static uint16_t         s_picker_cursor = 0u;
 static uint8_t          s_tab_focus = 0u;
 static uint8_t          s_float_row2_focus = 0u;
+static int32_t          s_active_float_hk = -1;
+static uint16_t         s_float_hk_cursor[S1_UI_HOTKEY_OPT_COUNT];
 
 /* --- LCD Touch tracking state (uiTSK thread, zero locks needed) --- */
 static uint8_t          s_touch_active  = 0u; /* 1 = current DOWN started inside our UI */
@@ -243,13 +245,13 @@ static int act_core_save(void *ctx) {
 }
 
 static void ui_sync_long_press_bindings(void);
-static void ui_check_hotkey_conflict(uint8_t changed_idx);
+static void ui_notify_hotkey_merge(uint8_t changed_idx);
 
 static void on_inj_float_hotkey_chg(int32_t nv) {
     (void)nv;
     ui_sync_long_press_bindings();
     if (s_ui.active_tab < s_ui.plugin_count)
-        ui_check_hotkey_conflict(s_ui.active_tab);
+        ui_notify_hotkey_merge(s_ui.active_tab);
 }
 
 static void on_global_float_chg(int32_t v) {
@@ -279,8 +281,28 @@ static int32_t default_hotkey_to_opt_idx(uint8_t hk) {
     return 0;
 }
 
+static int ui_is_full_list_item(const S1UiItem *it) {
+    if (!it) return 0;
+    if (it->type == S1_UI_PICKER) return 1;
+    if (it->type == S1_UI_ENUM && it->u.enm.count > 2u) return 1;
+    return 0;
+}
+
+static void ui_commit_full_list_item(const S1UiItem *it, int32_t idx) {
+    if (!it) return;
+    if (it->type == S1_UI_PICKER && it->u.picker.val) {
+        *it->u.picker.val = idx;
+        if (it->u.picker.on_change) it->u.picker.on_change(idx);
+    } else if (it->type == S1_UI_ENUM && it->u.enm.val) {
+        *it->u.enm.val = idx;
+        if (it->u.enm.on_change) it->u.enm.on_change(idx);
+    }
+}
+
 uint16_t s1_ui_picker_count(const S1UiItem *it) {
-    if (!it || it->type != S1_UI_PICKER) return 0u;
+    if (!it) return 0u;
+    if (it->type == S1_UI_ENUM) return it->u.enm.count;
+    if (it->type != S1_UI_PICKER) return 0u;
     if (it->u.picker.get_count) return it->u.picker.get_count(it->u.picker.ctx);
     return it->u.picker.count;
 }
@@ -288,7 +310,13 @@ uint16_t s1_ui_picker_count(const S1UiItem *it) {
 void s1_ui_picker_label(const S1UiItem *it, uint16_t idx, char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
     buf[0] = '\0';
-    if (!it || it->type != S1_UI_PICKER) return;
+    if (!it) return;
+    if (it->type == S1_UI_ENUM) {
+        if (it->u.enm.opts && idx < it->u.enm.count && it->u.enm.opts[idx])
+            ui_str_copy(buf, cap, it->u.enm.opts[idx]);
+        return;
+    }
+    if (it->type != S1_UI_PICKER) return;
     if (it->u.picker.get_label) {
         it->u.picker.get_label(idx, buf, cap, it->u.picker.ctx);
         return;
@@ -517,24 +545,51 @@ static void ui_flush_all_kv(void) {
     (void)s1_kv_flush();
 }
 
-static void ui_check_hotkey_conflict(uint8_t changed_idx) {
-    const S1UiPluginRec *a = &s_plugins[changed_idx];
-    if (!a->in_use || !a->float_en || !a->desc || !a->desc->float_items) return;
-    for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
-        if (i == changed_idx) continue;
-        const S1UiPluginRec *b = &s_plugins[i];
-        if (!b->in_use || !b->float_en || !b->desc || !b->desc->float_items) continue;
-        if (a->float_hotkey == b->float_hotkey) {
-            char msg[S1_UI_TOAST_MAX];
-            uint32_t p = 0u;
-            p = ui_append_str(msg, p, sizeof(msg), "快捷键冲突: ");
-            p = ui_append_str(msg, p, sizeof(msg), a->desc->tab_title);
-            p = ui_append_str(msg, p, sizeof(msg), " / ");
-            (void)ui_append_str(msg, p, sizeof(msg), b->desc->tab_title);
-            s1_ui_show_toast(msg, S1_UI_TOAST_WARN);
-            return;
+static uint16_t ui_collect_merged_float(int32_t hk_idx, const S1UiItem **out_ptrs,
+                                        uint8_t *out_owners, uint16_t max_ptrs) {
+    if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return 0u;
+    uint16_t n = 0u;
+    for (uint8_t p = 0u; p < s_ui.plugin_count && n < max_ptrs; ++p) {
+        const S1UiPluginRec *r = &s_plugins[p];
+        if (!r->in_use || !r->desc || !r->desc->float_items || r->desc->float_count == 0u)
+            continue;
+        if (!r->float_en || r->float_hotkey != hk_idx)
+            continue;
+        for (uint16_t i = 0u; i < r->desc->float_count && n < max_ptrs; ++i) {
+            if (r->desc->float_items[i].flags & S1_UI_FLAG_HIDDEN) continue;
+            if (out_ptrs)   out_ptrs[n]   = &r->desc->float_items[i];
+            if (out_owners) out_owners[n] = p;
+            n++;
         }
     }
+    return n;
+}
+
+static void ui_resolve_float_owner(uint16_t cursor) {
+    uint8_t owners[S1_UI_MAX_MERGED_ITEMS];
+    uint16_t cnt = ui_collect_merged_float(s_active_float_hk, 0, owners, S1_UI_MAX_MERGED_ITEMS);
+    if (cnt == 0u) return;
+    if (cursor >= cnt) cursor = (uint16_t)(cnt - 1u);
+    s_ui.active_float_idx = owners[cursor];
+}
+
+static void ui_notify_hotkey_merge(uint8_t changed_idx) {
+    const S1UiPluginRec *a = &s_plugins[changed_idx];
+    if (!a->in_use || !a->float_en || !a->desc || !a->desc->float_items) return;
+    uint8_t shared = 0u;
+    char msg[S1_UI_TOAST_MAX];
+    uint32_t p = 0u;
+    p = ui_append_str(msg, p, sizeof(msg), "浮窗已合并: ");
+    for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
+        const S1UiPluginRec *b = &s_plugins[i];
+        if (!b->in_use || !b->float_en || !b->desc || !b->desc->float_items) continue;
+        if (b->float_hotkey != a->float_hotkey) continue;
+        if (shared > 0u) p = ui_append_str(msg, p, sizeof(msg), " + ");
+        p = ui_append_str(msg, p, sizeof(msg), b->desc->tab_title);
+        shared++;
+    }
+    if (shared >= 2u)
+        s1_ui_show_toast(msg, S1_UI_TOAST_INFO);
 }
 
 static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
@@ -542,24 +597,24 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     (void)ev;
     if (s_ui.mode != S1_UI_MODE_CLOSED) return S1_KEY_PASS;
     if (!s_global_float_en) return S1_KEY_PASS;
+    if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return S1_KEY_PASS;
 
-    for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
-        const S1UiPluginRec *r = &s_plugins[i];
-        if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count > 0u &&
-            r->float_en && r->float_hotkey == hk_idx) {
-            s_ui.mode = S1_UI_MODE_FLOAT;
-            s_ui.active_float_idx = i;
-            s_ui.disp_peek = 0u;
-            s_ui.open_float_cnt++;
-            s_confirm_item = 0;
-            s_float_row2_focus = 0u;
-            ui_reset_touch_state();
-            s1_key_set_ui_intercept(0u);
-            s1_ui_invalidate();
-            return S1_KEY_CONSUME;
-        }
-    }
-    return S1_KEY_PASS;
+    uint16_t cnt = ui_collect_merged_float(hk_idx, 0, 0, S1_UI_MAX_MERGED_ITEMS);
+    if (cnt == 0u) return S1_KEY_PASS;
+
+    s_active_float_hk = hk_idx;
+    if (s_float_hk_cursor[hk_idx] >= cnt) s_float_hk_cursor[hk_idx] = 0u;
+    ui_resolve_float_owner(s_float_hk_cursor[hk_idx]);
+
+    s_ui.mode = S1_UI_MODE_FLOAT;
+    s_ui.disp_peek = 0u;
+    s_ui.open_float_cnt++;
+    s_confirm_item = 0;
+    s_float_row2_focus = 0u;
+    ui_reset_touch_state();
+    s1_key_set_ui_intercept(0u);
+    s1_ui_invalidate();
+    return S1_KEY_CONSUME;
 }
 
 static void ui_sync_long_press_bindings(void) {
@@ -601,14 +656,7 @@ static void ui_sync_long_press_bindings(void) {
 uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
     if (!out_ptrs || max_ptrs == 0u) return 0u;
     if (s_ui.mode == S1_UI_MODE_FLOAT) {
-        if (s_ui.active_float_idx >= s_ui.plugin_count) return 0u;
-        const S1UiPluginRec *r = &s_plugins[s_ui.active_float_idx];
-        uint16_t n = 0u;
-        for (uint16_t i = 0u; i < r->desc->float_count && n < max_ptrs; ++i) {
-            if (r->desc->float_items[i].flags & S1_UI_FLAG_HIDDEN) continue;
-            out_ptrs[n++] = &r->desc->float_items[i];
-        }
-        return n;
+        return ui_collect_merged_float(s_active_float_hk, out_ptrs, 0, max_ptrs);
     }
     if (s_ui.nav_depth > 0u) {
         const S1UiPage *pg = s_nav[s_ui.nav_depth - 1u].page;
@@ -640,8 +688,11 @@ uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs) {
 }
 
 uint16_t s1_ui_get_active_cursor(void) {
-    if (s_ui.mode == S1_UI_MODE_FLOAT)
-        return (s_ui.active_float_idx < s_ui.plugin_count) ? s_plugins[s_ui.active_float_idx].float_cursor : 0u;
+    if (s_ui.mode == S1_UI_MODE_FLOAT) {
+        if (s_active_float_hk >= 0 && s_active_float_hk < (int32_t)S1_UI_HOTKEY_OPT_COUNT)
+            return s_float_hk_cursor[s_active_float_hk];
+        return 0u;
+    }
     if (s_ui.nav_depth > 0u)
         return s_nav[s_ui.nav_depth - 1u].cursor;
     if (s_ui.active_tab >= s_ui.plugin_count)
@@ -651,7 +702,10 @@ uint16_t s1_ui_get_active_cursor(void) {
 
 static void set_active_cursor(uint16_t c) {
     if (s_ui.mode == S1_UI_MODE_FLOAT) {
-        if (s_ui.active_float_idx < s_ui.plugin_count) s_plugins[s_ui.active_float_idx].float_cursor = c;
+        if (s_active_float_hk >= 0 && s_active_float_hk < (int32_t)S1_UI_HOTKEY_OPT_COUNT) {
+            s_float_hk_cursor[s_active_float_hk] = c;
+            ui_resolve_float_owner(c);
+        }
     } else if (s_ui.nav_depth > 0u) {
         s_nav[s_ui.nav_depth - 1u].cursor = c;
     } else if (s_ui.active_tab >= s_ui.plugin_count) {
@@ -671,8 +725,8 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
         if (s_ui.mode == S1_UI_MODE_MENU && s_ui.nav_depth == 0u && s_ui.active_tab < s_ui.plugin_count &&
             it == &s_plugins[s_ui.active_tab].inj_float_en) {
             ui_sync_long_press_bindings();
-            if (nv) ui_check_hotkey_conflict(s_ui.active_tab);
             s1_ui_show_toast(nv ? "快速浮窗已开启|Quick Float ON" : "快速浮窗已关闭（透传原厂）|Quick Float OFF", S1_UI_TOAST_INFO);
+            if (nv) ui_notify_hotkey_merge(s_ui.active_tab);
         }
     } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.count > 0u) {
         int32_t n = (int32_t)it->u.enm.count;
@@ -706,21 +760,24 @@ static void adjust_item(const S1UiItem *it, int32_t dir, int coarse) {
 
 static void trigger_item(const S1UiItem *it) {
     if (!it || (it->flags & S1_UI_FLAG_DISABLED)) return;
-    if (it->type == S1_UI_TOGGLE || it->type == S1_UI_ENUM) {
+    if (it->type == S1_UI_TOGGLE || (it->type == S1_UI_ENUM && it->u.enm.count <= 2u)) {
         adjust_item(it, 1, 0);
-    } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
-        if (s_ui.mode == S1_UI_MODE_FLOAT) {
-            /* In Float mode, picker already live-previews on scroll; SET confirms & returns to Row 1 */
-            s_float_row2_focus = 0u;
-            s_ui.dirty = 1u;
-        } else {
-            uint16_t pcnt = s1_ui_picker_count(it);
-            if (pcnt > 0u) {
-                int32_t v = *it->u.picker.val;
-                if (v < 0 || v >= (int32_t)pcnt) v = 0;
-                s_picker_item = it;
-                s_picker_cursor = (uint16_t)v;
+    } else if (ui_is_full_list_item(it)) {
+        int32_t *vp = (it->type == S1_UI_ENUM) ? it->u.enm.val : it->u.picker.val;
+        if (vp) {
+            if (s_ui.mode == S1_UI_MODE_FLOAT) {
+                /* In Float mode, picker already live-previews on scroll; SET confirms & returns to Row 1 */
+                s_float_row2_focus = 0u;
                 s_ui.dirty = 1u;
+            } else {
+                uint16_t pcnt = s1_ui_picker_count(it);
+                if (pcnt > 0u) {
+                    int32_t v = *vp;
+                    if (v < 0 || v >= (int32_t)pcnt) v = 0;
+                    s_picker_item = it;
+                    s_picker_cursor = (uint16_t)v;
+                    s_ui.dirty = 1u;
+                }
             }
         }
     } else if (it->type == S1_UI_SUBPAGE && it->u.subpage.page && s_ui.nav_depth < S1_UI_NAV_DEPTH) {
@@ -912,11 +969,7 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
             s_picker_cursor = (uint16_t)((s_picker_cursor + 1u) % pcnt);
             s_ui.dirty = 1u;
         } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
-            if (s_picker_item->u.picker.val) {
-                *s_picker_item->u.picker.val = (int32_t)s_picker_cursor;
-                if (s_picker_item->u.picker.on_change)
-                    s_picker_item->u.picker.on_change((int32_t)s_picker_cursor);
-            }
+            ui_commit_full_list_item(s_picker_item, (int32_t)s_picker_cursor);
             s_picker_item = 0;
             s_ui.dirty = 1u;
         } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT ||
@@ -971,11 +1024,11 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         }
         s_ui.dirty = 1u;
     } else if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_REAR_DIAL_L) {
-        if (!(focused && focused->type == S1_UI_PICKER && (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT)))
+        if (!(ui_is_full_list_item(focused) && (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT)))
             adjust_item(focused, -1, 0);
     } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_REAR_DIAL_R) {
         if ((k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT) && focused &&
-            (focused->type == S1_UI_SUBPAGE || focused->type == S1_UI_PICKER))
+            (focused->type == S1_UI_SUBPAGE || ui_is_full_list_item(focused)))
             trigger_item(focused);
         else
             adjust_item(focused, 1, 0);
@@ -1358,11 +1411,7 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
                 int32_t r = (vy - list_y) / row_h;
                 uint16_t idx = (uint16_t)(win_start + (uint16_t)r);
                 if (r >= 0 && r < (int32_t)S1_UI_ROWS_PER_PAGE && idx < pcnt) {
-                    if (s_picker_item->u.picker.val) {
-                        *s_picker_item->u.picker.val = (int32_t)idx;
-                        if (s_picker_item->u.picker.on_change)
-                            s_picker_item->u.picker.on_change((int32_t)idx);
-                    }
+                    ui_commit_full_list_item(s_picker_item, (int32_t)idx);
                     s_picker_item = 0;
                     s_ui.dirty = 1u;
                 }
@@ -1491,6 +1540,8 @@ int s1_ui_init(void) {
     s_picker_cursor = 0u;
     s_tab_focus = 0u;
     s_float_row2_focus = 0u;
+    s_active_float_hk = -1;
+    for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(0u);
     s_toast.active = 0u;
@@ -1696,6 +1747,8 @@ void s1_ui_close(void) {
     s_txt_ctx = 0;
     s_tab_focus = 0u;
     s_float_row2_focus = 0u;
+    s_active_float_hk = -1;
+    for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(s_prog.active ? 1u : 0u);
     ui_flush_all_kv();

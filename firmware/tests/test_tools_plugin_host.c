@@ -1,0 +1,332 @@
+/* Host-side End-to-End Test Suite for TOOLS.S1P (Power-Off Shutter Curtain + Merged Float). */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#include "s1_sdk_abi.h"
+#include "s1_fw_syms.h"
+#include "s1_hook.h"
+
+/* Include TOOLS.S1P directly in S1_HOST_TEST mode */
+#include "tools_plugin.c"
+
+extern void s1_kv_host_set_io(
+    int (*rd)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len),
+    int (*wr)(const char *path, const uint8_t *buf, uint32_t len));
+extern int  s1_ui_init(void);
+extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
+extern const S1UiRuntimeState *s1_ui_get_state(void);
+extern uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
+extern uint16_t s1_ui_get_active_cursor(void);
+
+/* ========================= Mock Hardware State ========================= */
+static uint8_t  g_kv_a[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_kv_a_len = 0u;
+static uint8_t  g_kv_b[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_kv_b_len = 0u;
+
+static int kv_rd(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len) {
+    if (strstr(path, "S1_UD_A.BIN") && g_kv_a_len > 0u) {
+        uint32_t n = g_kv_a_len < max_len ? g_kv_a_len : max_len;
+        memcpy(buf, g_kv_a, n); *out_len = n; return 0;
+    }
+    if (strstr(path, "S1_UD_B.BIN") && g_kv_b_len > 0u) {
+        uint32_t n = g_kv_b_len < max_len ? g_kv_b_len : max_len;
+        memcpy(buf, g_kv_b, n); *out_len = n; return 0;
+    }
+    return -1;
+}
+static int kv_wr(const char *path, const uint8_t *buf, uint32_t len) {
+    if (len > S1_KV_WIRE_BUF_BYTES) return -1;
+    if (strstr(path, "S1_UD_A.BIN")) { memcpy(g_kv_a, buf, len); g_kv_a_len = len; return 0; }
+    if (strstr(path, "S1_UD_B.BIN")) { memcpy(g_kv_b, buf, len); g_kv_b_len = len; return 0; }
+    return -1;
+}
+
+static uint32_t g_now_ms         = 100u;
+static uint32_t g_poff_reason    = SHTO_POFF_SWITCH;
+static uint32_t g_low_batt_flag  = 0u;
+static uint16_t g_batt_adc       = 820u;
+static uint16_t g_ac_dc_adc      = 0u;
+static uint16_t g_grip_adc       = 0u;
+static uint16_t g_eep_t1         = 512u;
+static uint16_t g_eep_dt         = 768u;
+static uint16_t g_eep_sim        = 0u;
+static uint16_t g_eep_flags      = 0x000Fu;
+static int16_t  g_eep_t2_off     = -200;
+static uint32_t g_mshut_invalid  = 0u;
+static uint32_t g_mshut_err      = 0u;
+static uint32_t g_mshut_disabled = 0u;
+static uint32_t g_mshut_lockout  = 0u;
+static uint32_t g_rec_state      = 0u;
+static uint32_t g_ev_type        = SHTO_EV_SENTINEL;
+static uint16_t g_ev_err         = 0u;
+static S1MshutSlot g_slots[SHTO_MSHUT_SLOT_COUNT];
+
+static uint32_t g_sw0 = 0u, g_sw1 = 0u, g_sw2 = 0u, g_is_open = 1u;
+static uint32_t g_s1_calls = 0u, g_s2_calls = 0u, g_emerg_calls = 0u, g_leaf_calls = 0u;
+static S1MshutStage1Arg g_last_s1;
+static S1MshutStage2Arg g_last_s2;
+static int g_sim_s1_fail_ev8 = 0;
+static int g_sim_s2_timeout  = 0;
+static int g_sim_bad_fp      = 0;
+
+static uint16_t shto_rd_u16(uint32_t va) {
+    if (va == S1_SITE_POFF_S4_BL || va == S1_SITE_POFF_S6_BL) return g_sim_bad_fp ? 0x0000u : 0xF000u;
+    if (va == S1_SITE_POFF_S4_BL + 2u || va == S1_SITE_POFF_S6_BL + 2u) return 0xF800u;
+    if (va == S1_FW_MSHUT_INVALID_GET)      return SHTO_FP_INV_GET_HW0;
+    if (va == S1_FW_MSHUT_INVALID_GET + 2u) return SHTO_FP_INV_GET_HW1;
+    if (va == S1_FW_MSHUT_EMIT)             return SHTO_FP_EMIT_HW0;
+    if (va == S1_FW_MSHUT_EMIT + 2u)        return SHTO_FP_EMIT_HW1;
+    if (va == S1_FW_MSHUT_STAGE1)           return SHTO_FP_STAGE1_HW0;
+    if (va == S1_FW_MSHUT_STAGE1 + 2u)      return SHTO_FP_STAGE1_HW1;
+    if (va == S1_FW_MSHUT_STAGE2)           return SHTO_FP_STAGE2_HW0;
+    if (va == S1_FW_MSHUT_STAGE2 + 2u)      return SHTO_FP_STAGE2_HW1;
+    if (va == S1_FW_MSHUT_EMERG_STOP)       return SHTO_FP_EMERG_HW0;
+    if (va == S1_FW_MSHUT_EMERG_STOP + 2u)  return SHTO_FP_EMERG_HW1;
+    if (va == S1_FW_MSHUT_EMERG_LEAF)       return SHTO_FP_EMERG_LEAF_HW0;
+    if (va == S1_FW_MSHUT_EMERG_LEAF + 2u)  return SHTO_FP_EMERG_LEAF_HW1;
+    if (va == S1_VA_BATT_ADC_U16)           return g_batt_adc;
+    if (va == S1_VA_AC_DC_ADC_U16)          return g_ac_dc_adc;
+    if (va == S1_VA_GRIP_BATT_ADC_U16)      return g_grip_adc;
+    if (va == S1_VA_EEP_MSHUT_T1_U16)       return g_eep_t1;
+    if (va == S1_VA_EEP_MSHUT_DT_U16)       return g_eep_dt;
+    if (va == S1_VA_EEP_MSHUT_SIM_U16)      return g_eep_sim;
+    if (va == S1_VA_EEP_MSHUT_FLAGS_U16)    return g_eep_flags;
+    if (va == S1_VA_MSHUT_EV_ERR_U16)       return g_ev_err;
+    return 0u;
+}
+static int16_t  shto_rd_s16(uint32_t va) { return (va == S1_VA_EEP_MSHUT_T2_OFF_S16) ? g_eep_t2_off : 0; }
+static uint32_t shto_rd_u32(uint32_t va) {
+    if (va == S1_VA_POFF_REASON_U32)    return g_poff_reason;
+    if (va == S1_VA_LOW_BATT_FLAG_U32)  return g_low_batt_flag;
+    if (va == S1_VA_MSHUT_INVALID_U32)  return g_mshut_invalid;
+    if (va == S1_VA_MSHUT_ERR_U32)      return g_mshut_err;
+    if (va == S1_VA_MSHUT_DISABLED_U32) return g_mshut_disabled;
+    if (va == S1_VA_MSHUT_LOCKOUT_U32)  return g_mshut_lockout;
+    if (va == S1_VA_MSHUT_EV_TYPE_U32)  return g_ev_type;
+    if (va == S1_RAM_REC_STATE)         return g_rec_state;
+    if (va >= S1_VA_MSHUT_SLOTS_BASE && va < S1_VA_MSHUT_SLOTS_BASE + sizeof(g_slots)) {
+        uint32_t off = va - S1_VA_MSHUT_SLOTS_BASE;
+        uint32_t idx = off / (uint32_t)sizeof(S1MshutSlot);
+        uint32_t rem = off % (uint32_t)sizeof(S1MshutSlot);
+        if (rem == 0u) return g_slots[idx].fn;
+        if (rem == 4u) return g_slots[idx].active;
+    }
+    return 0u;
+}
+static void shto_wr_u16(uint32_t va, uint16_t v) { if (va == S1_VA_MSHUT_EV_ERR_U16) g_ev_err = v; }
+static void shto_wr_u32(uint32_t va, uint32_t v) { if (va == S1_VA_MSHUT_EV_TYPE_U32) g_ev_type = v; }
+static void shto_dmb(void) {}
+static uint32_t shto_now_ms(void) { return g_now_ms; }
+static void shto_delay_ms(uint32_t ms) { g_now_ms += ms; }
+static void shto_call_stage1(const S1MshutStage1Arg *a) {
+    g_s1_calls++;
+    g_last_s1 = *a;
+    if (g_sim_s1_fail_ev8) {
+        g_ev_type = 8u;
+        g_ev_err  = 0x0303u;
+    } else {
+        g_ev_type = 3u;
+    }
+}
+static void shto_call_stage2(const S1MshutStage2Arg *a) {
+    g_s2_calls++;
+    g_last_s2 = *a;
+    if (g_sim_s2_timeout) {
+        g_slots[0].fn = 0x002D74BBu;
+        g_slots[0].active = 1u;
+    } else {
+        g_sw0 = 1u; g_sw1 = 0u; g_sw2 = 1u; g_is_open = 0u;
+    }
+}
+static void shto_call_pi_on(void)      {}
+static void shto_call_pi_off(void)     {}
+static uint32_t shto_call_sw0(void)    { return g_sw0; }
+static uint32_t shto_call_sw1(void)    { return g_sw1; }
+static uint32_t shto_call_sw2(void)    { return g_sw2; }
+static uint32_t shto_call_is_open(void){ return g_is_open; }
+static void shto_call_emerg_stop(void) { g_emerg_calls++; g_mshut_lockout = 1u; g_slots[0].active = 0u; }
+static void shto_call_mg_all_off(void) {}
+static void shto_call_motor_off(void)  {}
+static void shto_call_motor_v(uint32_t v) { (void)v; }
+static void shto_call_mg_hw(uint32_t c, uint32_t e) { (void)c; (void)e; }
+static void shto_call_emerg_leaf(void) { g_leaf_calls++; }
+static void shto_call_motor_hw(uint32_t m) { (void)m; }
+static void shto_call_motorv_lo_a(void) {}
+static void shto_call_motorv_lo_b(void) {}
+
+static int mock_hook_bl(uint32_t addr, void *rep, S1HookId *out_id, void **next_slot) {
+    (void)addr; (void)rep;
+    if (out_id) *out_id = 1;
+    if (next_slot) *next_slot = 0;
+    return S1_HOOK_OK;
+}
+static int mock_hook_remove(S1HookId id) { (void)id; return S1_HOOK_OK; }
+
+static void reset_hw(void) {
+    g_now_ms = 100u; g_poff_reason = SHTO_POFF_SWITCH; g_low_batt_flag = 0u;
+    g_batt_adc = 820u; g_ac_dc_adc = 0u; g_grip_adc = 0u;
+    g_eep_t1 = 512u; g_eep_dt = 768u; g_eep_sim = 0u; g_eep_flags = 0x000Fu; g_eep_t2_off = -200;
+    g_mshut_invalid = 0u; g_mshut_err = 0u; g_mshut_disabled = 0u; g_mshut_lockout = 0u;
+    g_rec_state = 0u; g_ev_type = SHTO_EV_SENTINEL; g_ev_err = 0u;
+    memset(g_slots, 0, sizeof(g_slots));
+    g_sw0 = 0u; g_sw1 = 0u; g_sw2 = 0u; g_is_open = 1u;
+    g_s1_calls = 0u; g_s2_calls = 0u; g_emerg_calls = 0u; g_leaf_calls = 0u;
+    g_sim_s1_fail_ev8 = 0; g_sim_s2_timeout = 0; g_sim_bad_fp = 0;
+}
+
+static void boot_tools(S1SdkApi *api) {
+    memset(api, 0, sizeof(*api));
+    api->abi_major          = 2u;
+    api->abi_minor          = 3u;
+    api->struct_size        = (uint32_t)sizeof(*api);
+    api->hook_bl            = mock_hook_bl;
+    api->hook_remove        = mock_hook_remove;
+    api->ui_register_plugin = s1_ui_register_plugin;
+    api->ui_show_toast      = s1_ui_show_toast;
+    api->ui_invalidate      = s1_ui_invalidate;
+    api->deinit_register    = s1_deinit_register;
+
+    (void)s1_sched_init();
+    s1_kv_host_set_io(kv_rd, kv_wr);
+    s1_kv_init(0u);
+    (void)s1_key_init();
+    (void)s1_ui_init();
+    s1_ui_set_loading_owner(2, "TOOLS.S1P");
+    assert(plugin_init(api) == 0);
+}
+
+static void test_shutoff_state_machine_and_guards(void) {
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw();
+    S1SdkApi api;
+    boot_tools(&api);
+
+    /* 1. Default OFF: power-off passes straight through with 0 MSHUT calls */
+    assert(s_shto_fp_ok == 1u && s_shto_mode == SHTO_MODE_OFF && s_shto_state == SHTO_ST_OFF);
+    (void)hook_poff_s4(0, 0, 0, 0);
+    assert(g_s1_calls == 0u && g_s2_calls == 0u);
+
+    /* 2. Arm ONCE -> reject unsafe reasons (AutoOff 0x02, LowBatt 0x04, ForcedS6 0x40) WITHOUT disarming! */
+    on_shto_mode_chg(SHTO_MODE_ONCE);
+    assert(s_shto_state == SHTO_ST_ARMED_ONCE);
+    g_poff_reason = SHTO_POFF_AUTO_OFF;
+    (void)hook_poff_s4(0, 0, 0, 0);
+    assert(s_shto_diag.last_rc == SHTO_RC_SKIP_AUTO_OFF && s_shto_state == SHTO_ST_ARMED_ONCE);
+    g_poff_reason = 0x04u;
+    (void)hook_poff_s4(0, 0, 0, 0);
+    assert(s_shto_diag.last_rc == SHTO_RC_SKIP_REASON && s_shto_state == SHTO_ST_ARMED_ONCE);
+    g_poff_reason = 0x41u; /* Forced S6 */
+    (void)hook_poff_s6(0, 0, 0, 0);
+    assert(s_shto_diag.last_rc == SHTO_RC_SKIP_REASON && s_shto_state == SHTO_ST_ARMED_ONCE);
+
+    /* 3. Low battery refuses close; AC/DC coupler (>963) permits close! */
+    g_poff_reason = SHTO_POFF_SWITCH;
+    g_batt_adc = 620u;
+    (void)hook_poff_s4(0, 0, 0, 0);
+    assert(s_shto_diag.last_rc == SHTO_RC_SKIP_LOW_BATT && g_s1_calls == 0u);
+
+    g_ac_dc_adc = 980u;
+    (void)hook_poff_s4(0, 0, 0, 0);
+    assert(s_shto_diag.last_rc == SHTO_RC_CLOSED_OK && g_s1_calls == 1u && g_s2_calls == 1u);
+    assert(g_last_s1.cb_thumb == 0u && g_last_s1.actuate_hw == 1u && g_last_s1.efcs_pre == 1u);
+    assert(g_last_s2.t1_us == 512u && g_last_s2.t2_us == (uint32_t)(512 + 768 + 100 - 200) && g_last_s2.mode == 2u);
+    /* ONCE auto-consumes back to OFF! */
+    assert(s_shto_mode == SHTO_MODE_OFF && s_shto_state == SHTO_ST_OFF);
+
+    /* 4. ALWAYS mode: persists across reboot, blocks double-fire between S4 & S6! */
+    reset_hw();
+    s1_ui_open_menu();
+    on_shto_mode_chg(SHTO_MODE_ALWAYS);
+    s1_ui_close(); /* Saves KV! */
+
+    boot_tools(&api);
+    assert(s_shto_mode == SHTO_MODE_ALWAYS && s_shto_state == SHTO_ST_ARMED_ALWAYS);
+    (void)hook_poff_s4(0, 0, 0, 0);
+    (void)hook_poff_s6(0, 0, 0, 0);
+    assert(g_s1_calls == 1u && g_s2_calls == 1u && s_shto_state == SHTO_ST_DONE_ALWAYS);
+
+    /* 5. Emergency cutoff on Stage 1 ev=8 error & Stage 2 timeout */
+    reset_hw();
+    g_sim_s1_fail_ev8 = 1;
+    on_shto_mode_chg(SHTO_MODE_ONCE);
+    (void)hook_poff_s4(0, 0, 0, 0);
+    assert(s_shto_diag.last_rc == SHTO_RC_ERR_MSHUT && g_emerg_calls == 1u && g_leaf_calls == 1u);
+
+    reset_hw();
+    g_sim_s2_timeout = 1;
+    on_shto_mode_chg(SHTO_MODE_ONCE);
+    (void)hook_poff_s4(0, 0, 0, 0);
+    assert(s_shto_diag.last_rc == SHTO_RC_ERR_TIMEOUT && g_emerg_calls == 1u && g_leaf_calls == 1u);
+
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(s_shto_state == SHTO_ST_DEINIT);
+
+    printf("[PASS] test_shutoff_state_machine_and_guards\n");
+}
+
+static void test_merged_float_hotkey(void) {
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw();
+
+    (void)s1_sched_init();
+    s1_kv_host_set_io(kv_rd, kv_wr);
+    s1_kv_init(0u);
+    (void)s1_key_init();
+    (void)s1_ui_init();
+
+    /* Register mock LUT (Slot 0, default_float_en=1, EXPOSE) + TOOLS (Slot 1, EXPOSE) */
+    static int32_t lut_en = 1;
+    static const S1UiItem lut_flt[] = {
+        { .label = "LUT 开关", .type = S1_UI_TOGGLE, .u.toggle = { &lut_en, 0 } },
+    };
+    static const S1UiPluginDesc lut_desc = {
+        .tab_title = "LUT", .main_items = lut_flt, .main_count = 1u,
+        .float_items = lut_flt, .float_count = 1u,
+        .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
+    };
+    static const S1UiPluginDesc tools_desc_flt = {
+        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 2u,
+        .float_items = s_tools_float_items, .float_count = 1u,
+        .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
+    };
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&lut_desc) == 0);
+    s1_ui_set_loading_owner(1, "TOOLS.S1P");
+    assert(s1_ui_register_plugin(&tools_desc_flt) == 1);
+
+    /* Simulate long-press on EXPOSE (b0=0x02000000, held 600ms) -> opens ONE merged float with LUT[0] then TOOLS[0]! */
+    uint32_t pkt[22];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x02000000u; pkt[1] = 0x02000000u;
+    s1_key_process_packet(pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_key_process_packet(pkt, 700u, S1_KEY_SCOPE_LIVEVIEW);
+
+    const S1UiRuntimeState *st = s1_ui_get_state();
+    assert(st->mode == S1_UI_MODE_FLOAT);
+    const S1UiItem *items[8];
+    uint16_t cnt = s1_ui_get_active_items(items, 8u);
+    assert(cnt == 2u);
+    assert(items[0] == &lut_flt[0]);
+    assert(items[1] == &s_tools_float_items[0]);
+    assert(st->active_float_idx == 0u); /* Hovering item 0 -> LUT */
+
+    /* Release EXPOSE then press RIGHT (b0=0x00000002) -> moves to item 1, active_float_idx switches to TOOLS (1)! */
+    pkt[0] = 0u; pkt[1] = 0u;
+    s1_key_process_packet(pkt, 710u, S1_KEY_SCOPE_LIVEVIEW);
+    pkt[0] = 0x00000002u; pkt[1] = 0x00000002u;
+    s1_key_process_packet(pkt, 720u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_get_active_cursor() == 1u);
+    assert(st->active_float_idx == 1u);
+
+    printf("[PASS] test_merged_float_hotkey\n");
+}
+
+int main(void) {
+    test_shutoff_state_machine_and_guards();
+    test_merged_float_hotkey();
+    printf("[ALL TOOLS.S1P HOST TESTS PASSED]\n");
+    return 0;
+}

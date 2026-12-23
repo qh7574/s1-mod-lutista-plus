@@ -571,7 +571,9 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
     if (picker != 0) {
         /* Expanded S1_UI_PICKER Full-List Header */
         uint16_t pcnt = s1_ui_picker_count(picker);
-        int32_t active_val = picker->u.picker.val ? *picker->u.picker.val : 0;
+        int32_t active_val = (picker->type == S1_UI_ENUM)
+            ? (picker->u.enm.val ? *picker->u.enm.val : 0)
+            : (picker->u.picker.val ? *picker->u.picker.val : 0);
         draw_text(surf_h, px + brand_w + 24, py + (hdr_h - (int32_t)f_tab_a) / 2,
                   f_tab_a, COL_ORANGE, picker->label);
         char cbuf[20];
@@ -743,8 +745,16 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         } else if (it->type == S1_UI_ENUM && it->u.enm.val && it->u.enm.opts && it->u.enm.count > 0u) {
             int32_t vi = *it->u.enm.val;
             if (vi < 0 || vi >= (int32_t)it->u.enm.count) vi = 0;
-            fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), (lx + lw - 24) - vx, f_sub);
-            draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
+            if (it->u.enm.count > 2u) {
+                fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), (lx + lw - 52) - vx, f_sub);
+                draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
+                draw_text(surf_h, lx + lw - 40, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, ">");
+            } else {
+                int32_t ind_x = lx + lw - (hi ? 58 : 48);
+                fit_cell_text(it->u.enm.opts[vi], fit_v, sizeof(fit_v), (ind_x - 10) - vx, f_sub);
+                draw_text(surf_h, vx, ty_sub, f_sub, sel ? COL_ORANGE : COL_WHITE, fit_v);
+                draw_text(surf_h, ind_x, ty_sub, f_sub, sel ? COL_ORANGE : COL_TEXT_MUTED, "<>");
+            }
         } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
             uint16_t pcnt = s1_ui_picker_count(it);
             int32_t vi = *it->u.picker.val;
