@@ -44,18 +44,19 @@
   - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、CDU JPEG 入口 Exact-Once 烘焙规划器、3.06 MiB `07_postboot3` 回收大内存堆、双卡槽 exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全联动。
 - **卡内插件 (`*.S1P`)**：
   - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放/自动检视自动防双重叠加）、双 LUT 叠加、自定义预设组、三层照片格调联动、**3-Core ThreadX SMP + NEON 17³/33³ 直出 JPEG 烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动）、基于 `s1_sched` 的 70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` 预烘焙。
-  - `UNLOCK.S1P`（Slot 1, Zero-FPU）：**视频录制时长解锁**（`07_postboot3` 三处 `%4 == 0` 原子字，移除 15 分钟与 29 分 59 秒上限并完整保留原厂过热/低电/满卡保护，纯 RTOS 三字录像空闲门禁，关机自动还原）+ **Slot 2 (`B:`) SD 卡 Linux `dfs` 实时状态诊断与总线修复**（默认开启回放 UHS-I 防误重挂修复，消除 ~600 ms LV→PB 卡顿，并提供实验性 Wi-Fi 保持 UHS-II 开关）；菜单页签跨语言统一显示 `UNLOCK`。
+  - `UNLOCK.S1P`（Slot 1, Zero-FPU）：**视频录制时长解锁**（`07_postboot3` 三处 `%4 == 0` 原子字，移除 15 分钟与 29 分 59 秒上限并完整保留原厂过热/低电/满卡保护，纯 RTOS 三字录像空闲门禁，关机自动还原）+ **视频规格解锁子页面**（`ALL-I 10-bit 全家桶`、**`3K Open Gate (2880×1920 3:2 59.94p/50.00p 10-bit HEVC)`** 全画幅 2×2 Binning 复用 MOV C4K 60p/50p 槽位、`HEVC 码率上限` 250M/265M 嵌套选择与孤立 QID 自动自愈）+ **Slot 2 (`B:`) SD 卡 Linux `dfs` 实时状态诊断与总线修复**（默认开启回放 UHS-I 防误重挂修复，消除 ~600 ms LV→PB 卡顿，并提供实验性 Wi-Fi 保持 UHS-II 开关）；菜单页签跨语言统一显示 `UNLOCK`。
   - `BACKUP.S1P`（Slot 2, Zero-FPU）：原厂只读加密/校准数据安全备份插件。
 
 ---
 
 ## 文档导航与使用说明
 
-项目根目录提供了三份分工明确的工程文档，请按角色与场景查阅：
+项目根目录提供了四份分工明确的工程文档，请按角色与场景查阅：
 
 | 文档 | 面向读者 | 内容与使用时机 |
 | :--- | :--- | :--- |
-| **[`USER_GUIDE.md`](USER_GUIDE.md)**<br/>实机部署与操作指南 | **实机用户** | 首次装卡与日常拍摄必读：Stage-1 前置条件、存储卡目录与 `LIST.TXT` 规范、机内建缓存 vs PC 离线 `.S1L` 对比、照片格调自动识别标签、**按键 / 拨轮 / 触摸完整对照表**、`LUT` 遥测字段解读、**`UNLOCK` 视频不限时与 SD 总线修复说明**及纯原厂回滚步骤。 |
+| **[`Deployment_Guide.md`](Deployment_Guide.md)**<br/>用户部署指南 | **首次装机 / 升级用户** | 首次部署与日常升级全流程：确认 NAND Stage-1 底座状态、原厂 V2.40 首次服务模式跳签与底座刷写、准备启动卡、机内备份核验、日常换卡升级与异常回退排查。 |
+| **[`USER_GUIDE.md`](USER_GUIDE.md)**<br/>实机部署与操作指南 | **实机用户** | 日常拍摄与插件操作手册：存储卡目录与 `LIST.TXT` 规范、机内建缓存 vs PC 离线 `.S1L` 对比、照片格调自动识别标签、**按键 / 拨轮 / 触摸完整对照表**、`LUT` 遥测字段解读、**`UNLOCK` 视频不限时 / 视频规格解锁与 SD 总线修复说明**及纯原厂回滚步骤。 |
 | **[`ARCHITECTURE.md`](ARCHITECTURE.md)**<br/>系统架构与底层技术全景 | **开发者 / 逆向研究者** | 深入理解内部实现时查阅：三层解耦架构图、开机探测与 `dram_sleep` 卸载生命周期、`03_program` 尾部 RWX 内存布局与 `07_postboot3` 3.06 MiB 堆回收、MC892 DMA→CPU VA MMU 映射表、七大核心子系统（Hook/KV/按键触摸/OpenVG UI & EVF 120fps/Still-DAG/`s1_sched`）、`LUT.S1P` 与 `UNLOCK.S1P`（含 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界）。 |
 | **[`MAINTENANCE.md`](MAINTENANCE.md)**<br/>工程维护、开发规范与排障手册 | **项目维护者 / 插件作者** | 修改代码、新增 `.S1P` 插件或排查实机异常时必读：依赖工具链与构建/栈深审计命令、**编译期自动门禁与运行时安全红线**（Zero-FPU / Zero-ARM-BLX / `.su <= 1024 B` / `%4==0` Hook）、DC-S1 V2.40 全量固件 Hook 与原子补丁台账、新插件最小开发骨架、历次真机踩坑根因复盘及装卡 SHA-256 核验流程。 |
 
@@ -136,10 +137,11 @@ S1_DEVKIT_ROOT=/path/to/lumix-s1-devkit python3 -B tools/verify_lutista_qemu.py
 
 ```text
 s1-mod-lutista-plus/
-├── README.md          # 项目总览、文档导航、构建与离线 .S1L 工具说明
-├── USER_GUIDE.md      # 实机部署、装卡结构、按键/拨轮/触摸操作对照与遥测解读
-├── ARCHITECTURE.md    # 系统分层架构、内存与 MMU 映射、核心子系统与 LUT 管线全景
-├── MAINTENANCE.md     # 维护规范、安全门禁红线、全量 Hook 台账、新插件模板与排障库
+├── README.md            # 项目总览、文档导航、构建与离线 .S1L 工具说明
+├── Deployment_Guide.md  # 首次部署、Stage-1 底座刷写、启动卡准备、日常更新与回退排查指南
+├── USER_GUIDE.md        # 实机部署、装卡结构、按键/拨轮/触摸操作对照与遥测解读
+├── ARCHITECTURE.md      # 系统分层架构、内存与 MMU 映射、核心子系统与 LUT 管线全景
+├── MAINTENANCE.md       # 维护规范、安全门禁红线、全量 Hook 台账、新插件模板与排障库
 ├── LICENSE            # GNU General Public License v2.0 or later (GPL-2.0-or-later)
 ├── assets/            # README 嵌入的 QEMU LCD 实录截图
 ├── firmware/

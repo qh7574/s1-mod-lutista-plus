@@ -75,6 +75,18 @@ static uint32_t g_mock_now_ms    = 0u;
 static uint32_t g_fw_bus_w0      = S1_FP_SLOT_SET_BUS_W0;
 static uint32_t g_pb3_magic      = S1_DOMAIN_PB3_MAGIC;
 static uint32_t g_pb3_data_ok    = S1_PB3_DATA_VMA_MAGIC;
+static uint32_t g_pb1_magic      = S1_DOMAIN_PB1_MAGIC;
+static uint32_t g_og3k_60_vals[OG3K_60_U32_COUNT];
+static uint32_t g_og3k_50_vals[OG3K_50_U32_COUNT];
+static uint16_t g_og3k_detour_hw[OG3K_DETOUR_COUNT][2];
+static uint16_t g_og3k_pb1_60[28];
+static uint16_t g_og3k_pb1_50[28];
+static uint16_t g_og3k_pb1_d60[28];
+static uint16_t g_og3k_pb1_d50[28];
+static uint32_t g_og3k_lut_2b    = 0x12u;
+static uint32_t g_og3k_lut_2c    = 0x12u;
+static uint32_t g_og3k_pb3_vcl_w0 = S1_OG3K_PB3_VCL_STOCK_W0;
+static uint32_t g_og3k_pb3_vcl_w2 = S1_OG3K_PB3_VCL_STOCK_W2;
 static uint32_t g_vid_words[3]   = {
     S1_VID_CAP_MAIN_STOCK, S1_VID_CAP_REGION_STOCK, S1_VID_CAP_C24_STOCK
 };
@@ -228,6 +240,18 @@ static uint8_t mock_rd_u8(uint32_t va) {
 }
 
 static uint16_t mock_rd_u16(uint32_t va) {
+    for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
+        if (va == k_og3k_detours[i].va)      return g_og3k_detour_hw[i][0];
+        if (va == k_og3k_detours[i].va + 2u) return g_og3k_detour_hw[i][1];
+    }
+    if (va >= S1_OG3K_PB1_T4_60P_VA && va < S1_OG3K_PB1_T4_60P_VA + 56u)
+        return g_og3k_pb1_60[(va - S1_OG3K_PB1_T4_60P_VA) / 2u];
+    if (va >= S1_OG3K_PB1_T4_50P_VA && va < S1_OG3K_PB1_T4_50P_VA + 56u)
+        return g_og3k_pb1_50[(va - S1_OG3K_PB1_T4_50P_VA) / 2u];
+    if (va >= S1_OG3K_PB1_DTL_60P_VA && va < S1_OG3K_PB1_DTL_60P_VA + 56u)
+        return g_og3k_pb1_d60[(va - S1_OG3K_PB1_DTL_60P_VA) / 2u];
+    if (va >= S1_OG3K_PB1_DTL_50P_VA && va < S1_OG3K_PB1_DTL_50P_VA + 56u)
+        return g_og3k_pb1_d50[(va - S1_OG3K_PB1_DTL_50P_VA) / 2u];
     if (va >= S1_RAM_LIVE_REC_MENU && va < S1_RAM_LIVE_REC_MENU + (S1_LIVE_REC_MENU_MAX + 1u) * 8u) {
         uint32_t off = va - S1_RAM_LIVE_REC_MENU;
         uint32_t idx = off / 8u;
@@ -248,6 +272,26 @@ static uint16_t mock_rd_u16(uint32_t va) {
 }
 
 static void mock_wr_u16(uint32_t va, uint16_t val) {
+    for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
+        if (va == k_og3k_detours[i].va)      { g_og3k_detour_hw[i][0] = val; return; }
+        if (va == k_og3k_detours[i].va + 2u) { g_og3k_detour_hw[i][1] = val; return; }
+    }
+    if (va >= S1_OG3K_PB1_T4_60P_VA && va < S1_OG3K_PB1_T4_60P_VA + 56u) {
+        g_og3k_pb1_60[(va - S1_OG3K_PB1_T4_60P_VA) / 2u] = val;
+        return;
+    }
+    if (va >= S1_OG3K_PB1_T4_50P_VA && va < S1_OG3K_PB1_T4_50P_VA + 56u) {
+        g_og3k_pb1_50[(va - S1_OG3K_PB1_T4_50P_VA) / 2u] = val;
+        return;
+    }
+    if (va >= S1_OG3K_PB1_DTL_60P_VA && va < S1_OG3K_PB1_DTL_60P_VA + 56u) {
+        g_og3k_pb1_d60[(va - S1_OG3K_PB1_DTL_60P_VA) / 2u] = val;
+        return;
+    }
+    if (va >= S1_OG3K_PB1_DTL_50P_VA && va < S1_OG3K_PB1_DTL_50P_VA + 56u) {
+        g_og3k_pb1_d50[(va - S1_OG3K_PB1_DTL_50P_VA) / 2u] = val;
+        return;
+    }
     if (va >= S1_RAM_LIVE_REC_MENU && va < S1_RAM_LIVE_REC_MENU + (S1_LIVE_REC_MENU_MAX + 1u) * 8u) {
         uint32_t off = va - S1_RAM_LIVE_REC_MENU;
         uint32_t idx = off / 8u;
@@ -278,7 +322,20 @@ static uint32_t mock_rd_u32(uint32_t va) {
     if (va == S1_LIT_TPL_PAL2_VA)      return g_lit_ptrs[5];
     if (va >= S1_JT_QID_TO_FMT_BASE && va < S1_JT_QID_TO_FMT_BASE + 220u * 4u)
         return g_fmt_jt[(va - S1_JT_QID_TO_FMT_BASE) / 4u];
+    if (va == S1_DOMAIN_PB1_BASE)      return g_pb1_magic;
+    if (va == S1_OG3K_SENSOR_LUT_VA + 0x2Bu * 4u) return g_og3k_lut_2b;
+    if (va == S1_OG3K_SENSOR_LUT_VA + 0x2Cu * 4u) return g_og3k_lut_2c;
+    for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
+        if (va == k_og3k_detours[i].va)
+            return ((uint32_t)g_og3k_detour_hw[i][1] << 16u) | (uint32_t)g_og3k_detour_hw[i][0];
+    }
+    for (uint32_t i = 0u; i < OG3K_60_U32_COUNT; ++i)
+        if (va == k_og3k_60_u32[i].va) return g_og3k_60_vals[i];
+    for (uint32_t i = 0u; i < OG3K_50_U32_COUNT; ++i)
+        if (va == k_og3k_50_u32[i].va) return g_og3k_50_vals[i];
     if (va == S1_DOMAIN_PB3_BASE)      return g_pb3_magic;
+    if (va == S1_OG3K_PB3_VCL_C4K_VA)      return g_og3k_pb3_vcl_w0;
+    if (va == S1_OG3K_PB3_VCL_C4K_VA + 8u) return g_og3k_pb3_vcl_w2;
     if (va == S1_PB3_DATA_VMA_CHECK)   return g_pb3_data_ok;
     if (va == S1_VID_CAP_MAIN_VA)      return g_vid_words[0];
     if (va == S1_VID_CAP_REGION_VA)    return g_vid_words[1];
@@ -309,7 +366,19 @@ static uint32_t mock_rd_u32(uint32_t va) {
 }
 
 static void mock_wr_u32(uint32_t va, uint32_t val) {
+    for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
+        if (va == k_og3k_detours[i].va) {
+            g_og3k_detour_hw[i][0] = (uint16_t)(val & 0xFFFFu);
+            g_og3k_detour_hw[i][1] = (uint16_t)(val >> 16u);
+            return;
+        }
+    }
+    for (uint32_t i = 0u; i < OG3K_60_U32_COUNT; ++i)
+        if (va == k_og3k_60_u32[i].va) { g_og3k_60_vals[i] = val; return; }
+    for (uint32_t i = 0u; i < OG3K_50_U32_COUNT; ++i)
+        if (va == k_og3k_50_u32[i].va) { g_og3k_50_vals[i] = val; return; }
     if (va == S1_VID_CAP_MAIN_VA)        { g_vid_words[0] = val; return; }
+    if (va == S1_OG3K_PB3_VCL_C4K_VA)    { g_og3k_pb3_vcl_w0 = val; return; }
     if (va == S1_VID_CAP_REGION_VA)      { g_vid_words[1] = val; return; }
     if (va == S1_VID_CAP_C24_VA)         { g_vid_words[2] = val; return; }
     if (va == S1_LIT_TPL_NTSC_VA)        { g_lit_ptrs[0] = val; return; }
@@ -396,6 +465,31 @@ static void reset_hw_state(void) {
     }
     mock_orig_rec_menu_build();
 
+    g_pb1_magic           = S1_DOMAIN_PB1_MAGIC;
+    g_og3k_lut_2b         = 0x12u;
+    g_og3k_lut_2c         = 0x12u;
+    g_og3k_pb3_vcl_w0     = S1_OG3K_PB3_VCL_STOCK_W0;
+    g_og3k_pb3_vcl_w2     = S1_OG3K_PB3_VCL_STOCK_W2;
+    for (uint32_t i = 0u; i < OG3K_60_U32_COUNT; ++i) g_og3k_60_vals[i] = k_og3k_60_u32[i].stock_val;
+    for (uint32_t i = 0u; i < OG3K_50_U32_COUNT; ++i) g_og3k_50_vals[i] = k_og3k_50_u32[i].stock_val;
+    for (uint32_t i = 0u; i < OG3K_DETOUR_COUNT; ++i) {
+        g_og3k_detour_hw[i][0] = k_og3k_detours[i].stock_hw1;
+        g_og3k_detour_hw[i][1] = k_og3k_detours[i].stock_hw2;
+    }
+    {
+        const char *s60  = "4096x2160,60p,420/10bit";
+        const char *s50  = "4096x2160,50p,420/10bit";
+        const char *sd60 = "4096x2160,60p";
+        const char *sd50 = "4096x2160,50p";
+        memset(g_og3k_pb1_60,  0, sizeof(g_og3k_pb1_60));
+        memset(g_og3k_pb1_50,  0, sizeof(g_og3k_pb1_50));
+        memset(g_og3k_pb1_d60, 0, sizeof(g_og3k_pb1_d60));
+        memset(g_og3k_pb1_d50, 0, sizeof(g_og3k_pb1_d50));
+        for (uint32_t i = 0u; s60[i];  ++i) g_og3k_pb1_60[i]  = (uint16_t)(uint8_t)s60[i];
+        for (uint32_t i = 0u; s50[i];  ++i) g_og3k_pb1_50[i]  = (uint16_t)(uint8_t)s50[i];
+        for (uint32_t i = 0u; sd60[i]; ++i) g_og3k_pb1_d60[i] = (uint16_t)(uint8_t)sd60[i];
+        for (uint32_t i = 0u; sd50[i]; ++i) g_og3k_pb1_d50[i] = (uint16_t)(uint8_t)sd50[i];
+    }
     g_pb3_magic           = S1_DOMAIN_PB3_MAGIC;
     g_pb3_data_ok         = S1_PB3_DATA_VMA_MAGIC;
     g_vid_words[0]        = S1_VID_CAP_MAIN_STOCK;
@@ -686,16 +780,18 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     S1SdkApi api;
     boot_core_and_unlock(&api);
 
-    /* 0. Subpage placement right below UI_VID_UNLIM: System Frequency & 5K 4:3 removed, 3 clean rows! */
+    /* 0. Subpage placement right below UI_VID_UNLIM: 3K Open Gate sits directly below ALL-I! */
     assert(s_unlock_items[UI_VID_UNLIM].type == S1_UI_TOGGLE);
     assert(s_unlock_items[UI_VID_SPEC].type == S1_UI_SUBPAGE);
     assert(UI_VID_SPEC == UI_VID_UNLIM + 1);
     assert(s_unlock_items[UI_VID_SPEC].u.subpage.page == &s_vspec_page);
-    assert(s_vspec_page.count == 3u);
+    assert(s_vspec_page.count == 4u);
     assert(s_vspec_items[VSPEC_UI_ALLI].type == S1_UI_TOGGLE);
+    assert(s_vspec_items[VSPEC_UI_OG3K].type == S1_UI_TOGGLE);
+    assert(VSPEC_UI_OG3K == VSPEC_UI_ALLI + 1);
     assert(s_vspec_items[VSPEC_UI_HEVC_BR].type == S1_UI_PICKER);
     assert(s_vspec_items[VSPEC_UI_STAT].type == S1_UI_INFO);
-    assert(s_vspec_menu_hooked == 1u &&
+    assert(s_vspec_menu_hooked == 1u && s_og3k_anchors_ok == 1u &&
            s_vspec_lit_ok == 1u && s_vspec_fmt_jt_ok == 1u && s_vspec_hevc_ok == 1u);
 
     char sbuf[64];
@@ -883,6 +979,73 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     assert(s_vspec_alli_en == 0 && g_set_qid_calls == 0u);
     tick_to(180u);
     assert(g_set_qid_calls == 1u && g_cur_qid == 0x008Du);
+
+    /* 6. 3K Open Gate (2880x1920 59.94p / 50.00p): NTSC/PAL dynamic sync, detours, PB1 T4 strings,
+     *    REC-idle lock, KV persistence (_u7), and 100% stock restore on OFF / dram_sleep! */
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw_state();
+    boot_core_and_unlock(&api);
+    assert(s_og3k_anchors_ok == 1u && s_og3k_en == 0 && s_og3k_active_mask == 0u);
+
+    /* Enable in NTSC (PAL_FLAG == 0) -> patches C4K 60p ENC/TILE, installs 16 detours, updates 60p PB1 label! */
+    g_pal_flag = 0u;
+    on_vspec_og3k_chg(1);
+    assert(s_og3k_en == 1 && s_og3k_active_mask == OG3K_BIT_60 && s_og3k_mask == OG3K_BIT_60);
+    assert(g_og3k_60_vals[0] == 2880u && g_og3k_60_vals[1] == 1920u && g_og3k_60_vals[4] == 10800u);
+    assert(g_og3k_50_vals[0] == 60u); /* PAL TG stays stock in NTSC! */
+    assert(g_og3k_pb1_60[0] == (uint16_t)'2' && g_og3k_pb1_60[1] == (uint16_t)'8');
+    assert(g_og3k_pb1_50[0] == (uint16_t)'4');
+    /* Verify detour 0 (0x002F7024) holds valid Thumb-2 B.W opcode & PB3 VCL (0x01699348) holds ARM32 B! */
+    assert((g_og3k_detour_hw[0][0] & 0xF800u) == 0xF000u && (g_og3k_detour_hw[0][1] & 0xD000u) == 0x9000u);
+    assert(s_og3k_pb3_ok == 1u && (g_og3k_pb3_vcl_w0 & 0xFF000000u) == 0xEA000000u);
+
+    /* PB3 VCL reload self-heal: simulate PB3 reloading back to stock mov r3,#4096 -> heal tick re-patches! */
+    g_og3k_pb3_vcl_w0 = S1_OG3K_PB3_VCL_STOCK_W0;
+    tick_to(250u);
+    assert((g_og3k_pb3_vcl_w0 & 0xFF000000u) == 0xEA000000u);
+
+    /* Switch NTSC -> PAL while ON -> heal timer (250ms) swaps 60p back to stock & patches 50p TG/ENC/TILE/PB1! */
+    g_pal_flag = 1u;
+    tick_to(500u);
+    assert(s_og3k_active_mask == OG3K_BIT_50 && s_og3k_mask == OG3K_BIT_50);
+    assert(g_og3k_60_vals[0] == 4096u && g_og3k_50_vals[0] == 50u && g_og3k_50_vals[4] == 5000u);
+    assert(g_og3k_50_vals[5] == 2880u && g_og3k_50_vals[6] == 1920u);
+    assert(g_og3k_pb1_60[0] == (uint16_t)'4' && g_og3k_pb1_50[0] == (uint16_t)'2');
+
+    /* PB1 reload self-heal: simulate PB1 resetting 50p label back to '4' -> next heal tick restores '2'! */
+    g_og3k_pb1_50[0] = (uint16_t)'4';
+    g_og3k_pb1_50[1] = (uint16_t)'0';
+    g_og3k_pb1_50[2] = (uint16_t)'9';
+    g_og3k_pb1_50[3] = (uint16_t)'6';
+    g_og3k_pb1_50[5] = (uint16_t)'2';
+    g_og3k_pb1_50[6] = (uint16_t)'1';
+    g_og3k_pb1_50[7] = (uint16_t)'6';
+    g_og3k_pb1_50[8] = (uint16_t)'0';
+    tick_to(750u);
+    assert(g_og3k_pb1_50[0] == (uint16_t)'2' && g_og3k_pb1_50[1] == (uint16_t)'8');
+
+    /* Active REC guard refuses toggling 3K Open Gate OFF */
+    g_rec_state = 2u;
+    on_vspec_og3k_chg(0);
+    assert(s_og3k_en == 1 && s_og3k_active_mask == OG3K_BIT_50);
+    g_rec_state = 0u;
+
+    /* Persist _u7 via UI close -> dram_sleep restores all 16 detours + PB3 VCL + TG/ENC/TILE + PB1 back to 100% stock! */
+    s1_ui_open_menu();
+    s1_ui_close();
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(s_og3k_active_mask == 0u && s_og3k_mask == 0u && s_og3k_heal_tid == S1_SCHED_INVALID_ID);
+    assert(g_og3k_50_vals[0] == 60u && g_og3k_50_vals[5] == 4096u && g_og3k_pb1_50[0] == (uint16_t)'4');
+    assert(g_og3k_pb3_vcl_w0 == S1_OG3K_PB3_VCL_STOCK_W0);
+    assert(g_og3k_detour_hw[0][0] == k_og3k_detours[0].stock_hw1 &&
+           g_og3k_detour_hw[0][1] == k_og3k_detours[0].stock_hw2);
+
+    /* Cold reboot reloads _u7 = 1 and auto-applies at +180 ms! */
+    boot_core_and_unlock(&api);
+    assert(s_og3k_en == 1 && s_og3k_active_mask == 0u);
+    tick_to(180u);
+    assert(s_og3k_active_mask == OG3K_BIT_50 && g_og3k_50_vals[5] == 2880u);
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
 
     printf("[PASS] test_video_spec_unlock_subpage_and_subsets\n");
 }

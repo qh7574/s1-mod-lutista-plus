@@ -263,6 +263,22 @@
 #define S1_FP_PB3_ALLI_BPS_W0      0xFC17F004u /* bl 0x013f7ef6 */
 #define S1_VA_PB3_ALLI_THRESH      0x013F3960u /* Literal 400000000u compared at 0x013F36CC */
 
+/* --- 3K Open Gate (2880x1920 3:2 59.94p / 50.00p 10-bit HEVC, repurposes C4K 60p/50p 0x00D8/0x00D9) --- */
+#define S1_RAM_CUR_REC_FMT         0x02903A22u /* u8: active Rec File Format (6=MOV) read by 0x004AB0CE */
+#define S1_RAM_CUR_MOV_QID         0x02904264u /* u16: active MOV QID read by 0x004ACE76 (0x028FF950+0x4914) */
+#define S1_RAM_HDMI_RAW_QID        0x02904686u /* u16: HDMI RAW override QID read by 0x004ACE76 */
+#define S1_OG3K_SENSOR_LUT_VA      0x00CDB180u /* u32[w2] -> sensor mode (0x2B/0x2C -> 0x12 -> 0x07) */
+#define S1_OG3K_TG_MODE07_BASE     0x00CE36A8u /* Stock 2x2 binned full-sensor mode 0x07 TG struct */
+#define S1_OG3K_TG_TBL_FPS_VA      0x00CE8AD0u /* u32: mode 0x07 TG_TBL fps_x100 (5994 <-> 5000) */
+#define S1_OG3K_PB1_T4_60P_VA      0x011BB29Cu /* UTF-16LE: "4096x2160,60p,420/10bit" <-> "2880x1920,60p,420/10bit" */
+#define S1_OG3K_PB1_T4_50P_VA      0x011BB35Au /* UTF-16LE: "4096x2160,50p,420/10bit" <-> "2880x1920,50p,420/10bit" */
+#define S1_OG3K_PB1_DTL_60P_VA     0x011BAFF0u /* UTF-16LE: "4096x2160,60p" <-> "2880x1920,60p" */
+#define S1_OG3K_PB1_DTL_50P_VA     0x011BB044u /* UTF-16LE: "4096x2160,50p" <-> "2880x1920,50p" */
+/* 07_postboot3.bin ARM32 StcRcpManager::getResolution(UW&, UW&) const C4K branch (4096x2160 -> 2880x1920) */
+#define S1_OG3K_PB3_VCL_C4K_VA     0x01699348u /* %4==0 ARM32: mov r3, #4096; str r3, [r5]; mov r3, #2160; str r3, [r4]; pop {r4..r6,pc} */
+#define S1_OG3K_PB3_VCL_STOCK_W0   0xE3A03A01u /* mov r3, #4096 */
+#define S1_OG3K_PB3_VCL_STOCK_W2   0xE3A03E87u /* mov r3, #2160 @ 0x01699350 */
+
 /* --- Native Official Panasonic FDL Vector Font Engine (05_postboot1.bin) --- */
 #define S1_FDL_ENGINE_PTR_VA       0x04795260u /* FDL engine handle */
 #define S1_FDL_CTX8_PTR_VA         0x04795264u /* Mode-0 / alt FDL ctx */

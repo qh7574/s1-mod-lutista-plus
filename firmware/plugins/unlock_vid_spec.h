@@ -28,6 +28,7 @@
 #include <stdint.h>
 #include "s1_sdk_abi.h"
 #include "s1_fw_syms.h"
+#include "unlock_og3k.h"
 
 #define VSPEC_TPL_MAX          160u /* Max halfwords per expanded QID whitelist (< 255 stock cap) */
 #define VSPEC_HEVC_MODE_COUNT  10u
@@ -68,12 +69,12 @@ static const VspecHevcMode k_vspec_hevc_modes[VSPEC_HEVC_MODE_COUNT] = {
     { 0x007AC4D0u, 0x0079459Cu, 0x00789D78u, 210u, 0x1055u }, /* 5.4K 25.00p (89 MiB) */
     { 0x007AC544u, 0x007945A8u, 0x0078A4C4u, 265u, 0x1056u }, /* 5.9K 29.97p (83 MiB) */
     { 0x007AC5B8u, 0x007945B4u, 0x0078AC10u, 210u, 0x1057u }, /* 5.9K 25.00p (89 MiB) */
-    { 0x007AC714u, 0x007945D8u, 0x0078C1F4u, 265u, 0x105Eu }, /* C4K  59.94p (71 MiB) */
-    { 0x007AC788u, 0x007945E4u, 0x0078C940u, 265u, 0x105Fu }, /* C4K  50.00p (71 MiB) */
-    { 0x007AC7FCu, 0x007945F0u, 0x0078D08Cu, 265u, 0x1060u }, /* UHD  59.94p (71 MiB) */
-    { 0x007AC870u, 0x007945FCu, 0x0078D7D8u, 265u, 0x1061u }, /* UHD  50.00p (71 MiB) */
-    { 0x007AC9CCu, 0x00794620u, 0x0078EDBCu, 265u, 0x1064u }, /* 4K-A 59.94p (71 MiB) */
-    { 0x007ACA40u, 0x0079462Cu, 0x0078F508u, 265u, 0x1065u }, /* 4K-A 50.00p (71 MiB) */
+    { 0x007AC714u, 0x007945D8u, 0x0078C1F4u, 265u, 0x105Eu }, /* C4K  48.00p (71 MiB) */
+    { 0x007AC788u, 0x007945E4u, 0x0078C940u, 265u, 0x105Fu }, /* C4K  47.95p (71 MiB) */
+    { 0x007AC7FCu, 0x007945F0u, 0x0078D08Cu, 265u, 0x1060u }, /* UHD  48.00p (71 MiB) */
+    { 0x007AC870u, 0x007945FCu, 0x0078D7D8u, 265u, 0x1061u }, /* UHD  47.95p (71 MiB) */
+    { 0x007AC9CCu, 0x00794620u, 0x0078EDBCu, 265u, 0x1064u }, /* 4K-A 48.00p (71 MiB) */
+    { 0x007ACA40u, 0x0079462Cu, 0x0078F508u, 265u, 0x1065u }, /* 4K-A 47.95p (71 MiB) */
 };
 
 /* Clean, 100% UI-complete ALL-I 10-bit MOV QIDs (all 9/9 PB1 detail/icon tables verified!).
@@ -598,6 +599,7 @@ static void vspec_boot_deferred_cb(void *ctx) {
                 s_vspec_applied_hevc_br = (int32_t)VSPEC_BR_200;
             }
         }
+        og3k_boot_apply();
         if (s_vspec_menu_hooked && s_vspec_lit_ok && s_vspec_fmt_jt_ok &&
             s_vspec_alli_en && s_vspec_pb3_hooked) {
             hal_trigger_rec_menu_build();
@@ -606,7 +608,7 @@ static void vspec_boot_deferred_cb(void *ctx) {
         if (!need_retry && vspec_heal_orphaned_qid() && s_vspec_menu_hooked) {
             hal_trigger_rec_menu_build();
         }
-    } else if (s_vspec_hevc_br != (int32_t)VSPEC_BR_200) {
+    } else if (s_vspec_hevc_br != (int32_t)VSPEC_BR_200 || s_og3k_en) {
         need_retry = 1;
     }
 
@@ -702,7 +704,7 @@ static void fmt_vspec_summary(char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
     buf[0] = '\0';
 
-    int any = (s_vspec_alli_en || s_vspec_hevc_br != (int32_t)VSPEC_BR_200);
+    int any = (s_vspec_alli_en || s_og3k_en || s_vspec_hevc_br != (int32_t)VSPEC_BR_200);
     if (!any) {
         (void)str_append(buf, 0u, cap, "原厂|Stock");
         return;
@@ -711,6 +713,10 @@ static void fmt_vspec_summary(char *buf, uint32_t cap) {
     uint32_t p = 0u;
     if (s_vspec_alli_en)
         p = str_append(buf, p, cap, s_vspec_pb3_hooked ? "ALL-I" : "ALL-I?");
+    if (s_og3k_en) {
+        if (p > 0u) p = str_append(buf, p, cap, " ");
+        p = str_append(buf, p, cap, s_og3k_active_mask ? "3K" : "3K?");
+    }
     if (s_vspec_hevc_br == (int32_t)VSPEC_BR_250) {
         if (p > 0u) p = str_append(buf, p, cap, " ");
         p = str_append(buf, p, cap, "250M");
@@ -734,28 +740,38 @@ static void fmt_vspec_status(char *buf, uint32_t cap) {
             s_vspec_pb3_mismatch ? "PB3指纹不匹配|PB3 Mismatch" : "等待PB3就绪|Wait PB3");
         return;
     }
-    int any = ((s_vspec_alli_en && s_vspec_pb3_hooked) || s_vspec_hevc_applied > 200u);
+    int any = ((s_vspec_alli_en && s_vspec_pb3_hooked) || s_og3k_active_mask != 0u || s_vspec_hevc_applied > 200u);
     if (!any) {
         (void)str_append(buf, 0u, cap, "原厂规格|Stock");
         return;
     }
 
     uint32_t p = 0u;
-    p = str_append(buf, p, cap, "已注入+");
-    p = str_append_u32(buf, p, cap, s_vspec_last_injected);
-    if (s_vspec_pb3_hooked)
-        p = str_append(buf, p, cap, " 400M护");
+    if (s_vspec_alli_en && s_vspec_pb3_hooked) {
+        p = str_append(buf, p, cap, "ALL-I+");
+        p = str_append_u32(buf, p, cap, s_vspec_last_injected);
+    }
+    if (s_og3k_active_mask != 0u) {
+        if (p > 0u) p = str_append(buf, p, cap, " ");
+        p = str_append(buf, p, cap, (s_og3k_active_mask & OG3K_BIT_50) ? "3K50p" : "3K60p");
+    }
     if (s_vspec_hevc_applied > 200u) {
-        p = str_append(buf, p, cap, " ");
+        if (p > 0u) p = str_append(buf, p, cap, " ");
         p = str_append_u32(buf, p, cap, s_vspec_hevc_applied);
         p = str_append(buf, p, cap, "M");
     }
-    p = str_append(buf, p, cap, "|+");
-    p = str_append_u32(buf, p, cap, s_vspec_last_injected);
-    if (s_vspec_pb3_hooked)
-        p = str_append(buf, p, cap, " PB3:OK");
+    p = str_append(buf, p, cap, "|");
+    uint32_t p_en = p;
+    if (s_vspec_alli_en && s_vspec_pb3_hooked) {
+        p = str_append(buf, p, cap, "ALL-I+");
+        p = str_append_u32(buf, p, cap, s_vspec_last_injected);
+    }
+    if (s_og3k_active_mask != 0u) {
+        if (p > p_en) p = str_append(buf, p, cap, " ");
+        p = str_append(buf, p, cap, (s_og3k_active_mask & OG3K_BIT_50) ? "3K50p" : "3K60p");
+    }
     if (s_vspec_hevc_applied > 200u) {
-        p = str_append(buf, p, cap, " ");
+        if (p > p_en) p = str_append(buf, p, cap, " ");
         p = str_append_u32(buf, p, cap, s_vspec_hevc_applied);
         p = str_append(buf, p, cap, "M");
     }
@@ -771,6 +787,7 @@ static const char *const k_vspec_br_opts[3] = {
 
 enum {
     VSPEC_UI_ALLI = 0,
+    VSPEC_UI_OG3K,
     VSPEC_UI_HEVC_BR,
     VSPEC_UI_STAT,
     VSPEC_UI_COUNT
@@ -781,6 +798,11 @@ static S1UiItem s_vspec_items[VSPEC_UI_COUNT] = {
         .type = S1_UI_TOGGLE, .flags = S1_UI_FLAG_PERSIST, .persist_id = 6u,
         .label = "ALL-I 10-bit 全家桶|ALL-I 10-bit Pack",
         .u.toggle = { &s_vspec_alli_en, on_vspec_alli_chg }
+    },
+    [VSPEC_UI_OG3K] = {
+        .type = S1_UI_TOGGLE, .flags = S1_UI_FLAG_PERSIST, .persist_id = 7u,
+        .label = "3K Open Gate (60p/50p)|3K Open Gate (60p/50p)",
+        .u.toggle = { &s_og3k_en, on_vspec_og3k_chg }
     },
     [VSPEC_UI_HEVC_BR] = {
         .type = S1_UI_PICKER, .flags = S1_UI_FLAG_PERSIST, .persist_id = 8u,
@@ -823,12 +845,14 @@ static void vspec_reset_defaults(void) {
     s_vspec_hevc_br         = (int32_t)VSPEC_BR_200;
     s_vspec_applied_alli    = 0;
     s_vspec_applied_hevc_br = (int32_t)VSPEC_BR_200;
+    og3k_reset_defaults();
 }
 
 static void vspec_init_hooks_and_schedule(const S1SdkApi *api) {
     s_vspec_lit_ok    = (uint8_t)vspec_verify_lit_pools();
     s_vspec_fmt_jt_ok = (uint8_t)vspec_verify_fmt_jt();
     s_vspec_hevc_ok   = (uint8_t)vspec_verify_hevc_tables();
+    og3k_init();
 
     /* Install verified %4==0 inline hook on 0x004170B8 (Rec Quality menu builder) */
     if (api->hook_inline && hal_rd_u32(S1_FW_REC_MENU_BUILD) == S1_FP_REC_MENU_BUILD_W0) {
@@ -838,10 +862,10 @@ static void vspec_init_hooks_and_schedule(const S1SdkApi *api) {
     }
 
     /* Always schedule one lightweight +180 ms uiTSK boot pass:
-     *   - Restores persisted ALL-I / HEVC settings (with PB3 retry if needed)
+     *   - Restores persisted ALL-I / 3K Open Gate / HEVC settings (with PB3 retry if needed)
      *   - Zero-op when stock, or self-heals any orphaned ALL-I QID left in NVRAM! */
     if (api->sched_post_deferred) {
-        int any_persisted = (s_vspec_alli_en || s_vspec_hevc_br != (int32_t)VSPEC_BR_200);
+        int any_persisted = (s_vspec_alli_en || s_og3k_en || s_vspec_hevc_br != (int32_t)VSPEC_BR_200);
         s_vspec_pb3_retry_left = any_persisted ? VID_BOOT_RETRY_MAX : 0u;
         (void)api->sched_post_deferred(180u, vspec_boot_deferred_cb, 0);
     }
@@ -850,6 +874,9 @@ static void vspec_init_hooks_and_schedule(const S1SdkApi *api) {
 static void vspec_on_deinit(uint32_t reason) {
     s_vspec_pb3_retry_left = 0u;
     int power_off = (reason == S1_DEINIT_POWER_OFF) ? 1 : 0;
+
+    /* 0. Restore 3K Open Gate detours, ENC/TILE/TG tables, and PB1 UTF-16LE strings */
+    og3k_on_deinit(reason);
 
     /* 1. Restore 0x0058EB44 QID->rec_file_fmt jump table back to stock */
     if (s_vspec_jt_active)
