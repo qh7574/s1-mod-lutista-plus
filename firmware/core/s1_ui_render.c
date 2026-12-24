@@ -213,6 +213,13 @@ static void rgba8_to_f32v(uint32_t rgba, uint32_t out[4]) {
 #define COL_TEXT_MUTED   0x808A9AFFu
 #define COL_BLACK        0x000000FFu
 #define COL_TOAST_WARN   0x9A3412EEu
+#define COL_HUD_IDLE     0xE2E8F0CCu /* Standby focus box: crisp translucent white */
+#define COL_HUD_ARMED    0xFACC15FFu /* Armed half-press: vivid amber-yellow */
+#define COL_HUD_TRIG     0x22C55EFFu /* Triggered / in-focus: vivid emerald green */
+#define COL_HUD_LOCKED   0x4ADE80CCu /* Single-shot latched: soft green */
+#define COL_HUD_BG       0x080A0EC8u /* Translucent dark meter trough */
+#define COL_HUD_SHADOW   0x000000B0u /* 1px contrast shadow for bright scenes */
+#define COL_HUD_BASE     0x38BDF8FFu /* Intrusion baseline tick: sky blue */
 #define COL_TOAST_INFO   0x141923EEu
 
 static void reset_gpu_handles(void) {
@@ -1148,9 +1155,122 @@ static int render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     return 1;
 }
 
+/* Lightweight Live View HUD Overlay (e.g. Trap Focus box + right-side vertical meter).
+ * Pure integer input -> OpenVG rendering (keeps plugins 100% Zero-FPU!).
+ * Auto-scales cleanly across Rear LCD (1024x682), EVF 60fps (1600x1200) and EVF 120fps (1600x600). */
+static void render_lv_hud(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiLvHudBox *hud) {
+    if (!hud || !hud->visible) return;
+    int hi = (vp_w >= 1200) ? 1 : 0;
+
+    int32_t x1 = (int32_t)hud->x1_permille * vp_w / 1000;
+    int32_t y1 = (int32_t)hud->y1_permille * vp_h / 1000;
+    int32_t x2 = (int32_t)hud->x2_permille * vp_w / 1000;
+    int32_t y2 = (int32_t)hud->y2_permille * vp_h / 1000;
+    if (x1 < 4) x1 = 4;
+    if (y1 < 4) y1 = 4;
+    if (x2 > vp_w - 4) x2 = vp_w - 4;
+    if (y2 > vp_h - 4) y2 = vp_h - 4;
+    int32_t bw = x2 - x1;
+    int32_t bh = y2 - y1;
+    if (bw < 16 || bh < 16) return;
+
+    uint32_t box_col = COL_HUD_IDLE;
+    if (hud->state == S1_LV_HUD_ST_ARMED)          box_col = COL_HUD_ARMED;
+    else if (hud->state == S1_LV_HUD_ST_TRIGGERED) box_col = COL_HUD_TRIG;
+    else if (hud->state == S1_LV_HUD_ST_LOCKED)    box_col = COL_HUD_LOCKED;
+
+    /* 1. Focus Region Box: subtle dark outer halo + crisp inner frame + corner L-ticks */
+    int32_t t = hi ? 3 : 2;
+    draw_rect(surf_h, x1 - 1, y1 - 1, bw + 2, bh + 2, COL_HUD_SHADOW, VG_STROKE_PATH);
+    draw_rect(surf_h, x1, y1, bw, bh, box_col, VG_STROKE_PATH);
+
+    int32_t cl = bw / 5;
+    int32_t ch = bh / 5;
+    if (cl > (hi ? 20 : 14)) cl = hi ? 20 : 14;
+    if (ch > (hi ? 20 : 14)) ch = hi ? 20 : 14;
+    if (cl < 6) cl = 6;
+    if (ch < 6) ch = 6;
+    /* Top-left */
+    draw_rect(surf_h, x1, y1, cl, t, box_col, VG_FILL_PATH);
+    draw_rect(surf_h, x1, y1, t, ch, box_col, VG_FILL_PATH);
+    /* Top-right */
+    draw_rect(surf_h, x2 - cl, y1, cl, t, box_col, VG_FILL_PATH);
+    draw_rect(surf_h, x2 - t, y1, t, ch, box_col, VG_FILL_PATH);
+    /* Bottom-left */
+    draw_rect(surf_h, x1, y2 - t, cl, t, box_col, VG_FILL_PATH);
+    draw_rect(surf_h, x1, y2 - ch, t, ch, box_col, VG_FILL_PATH);
+    /* Bottom-right */
+    draw_rect(surf_h, x2 - cl, y2 - t, cl, t, box_col, VG_FILL_PATH);
+    draw_rect(surf_h, x2 - t, y2 - ch, t, ch, box_col, VG_FILL_PATH);
+
+    /* 2. Vertical Sharpness Meter attached immediately to the RIGHT of the focus box
+     *    (auto-flips to the LEFT side if the focus box is near the right screen edge). */
+    if (!hud->show_meter) return;
+
+    int32_t mw  = hi ? 14 : 10;
+    int32_t gap = hi ? 10 : 7;
+    int32_t mh  = bh;
+    int32_t min_mh = hi ? 84 : 58;
+    int32_t max_mh = hi ? 220 : 150;
+    if (mh < min_mh) mh = min_mh;
+    if (mh > max_mh) mh = max_mh;
+
+    int32_t my = y1 + (bh - mh) / 2;
+    if (my < 10) my = 10;
+    if (my + mh > vp_h - 10) my = vp_h - 10 - mh;
+
+    int32_t mx = x2 + gap;
+    if (mx + mw + 8 > vp_w)
+        mx = x1 - gap - mw;
+    if (mx < 6) mx = 6;
+
+    /* Trough background + border */
+    draw_rect(surf_h, mx, my, mw, mh, COL_HUD_BG, VG_FILL_PATH);
+    draw_rect(surf_h, mx, my, mw, mh, COL_BORDER, VG_STROKE_PATH);
+
+    /* Live sharpness fill bar (bottom -> top) */
+    uint32_t score = hud->score_permille;
+    uint32_t thresh = hud->thresh_permille;
+    if (score > 1000u) score = 1000u;
+    if (thresh > 1000u) thresh = 1000u;
+
+    int32_t inner_h = mh - 4;
+    if (inner_h < 4) inner_h = 4;
+    int32_t fill_h = (int32_t)((score * (uint32_t)inner_h) / 1000u);
+    if (fill_h > 0) {
+        uint32_t fill_col = COL_CYAN;
+        if (hud->state == S1_LV_HUD_ST_TRIGGERED || score >= thresh)
+            fill_col = COL_HUD_TRIG;
+        else if (hud->state == S1_LV_HUD_ST_ARMED)
+            fill_col = COL_HUD_ARMED;
+        else if (hud->state == S1_LV_HUD_ST_LOCKED)
+            fill_col = COL_HUD_LOCKED;
+        draw_rect(surf_h, mx + 2, my + mh - 2 - fill_h, mw - 4, fill_h, fill_col, VG_FILL_PATH);
+    }
+
+    /* Intrusion mode background baseline marker (sky-blue thin horizontal tick) */
+    if (hud->has_baseline) {
+        uint32_t bv = hud->base_permille;
+        if (bv > 1000u) bv = 1000u;
+        int32_t by = my + mh - 2 - (int32_t)((bv * (uint32_t)inner_h) / 1000u);
+        draw_rect(surf_h, mx - 1, by - 1, mw + 2, hi ? 3 : 2, COL_HUD_BASE, VG_FILL_PATH);
+    }
+
+    /* Trigger threshold horizontal tick (protrudes slightly past left/right edges) */
+    int32_t ty = my + mh - 2 - (int32_t)((thresh * (uint32_t)inner_h) / 1000u);
+    int32_t th_h = hi ? 3 : 2;
+    draw_rect(surf_h, mx - 3, ty - 1, mw + 6, th_h + 2, COL_HUD_SHADOW, VG_FILL_PATH);
+    draw_rect(surf_h, mx - 2, ty, mw + 4, th_h,
+              (score >= thresh) ? COL_HUD_TRIG : COL_WHITE, VG_FILL_PATH);
+}
+
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     const S1UiRuntimeState *st = s1_ui_get_state();
-    if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) && !s1_ui_get_progress(0)))
+    S1UiLvHudBox lv_hud;
+    int has_hud = (st && st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_progress(0))
+                  ? s1_ui_query_lv_hud(&lv_hud) : 0;
+    if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) &&
+                !s1_ui_get_progress(0) && !has_hud))
         return;
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
         return;
@@ -1278,6 +1398,7 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     } else {
         if (st->mode == S1_UI_MODE_MENU) render_menu_panel(surf_h, vp_w, vp_h, st);
         else if (st->mode == S1_UI_MODE_FLOAT) render_two_row_float(surf_h, vp_w, vp_h, st);
+        else if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
         (void)render_toast(surf_h, vp_w, vp_h);
     }
     s_render_cnt++;

@@ -69,6 +69,9 @@ static S1KeyHookEntry    s_hooks[S1_KEY_MAX_HOOKS];
 static S1KeyHoldTrack    s_hold[S1_KEY_ID_COUNT];
 static S1KeyRuntimeState s_state;
 static int32_t           s_loading_owner = -1;
+static volatile uint32_t s_phys_held[3];
+static volatile uint32_t s_virt_held[3];
+static uint32_t          s_virt_prev[3];
 
 #ifndef S1_HOST_TEST
 typedef void (*fw_key_filter_fn)(void *key_pkt);
@@ -165,6 +168,18 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
     if (!pkt) return;
     s_state.poll_calls++;
     s_state.last_screen = screen;
+
+    /* Snapshot raw physical held state on the primary hardware key stream BEFORE
+     * any plugin consumption or virtual injection so plugins can reliably read
+     * physical SHUTTER_HALF / SHUTTER_FULL regardless of virtual injection. */
+    uint32_t phys_b0 = pkt[0];
+    uint32_t phys_b1 = pkt[4];
+    uint32_t phys_b2 = pkt[8];
+    if (is_hw_stream) {
+        s_phys_held[0] = phys_b0;
+        s_phys_held[1] = phys_b1;
+        s_phys_held[2] = phys_b2;
+    }
 
     uint32_t raw_b0 = pkt[1];
     uint32_t raw_b1 = pkt[5];
@@ -304,6 +319,36 @@ void s1_key_process_packet_ex(uint32_t *pkt, uint32_t tick, uint8_t screen, int 
         pkt[19] = 0u;
         pkt[20] = 0u;
     }
+
+    /* Synthesize plugin virtual key injections ONLY on the primary hardware stream
+     * (KEY_FILTER_A) and NEVER while Core UI intercept is active. Physical presses
+     * always take priority: if a physical key is already held, never clear it or
+     * fabricate a spurious release edge on top of it. */
+    if (is_hw_stream) {
+        uint32_t phys_arr[3] = { phys_b0, phys_b1, phys_b2 };
+        for (uint32_t b = 0u; b < 3u; ++b) {
+            uint32_t want = (consume_all || s_state.ui_intercept_active) ? 0u : s_virt_held[b];
+            uint32_t prev = s_virt_prev[b];
+            uint32_t rise = want & ~prev;
+            uint32_t fall = ~want & prev;
+            uint32_t base = b * 4u;
+            if (want) {
+                pkt[base + 0u] |= want;
+                pkt[base + 3u] &= ~want;
+            }
+            if (rise) {
+                uint32_t new_rise = rise & ~phys_arr[b];
+                pkt[base + 1u] |= new_rise;
+            }
+            if (fall) {
+                uint32_t new_fall = fall & ~phys_arr[b];
+                pkt[base + 0u] &= ~new_fall;
+                pkt[base + 1u] &= ~new_fall;
+                pkt[base + 3u] |= new_fall;
+            }
+            s_virt_prev[b] = want;
+        }
+    }
 }
 
 void s1_key_set_ui_intercept(uint8_t active) {
@@ -368,6 +413,11 @@ int s1_key_init(void) {
     s_state.last_screen = S1_KEY_SCOPE_OTHER;
     s_state.ui_intercept_active = 0u;
     s_state.last_key_id = 0u;
+    for (uint32_t b = 0u; b < 3u; ++b) {
+        s_phys_held[b] = 0u;
+        s_virt_held[b] = 0u;
+        s_virt_prev[b] = 0u;
+    }
 
 #ifndef S1_HOST_TEST
     s1_hook_set_loading_owner(-1);
@@ -428,4 +478,42 @@ int s1_key_unregister(S1KeyHandle h) {
 
 const S1KeyRuntimeState *s1_key_get_state(void) {
     return &s_state;
+}
+
+int s1_key_set_virtual(uint16_t key_id, int pressed) {
+    if (key_id == 0u || key_id >= S1_KEY_ID_COUNT) return -1;
+    uint32_t bank = S_KEY_MAP[key_id].bank;
+    uint32_t mask = S_KEY_MAP[key_id].mask;
+    if (bank >= 3u || mask == 0u) return -1;
+
+    uint32_t was_on = (s_virt_held[bank] & mask) ? 1u : 0u;
+    uint32_t want   = (pressed && !s_state.ui_intercept_active) ? 1u : 0u;
+
+    if (want) s_virt_held[bank] |= mask;
+    else      s_virt_held[bank] &= ~mask;
+
+#ifndef S1_HOST_TEST
+    /* KEY_FILTER_A (0x00403C8C) is event-driven on real hardware (fires only on
+     * physical key transitions). Immediately push Bank-0 virtual edges (such as
+     * SHUTTER_FULL 0x200) through Panasonic's native uiTSK synthetic key injector
+     * (0x00404470, action 0=PRESS / 2=RELEASE) so triggers fire with zero latency
+     * even while physical SHUTTER_HALF is held steady! */
+    if (bank == 0u && want != was_on && (s_phys_held[0] & mask) == 0u) {
+        typedef void (*fw_inject_key_b0_fn)(uint32_t b0_mask, uint32_t action);
+        fw_inject_key_b0_fn inject_fn =
+            (fw_inject_key_b0_fn)(uintptr_t)(S1_FW_INJECT_KEY_B0 | 1u);
+        inject_fn(mask, want ? 0u : 2u);
+    }
+#else
+    (void)was_on;
+#endif
+    return 0;
+}
+
+int s1_key_is_phys_held(uint16_t key_id) {
+    if (key_id == 0u || key_id >= S1_KEY_ID_COUNT) return 0;
+    uint32_t bank = S_KEY_MAP[key_id].bank;
+    uint32_t mask = S_KEY_MAP[key_id].mask;
+    if (bank >= 3u || mask == 0u) return 0;
+    return (s_phys_held[bank] & mask) ? 1 : 0;
 }

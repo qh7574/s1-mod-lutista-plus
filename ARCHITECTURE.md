@@ -1,10 +1,10 @@
 # Lutista+ 系统架构与底层技术全景文档
 
 > 适用目标：**Panasonic Lumix DC-S1（MC892 / V2.40）**  
-> SDK ABI 版本：**v2.3**（向下兼容已刷入机内 NAND 的 Stage-1 ABI 2.0 引导底座 `S1___V24.bin`，由 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 构建）  
+> SDK ABI 版本：**v2.4**（向下兼容已刷入机内 NAND 的 Stage-1 ABI 2.0 引导底座 `S1___V24.bin`，由 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 构建）  
 > 相关文档：[项目总览 (README.md)](README.md) · [实机部署与操作指南 (USER_GUIDE.md)](USER_GUIDE.md) · [工程维护与排障手册 (MAINTENANCE.md)](MAINTENANCE.md)
 
-本文档详述 `s1-mod-lutista+` 的分层架构、内存与 MMU 映射、核心运行时子系统（含 `s1_sched` 统一调度器与 EVF 60/120fps 渲染适配）、`LUT.S1P` 实时监看/直出烘焙管线、`UNLOCK.S1P` 视频解锁与 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界、电源热唤醒生命周期及双卡槽优先级规则，供后续开发者与维护者查阅。
+本文档详述 `s1-mod-lutista+` 的分层架构、内存与 MMU 映射、核心运行时子系统（含 `s1_sched` 统一调度器、v2.4 虚拟快门注入/Live View HUD 叠加层与 EVF 60/120fps 渲染适配）、`LUT.S1P` 实时监看/直出烘焙管线、`UNLOCK.S1P` 视频解锁与 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界、`TOOLS.S1P` 关机快门帘保护与 MF 陷阱对焦引擎、电源热唤醒生命周期及双卡槽优先级规则，供后续开发者与维护者查阅。
 
 ---
 
@@ -19,7 +19,7 @@ flowchart TD
     PLUGS["卡端插件生态 (.S1P)<br/>Arena 0x00E50000..0x00F50000 (16 × 64 KiB)"]
     LUT["LUT.S1P (Slot 0 @ 0x00E50000)<br/>AVIO 9³ 实时预览 + 3C SMP 17³/33³ JPEG 烘焙"]
     UNL["UNLOCK.S1P (Slot 1 @ 0x00E60000)<br/>视频录制不限时 / 规格解锁 + Slot 2 SD 总线修复"]
-    TLS["TOOLS.S1P (Slot 2 @ 0x00E70000)<br/>关机机械快门帘保护等实用工具合集"]
+    TLS["TOOLS.S1P (Slot 2 @ 0x00E70000)<br/>关机机械快门帘保护 + MF 陷阱对焦"]
     BAK["BACKUP.S1P (Slot 3 @ 0x00E80000)<br/>原厂只读加密/数据安全备份"]
     SLEEP["dram_sleep 电源卸载钩子<br/>0x00384BC4 (%4==0 BL 0x0038730C)"]
 
@@ -57,7 +57,7 @@ flowchart TD
 | `0x00DFA000..0x00DFBFFF` | 8 KiB | NAND Stage-1 | 最小卡引导器（只读红线保护） |
 | `0x00DFC000..0x00DFC3FF` | 1 KiB | Stage-1 Env/Lock/BootGuard | `S1BootstrapEnv` (`0x00DFC000`), Lock (`+0x100`), BootGuard (`+0x140`) |
 | `0x00DFC400..0x00DFFFFF` | 15 KiB | Stage-1 DMA 弹跳缓冲 | 64B 对齐，与 `VFS_READ64` 交互 |
-| `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 43.9 KiB payload (`44,904 B`) + 62.3 KiB `.bss` (`63,752 B`) = 106.1 KiB（余量 ~150 KiB） |
+| `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 45.9 KiB payload (`47,048 B`) + 62.4 KiB `.bss` (`63,848 B`) = 108.2 KiB（余量 ~148 KiB） |
 | `0x00E41000..0x00E41FFF` | 4 KiB | `S1CoreState` | 核心遥测、16 槽位状态与 1 KiB 环形日志 |
 | `0x00E42000..0x00E43FFF` | 8 KiB | Dynamic Trampoline Pool | 256 × 32 B 单调递增跳板池（永不复用，杜绝跨核 UAF） |
 | `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `BACKUP.S1P` (`0x00E80000`) |
@@ -197,7 +197,30 @@ flowchart TD
 
 ---
 
-## 6. 双卡槽加载优先级规则 (`A:` CFexpress vs `B:` SD)
+## 6. `TOOLS.S1P` 架构：关机快门帘保护 & MF 陷阱对焦 (`ABI v2.4`)
+
+`TOOLS.S1P` 运行于 Slot 2 (`0x00E70000`)，全程 **Zero-FPU (`-mfloat-abi=soft`)**，总占用 `15.5 KiB`（`15,500 B` 打包体积，`.bss` `416 B`）。
+
+### 6.1 核心 v2.4 支撑接口 (`S1SdkApi` v2.4)
+- **虚拟快门注入与物理按键隔离 (`s1_key.c`)**：`key_set_virtual(S1_KEY_ID_SHUTTER_FULL, pressed)` 通过原厂 `uiTSK` 键注入入口 `0x00404470`（`0=PRESS, 2=REL`）释放/抬起虚拟全按快门；`key_is_phys_held()` 读取未被虚拟注入污染的硬件原始键态，确保物理全按快门随时零延迟接管。
+- **零 FPU Live View HUD 叠加层 (`s1_ui_mgr.c` + `s1_ui_render.c`)**：插件通过 `ui_register_lv_hud()` 注册纯整数 `S1UiLvHudBox` 回调（千分比框坐标、状态、清晰度/阈值/基线），由核心在 `eglSwapBuffers` 内以 OpenVG 1.1 绘制对焦跟随框与右侧自动防出界竖向清晰度表，自动适配 Rear LCD (`1024×682`)、EVF 60fps (`1600×1200`) 与 EVF 120fps (`1600×600` 预补偿)。
+
+### 6.2 MF 陷阱对焦管线 (`tools_trapfocus.h`)
+- **精准机身门禁与原厂对焦框追踪**：
+  - 有效 MF 模式：`*(u8*)(0x02906DC8 + 5) == 3`（融合机身拨杆、镜头 AF/MF 开关与无触点手动头）；
+  - 驱动转盘：`0x028E8FC8+0x30` 硬件位 + `0x02906DC8+9` 逻辑档位双校验，仅放行单拍 (`2/0`)、连拍 I (`0/1`)、连拍 II (`7/11`)；
+  - 对焦框实时坐标：`0x028FF950+0xEEA..+0xEF0`（MF 框 `cx,cy,w,h` @ `320×240`）配合 `0x02904D67 == 0` 居中标记，完整追踪触摸、摇杆移动、摇杆中键回中与波轮缩放。
+- **ISP `L4` 线性亮度采样与 Top-K 单调边缘陡峭度 (MTF) 引擎**：
+  - 从 Live View 主帧描述符 `0x03EB0FD0 + 0x188` 读取 ISP `L4` 流（`0x0056AB3A`：`64px/64B = 1 byte/px` 纯 8-bit 线性亮度，`432×288 S640`，结合 `0x02C3A134` 精确宽高；跳过 `fmt==0x2002` 硬件压缩面与非 3-in-4 打包的 `L5`）；
+  - 单点计算 3 行/列平滑后的单调单像素斜率 `tf_mono_edge(a,b,c) = min(|c-a|, max(|b-a|, |c-b|))`（单像素高感噪点归零、虚焦斜坡减半、合焦阶跃保留 100%），除以 `±3px` 局部反差跨度 `+ 18`，经 32 档直方图（64 B 栈、O(1)）取最锐前 `12.5%`（`4~24` 点）求均值，消除纹理面积占比与对比度幅值偏置。
+- **防连发锁存、黑屏保活与 16 组自定义预设**：
+  - 独立 `single_latched` 标记在单拍击发瞬间置位，不受快门黑屏/自动回放切出取景态清除，仅在检测到真实松开半按后复位，配合 `220ms` 回归取景防抖门禁杜绝连发风暴；
+  - 返回取景后 1 秒内每 `120ms` 补刷 + 稳态 `400ms` 轻保活，防止原厂拍后 OSD 清屏导致跟随框消失；
+  - 16 组自定义灵敏度以单条 `264 B` KV Blob（`"tf_pr"`, magic `"TFP1"`）落盘 `S1_UD_A/B.BIN`，在主菜单全屏选择器与取景快速浮窗间无缝共享。
+
+---
+
+## 7. 双卡槽加载优先级规则 (`A:` CFexpress vs `B:` SD)
 
 1. **程序与配置（`S1_DK.BIN`, `S1_PLUG.LST`, `*.S1P`, `S1_UD_A/B.BIN`）**：
    - Stage-1 固定按 **`A:` (Slot 1, CFexpress) 优先 → `B:` (Slot 2, SD) 备选** 的顺序寻找 `S1_DK.BIN`。

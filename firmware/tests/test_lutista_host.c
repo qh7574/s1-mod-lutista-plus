@@ -892,6 +892,75 @@ static void test_nested_subpage_persist(void) {
     printf("[PASS] test_nested_subpage_persist\n");
 }
 
+static void mock_lv_hud_cb(S1UiLvHudBox *out, void *ctx) {
+    int *vis = (int *)ctx;
+    out->visible = (uint8_t)(*vis ? 1u : 0u);
+    out->state = S1_LV_HUD_ST_ARMED;
+    out->show_meter = 1u;
+    out->x1_permille = 400; out->y1_permille = 400;
+    out->x2_permille = 600; out->y2_permille = 600;
+    out->score_permille = 520u; out->thresh_permille = 430u;
+}
+
+static void test_v24_virtual_shutter_and_lv_hud(void) {
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+
+    /* 1. Virtual SHUTTER_FULL rising/held/falling synthesis on HW stream */
+    uint32_t pkt[22];
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00000100u; /* Physical SHUTTER_HALF held */
+    s1_key_process_packet(pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_key_is_phys_held(S1_KEY_ID_SHUTTER_HALF) == 1);
+    assert(s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL) == 0);
+    assert((pkt[0] & 0x200u) == 0u && (pkt[1] & 0x200u) == 0u);
+
+    assert(s1_key_set_virtual(S1_KEY_ID_SHUTTER_FULL, 1) == 0);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00000100u;
+    s1_key_process_packet(pkt, 20u, S1_KEY_SCOPE_LIVEVIEW);
+    /* Rising edge synthesized: held | trig set, raw physical full still 0 */
+    assert((pkt[0] & 0x200u) != 0u && (pkt[1] & 0x200u) != 0u && (pkt[3] & 0x200u) == 0u);
+    assert(s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL) == 0);
+
+    /* Sustained hold packet: held stays 1, trig clears */
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00000100u;
+    s1_key_process_packet(pkt, 30u, S1_KEY_SCOPE_LIVEVIEW);
+    assert((pkt[0] & 0x200u) != 0u && (pkt[1] & 0x200u) == 0u);
+
+    /* Release virtual SHUTTER_FULL -> rel edge synthesized */
+    assert(s1_key_set_virtual(S1_KEY_ID_SHUTTER_FULL, 0) == 0);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00000100u;
+    s1_key_process_packet(pkt, 40u, S1_KEY_SCOPE_LIVEVIEW);
+    assert((pkt[0] & 0x200u) == 0u && (pkt[3] & 0x200u) != 0u);
+
+    /* Physical SHUTTER_FULL always takes priority: releasing virtual while physical held MUST NOT clear physical! */
+    assert(s1_key_set_virtual(S1_KEY_ID_SHUTTER_FULL, 1) == 0);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00000300u; /* Physical HALF + FULL */
+    s1_key_process_packet(pkt, 50u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL) == 1);
+    assert(s1_key_set_virtual(S1_KEY_ID_SHUTTER_FULL, 0) == 0);
+    memset(pkt, 0, sizeof(pkt));
+    pkt[0] = 0x00000300u;
+    s1_key_process_packet(pkt, 60u, S1_KEY_SCOPE_LIVEVIEW);
+    assert((pkt[0] & 0x200u) != 0u && (pkt[3] & 0x200u) == 0u);
+
+    /* 2. Live View HUD registration & query */
+    int vis = 1;
+    S1UiLvHudBox hud;
+    assert(s1_ui_query_lv_hud(&hud) == 0);
+    assert(s1_ui_register_lv_hud(mock_lv_hud_cb, &vis) == 0);
+    assert(s1_ui_query_lv_hud(&hud) == 1);
+    assert(hud.state == S1_LV_HUD_ST_ARMED && hud.score_permille == 520u);
+    vis = 0;
+    assert(s1_ui_query_lv_hud(&hud) == 0);
+    assert(s1_ui_register_lv_hud(0, 0) == 0);
+    printf("[PASS] test_v24_virtual_shutter_and_lv_hud\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_kv_ab_pingpong();
@@ -902,6 +971,7 @@ int main(void) {
     test_control_wheel_scrolling();
     test_v23_sched_deinit_and_pb3_hooks();
     test_nested_subpage_persist();
+    test_v24_virtual_shutter_and_lv_hud();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }

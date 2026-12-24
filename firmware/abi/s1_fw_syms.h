@@ -328,6 +328,56 @@
 #define S1_FW_MSHUT_EMERG_LEAF     0x002D8DD6u /* void(void): lockout-independent timer4/motor5/IRQ/PI/rail OFF */
 #define S1_FW_MSHUT_MG_HW          0x002D8E0Eu /* void(u32 ch, u32 en): lockout-independent MG HW (2,0=all OFF) */
 
+/* --- Trap Focus: Drive Dial, Effective MF, MF/AF Box, Bulb, MF Assist & AVIO Live View (03_program.bin verified!) --- */
+#define S1_FW_INJECT_KEY_B0        0x00404470u /* void(u32 b0_mask, u32 action): native uiTSK key/shutter inject (0=PRESS, 1=REP, 2=REL) */
+#define S1_VA_LAST_HW_PKT_B0       0x028E8F74u /* Last HW key pkt[0] held bitmask (0x00403DF6: 0x100=HALF, 0x200=FULL) */
+#define S1_VA_SHUTTER_STATE_U32    0x026D203Cu /* [0x026D1FF4+0x48] live shutter state (0x00400F52: 0x100=HALF, 0x200=FULL) */
+#define S1_VA_HW_PKT_MIRROR        0x028E8FC8u /* Last HW switch pkt (+0x30 bits 7:4 = drive dial: 2=Single, 0=Burst1, 7=Burst2) */
+#define S1_VA_AF_STATUS_BASE       0x02906DC8u /* +0x05 u8 effective focus mode (0x0059B844/0x0059B998: 3=MF, 4=AFS, 5=AFC, 6=AFF); +0x09 u8 logical drive */
+#define S1_AF_OFF_FOCUS_MODE_U8    0x00000005u /*   +0x05: 3=Effective MF (body lever / lens switch / manual lens), 4=AFS, 5=AFC, 6=AFF */
+#define S1_AF_OFF_LOG_DRIVE_U8     0x00000009u /*   +0x09: 0=Single, 1=Burst1, 11=Burst2; 2/3/5/9/10=other */
+#define S1_VA_CAM_STATE_BASE       0x028FF950u /* Core live camera state struct: */
+#define S1_CAM_OFF_REC_MODE_U8     0x00000A30u /*   +0xA30: rec mode (39/52/73 = creative movie/S&Q, 0x004C028E) */
+#define S1_CAM_OFF_AF_MODE_U8      0x00000A6Eu /*   +0xA6E: AF area mode */
+#define S1_CAM_OFF_BULB_A_U8       0x00000A88u /*   +0xA88/+0xA89: Bulb active when +0xA89==1 && +0xA88==0 (0x004958C4) */
+#define S1_CAM_OFF_BULB_B_U8       0x00000A89u
+#define S1_CAM_OFF_MF_ASSIST_A_U8  0x00000B60u /*   +0xB60/+0xB7B: MF Assist / magnified zoom active != 0 (0x0049EC4A) */
+#define S1_CAM_OFF_MF_ASSIST_B_U8  0x00000B7Bu
+#define S1_CAM_OFF_AF_BOX_SEL_U8   0x00000DC6u /*   +0xDC6: 1=use 0x02904212 box, 0=use 1-Area/MF box (PB1 0xF51E4A) */
+#define S1_CAM_OFF_MF_BOX_U16      0x00000EEAu /*   +0xEEA..+0xEF0: u16[4] MF focus box (cx, cy, w, h) in 320x240 (0x004A1B16 / 0x00576D46) */
+#define S1_CAM_OFF_AF_1AREA_U16    0x00000EF8u /*   +0xEF8..+0xEFE: u16[4] AF 1-Area box (cx, cy, w, h) in 320x240 (0x004A1C84 / 0x00576D2E) */
+#define S1_VA_AF_BOX_320_U16       0x02904212u /* u16[4]: active AF/OSD focus box (cx, cy, w, h) in 320x240 (0x004A1ECA / 0x00576D0E) */
+#define S1_VA_MF_OFFCENTER_U8      0x02904D67u /* u8: MF focus box off-center flag (0x004B2D64: 0=centered at 160x120!) */
+
+/* AVIO Multi-Channel Live View Planes (0x00484664 / 0x004854D8 / 0x00487E02 / 0x0048836E verified!):
+ *   Channel 0 (LCD/MONL): mmio20=0x7C050C00 (V0:+0x00, V1:+0x60, P1:+0x220), mmio24=0x7C050800 (P0:+0x00)
+ *   Channel 1 (EVF/MON2): mmio20=0x7C052C00, mmio24=0x7C052800
+ *   Channel 2 (HDMI)    : mmio20=0x7C058C00, mmio24=0x7C058800
+ *   Channel 3 (Aux)     : mmio20=0x7C054C00, mmio24=0x7C054800
+ *   RAM shadow mirrors  : 0x02C30D7C + ch * 0x2190 (V0:+0x38/+0x40/+0x44, V1:+0x98/+0xA0, P0:+0x830/+0x850/+0x854, P1:+0x258/+0x278/+0x27C) */
+#define S1_MMIO_AVIO_CH0_M20       0x7C050C00u
+#define S1_MMIO_AVIO_CH0_M24       0x7C050800u
+#define S1_MMIO_AVIO_CH1_M20       0x7C052C00u
+#define S1_MMIO_AVIO_CH1_M24       0x7C052800u
+#define S1_MMIO_AVIO_CH2_M20       0x7C058C00u
+#define S1_MMIO_AVIO_CH2_M24       0x7C058800u
+#define S1_MMIO_AVIO_CH3_M20       0x7C054C00u
+#define S1_MMIO_AVIO_CH3_M24       0x7C054800u
+#define S1_VA_AVIO_CH0_BASE        0x02C30D7Cu
+#define S1_VA_AVIO_CH_STRIDE       0x00002190u
+
+/* Monitor Live View Frame Master Descriptor (0x0034000E -> 0x02894B5C, copied @ 0x00645722 -> 0x03EB0FD0):
+ *   +0x2C u32 yc_fmt (0=420,1=422), +0x30 u32 bit_size (8/10), +0x34 u32 is_cmp (0=NOCMP,1=CMP)
+ *   +0x74..+0x84: Stream A (\M_YC_): w, h, stride(<<7 8x8-blk), y_dma, uv_dma
+ *   +0xA0..+0xB0: Stream B: w, h, stride, y_dma, uv_dma
+ *   +0x130..+0x144: Stream C: en, w, h, stride(<<6 linear), y_dma, uv_dma
+ *   +0x188..+0x194: Stream L4 (200 KiB 12-frame ring @ 0x028953D8, 0x0056AB3A: 64px/64B = 8-bit linear 432x288, S640)
+ *   +0x1A0..+0x1AC: Stream L5 (1.25 MiB 12-frame ring @ 0x028953A8, 0x0056AB14: 48px/64B = 10-bit 3px/4B 864x576, S1152) */
+#define S1_VA_LV_FRAME_DESC        0x03EB0FD0u /* Live 504B copy at 0x03EB0D48 + 0x288 (0x00645722) */
+#define S1_VA_LV_FRAME_SRC         0x02894B5Cu /* Producer 504B struct filled by 0x0034000E */
+#define S1_VA_ISP_L5_CFG           0x02C3A120u /* ISP L5 cfg (0x0056AC00): +0 u32 en, +4 u16 w, +6 u16 h */
+#define S1_VA_ISP_L4_CFG           0x02C3A134u /* ISP L4 cfg (0x0056AC24): +0 u32 en, +4 u16 w, +6 u16 h */
+
 /* --- Native Official Panasonic FDL Vector Font Engine (05_postboot1.bin) --- */
 #define S1_FDL_ENGINE_PTR_VA       0x04795260u /* FDL engine handle */
 #define S1_FDL_CTX8_PTR_VA         0x04795264u /* Mode-0 / alt FDL ctx */

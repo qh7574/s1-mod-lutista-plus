@@ -136,5 +136,7 @@ const S1KeyRuntimeState *s1_key_get_state(void);
 S1KeyHandle s1_key_register(const S1KeyHookSpec *spec);
 int         s1_key_unregister(S1KeyHandle h);
 uint8_t     s1_key_get_screen_state(void);
+int         s1_key_set_virtual(uint16_t key_id, int pressed);
+int         s1_key_is_phys_held(uint16_t key_id);
 
 #endif /* S1_KEY_ABI_H */
