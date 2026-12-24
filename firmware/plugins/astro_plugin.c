@@ -26,17 +26,25 @@ static const S1SdkApi *s_astro_api = 0;
 #define ASTRO_MODE_OFF       0
 #define ASTRO_MODE_AUTO_CAL  1
 #define ASTRO_MODE_TRACK     2
-#define ASTRO_MODE_TEST_X    3
-#define ASTRO_MODE_COUNT     4u
+#define ASTRO_MODE_COUNT     3u
 
-/* Safe radial travel limits (0.1 um units) */
+/* Safe radial travel limits (0.1 um units; real-HW verified soft-limits: X~1372um, Y~1443um, Roll~1.71deg) */
 #define ASTRO_TRAVEL_500     0
 #define ASTRO_TRAVEL_800     1
 #define ASTRO_TRAVEL_1000    2
-#define ASTRO_TRAVEL_COUNT   3u
+#define ASTRO_TRAVEL_1200    3
+#define ASTRO_TRAVEL_COUNT   4u
 
-static const int32_t k_travel_0p1um[ASTRO_TRAVEL_COUNT] = { 5000, 8000, 10000 };
-#define ASTRO_MAX_ROLL_MDEG  1500 /* Hard safety clamp: +/-1.500 deg */
+static const int32_t k_travel_0p1um[ASTRO_TRAVEL_COUNT] = { 5000, 8000, 10000, 12000 };
+#define ASTRO_MAX_ROLL_MDEG  1500 /* Hard safety clamp for tracking: +/-1.500 deg (within 1.71 deg HW limit) */
+#define ASTRO_KV_MAGIC       0x31545341u /* "AST1" */
+#define ASTRO_OVERWRITE_MS   8000u
+#define ASTRO_RETURN_MS      400u /* Smooth silent glide back to (0,0,0) after exposure */
+
+typedef struct {
+    uint32_t      magic;
+    AstroSolution sol;
+} AstroKvBlob;
 
 /* Calibration sub-state */
 #define CAL_IDLE             0u
@@ -79,12 +87,28 @@ static const uint8_t *astro_host_map_y(uint32_t y_va);
 
 /* ========================= Module State ========================= */
 static int32_t           s_astro_mode       = ASTRO_MODE_OFF;    /* Always OFF on boot */
+static int32_t           s_prev_mode        = ASTRO_MODE_OFF;
 static int32_t           s_travel_idx       = ASTRO_TRAVEL_800;  /* Persisted: default 800 um */
 static int32_t           s_roll_comp_en     = 1;                 /* Persisted: default ON */
 static uint8_t           s_fp_ok            = 0u;
+static S1KvHandle        s_kv_h             = S1_KV_INVALID_HANDLE;
 static S1HookId          s_hk_bis_tick      = S1_HOOK_INVALID_ID;
 static astro_void_fn     s_next_bis_tick    = 0;
 static S1PhotoHandle     s_photo_h          = S1_PHOTO_INVALID_HANDLE;
+
+/* Overwrite double-confirmation guard for Auto-Cal when valid cal already exists */
+static uint8_t           s_cal_ow_armed     = 0u;
+static uint32_t          s_cal_ow_t0_ms     = 0u;
+
+/* Smooth silent return-to-center glide state */
+static volatile uint8_t  s_returning        = 0u;
+static volatile uint32_t s_ret_t0_ms        = 0u;
+static volatile int32_t  s_ret_x0           = 0;
+static volatile int32_t  s_ret_y0           = 0;
+static volatile int32_t  s_ret_r0           = 0;
+static volatile int32_t  s_cur_tx           = 0;
+static volatile int32_t  s_cur_ty           = 0;
+static volatile int32_t  s_cur_tr           = 0;
 
 /* Exposure tracking telemetry (updated in BIS task) */
 static volatile uint32_t s_bis_ticks        = 0u;
@@ -111,23 +135,24 @@ static AstroStar         s_shot1_stars[ASTRO_MAX_STARS];
 static AstroStar         s_shot2_stars[ASTRO_MAX_STARS];
 static AstroSolution     s_sol;
 
-/* Thread-safe deferred toast & photo-hook sync (CDU thread -> uiTSK via s1_sched) */
+/* Thread-safe deferred toast, KV save & photo-hook sync (CDU/BIS -> uiTSK via s1_sched) */
 static char              s_pending_toast[96];
 static uint8_t           s_pending_toast_kind = S1_UI_TOAST_INFO;
 static volatile uint8_t  s_pending_toast_reps = 0u;
 static volatile uint8_t  s_pending_photo_sync = 0u;
+static volatile uint8_t  s_pending_kv_save    = 0u;
 
 static const char *const k_mode_opts[ASTRO_MODE_COUNT] = {
     "关|Off",
     "双帧自动校准|Auto Cal (2 Shots)",
     "追踪曝光|Track Active",
-    "室内测试 (+X 300um)|Test (+X 300um)",
 };
 
 static const char *const k_travel_opts[ASTRO_TRAVEL_COUNT] = {
     "500 um (保守)|500 um (Safe)",
     "800 um (推荐)|800 um (Default)",
-    "1000 um (最大)|1000 um (Max)",
+    "1000 um (高)|1000 um (High)",
+    "1200 um (极限)|1200 um (Max)",
 };
 
 /* ========================= String Helpers (Zero-libc) ========================= */
@@ -157,11 +182,39 @@ static void astr_s32(char *buf, uint32_t *pos, uint32_t cap, int32_t v) {
 
 static void astro_sync_photo_active(void);
 
+static void astro_kv_save_solution(void) {
+    if (!s_astro_api || s_kv_h == S1_KV_INVALID_HANDLE || !s_astro_api->kv_set_blob)
+        return;
+    AstroKvBlob blob;
+    blob.magic = ASTRO_KV_MAGIC;
+    blob.sol   = s_sol;
+    if (s_astro_api->kv_set_blob(s_kv_h, "cal", &blob, (uint32_t)sizeof(blob)) == 0 &&
+        s_astro_api->kv_flush) {
+        (void)s_astro_api->kv_flush();
+    }
+}
+
+static void astro_kv_load_solution(void) {
+    if (!s_astro_api || s_kv_h == S1_KV_INVALID_HANDLE || !s_astro_api->kv_get_blob)
+        return;
+    AstroKvBlob blob;
+    uint32_t out_len = 0u;
+    if (s_astro_api->kv_get_blob(s_kv_h, "cal", &blob, (uint32_t)sizeof(blob), &out_len) == 0 &&
+        out_len == (uint32_t)sizeof(blob) && blob.magic == ASTRO_KV_MAGIC && blob.sol.valid == 1) {
+        s_sol = blob.sol;
+        s_cal_state = CAL_READY;
+    }
+}
+
 static void astro_deferred_ui_cb(void *ctx) {
     (void)ctx;
     if (s_pending_photo_sync) {
         s_pending_photo_sync = 0u;
         astro_sync_photo_active();
+    }
+    if (s_pending_kv_save) {
+        s_pending_kv_save = 0u;
+        astro_kv_save_solution();
     }
     if (s_pending_toast_reps > 0u) {
         s_pending_toast_reps--;
@@ -172,13 +225,14 @@ static void astro_deferred_ui_cb(void *ctx) {
     }
 }
 
-static void astro_post_toast_async(const char *msg, uint8_t kind, int sync_photo_hook) {
+static void astro_post_toast_async(const char *msg, uint8_t kind, int sync_photo_hook, int save_kv) {
     uint32_t p = 0u;
     s_pending_toast[0] = '\0';
     astr_cat(s_pending_toast, &p, sizeof(s_pending_toast), msg);
     s_pending_toast_kind = kind;
     s_pending_toast_reps = 3u; /* ~2.8s total visibility across post-shot OSD redraws */
     if (sync_photo_hook) s_pending_photo_sync = 1u;
+    if (save_kv)         s_pending_kv_save    = 1u;
     if (s_astro_api && s_astro_api->sched_post_deferred)
         (void)s_astro_api->sched_post_deferred(120u, astro_deferred_ui_cb, 0);
 }
@@ -216,14 +270,35 @@ static int astro_verify_fingerprints(void) {
     return 1;
 }
 
-static void astro_release_to_center(void) {
-    if (!s_tracking_this_exp) return;
+static void astro_release_to_center_immediate(void) {
+    if (!s_tracking_this_exp && !s_returning) return;
     uint32_t dsp_ram = astro_rd_u32(S1_VA_BIS_DSP_RAM_PTR);
     if (dsp_ram != 0u) {
         astro_call_set_pos(0, 0, 0);
         astro_call_set_mode(s_saved_dsp_mode);
     }
     s_tracking_this_exp = 0u;
+    s_returning         = 0u;
+    s_cur_tx = 0; s_cur_ty = 0; s_cur_tr = 0;
+}
+
+static void astro_begin_smooth_return(uint32_t now_ms) {
+    if (!s_tracking_this_exp) return;
+    s_tracking_this_exp = 0u;
+    if (s_cur_tx == 0 && s_cur_ty == 0 && s_cur_tr == 0) {
+        uint32_t dsp_ram = astro_rd_u32(S1_VA_BIS_DSP_RAM_PTR);
+        if (dsp_ram != 0u) {
+            astro_call_set_pos(0, 0, 0);
+            astro_call_set_mode(s_saved_dsp_mode);
+        }
+        s_returning = 0u;
+        return;
+    }
+    s_ret_x0    = s_cur_tx;
+    s_ret_y0    = s_cur_ty;
+    s_ret_r0    = s_cur_tr;
+    s_ret_t0_ms = now_ms;
+    s_returning = 1u;
 }
 
 static void hook_bis_tick(void) {
@@ -236,6 +311,28 @@ static void hook_bis_tick(void) {
     uint32_t now_ms     = astro_now_ms();
     int32_t  mode       = s_astro_mode;
 
+    /* Smooth silent return-to-center glide after exposure ends */
+    if (s_returning) {
+        uint32_t dsp_ram = astro_rd_u32(S1_VA_BIS_DSP_RAM_PTR);
+        uint32_t dt = (uint32_t)(now_ms - s_ret_t0_ms);
+        if (exp_active || dsp_ram == 0u || dt >= ASTRO_RETURN_MS) {
+            if (dsp_ram != 0u) {
+                astro_call_set_pos(0, 0, 0);
+                if (!exp_active) astro_call_set_mode(s_saved_dsp_mode);
+            }
+            s_returning = 0u;
+            s_cur_tx = 0; s_cur_ty = 0; s_cur_tr = 0;
+        } else {
+            uint32_t rem = ASTRO_RETURN_MS - dt;
+            int32_t gx = (int32_t)astro_sdiv64((int64_t)s_ret_x0 * (int64_t)rem, (int64_t)ASTRO_RETURN_MS);
+            int32_t gy = (int32_t)astro_sdiv64((int64_t)s_ret_y0 * (int64_t)rem, (int64_t)ASTRO_RETURN_MS);
+            int32_t gr = (int32_t)astro_sdiv64((int64_t)s_ret_r0 * (int64_t)rem, (int64_t)ASTRO_RETURN_MS);
+            astro_call_set_pos(gx, gy, gr);
+            s_cur_tx = gx; s_cur_ty = gy; s_cur_tr = gr;
+            return;
+        }
+    }
+
     /* Always track exposure start/end timestamps cleanly (needed for exact Auto-Cal dt_ms!) */
     if (exp_active && !s_in_exp) {
         s_in_exp    = 1u;
@@ -244,8 +341,7 @@ static void hook_bis_tick(void) {
         s_hit_limit = 0u;
 
         uint32_t dsp_ram = astro_rd_u32(S1_VA_BIS_DSP_RAM_PTR);
-        int want_track = (s_fp_ok && dsp_ram != 0u &&
-                          ((mode == ASTRO_MODE_TRACK && s_sol.valid) || mode == ASTRO_MODE_TEST_X));
+        int want_track = (s_fp_ok && dsp_ram != 0u && mode == ASTRO_MODE_TRACK && s_sol.valid);
         if (want_track) {
             uint32_t cur_m = astro_rd_u32(dsp_ram + 0x30u);
             s_saved_dsp_mode    = (cur_m <= 3u) ? cur_m : 3u;
@@ -263,11 +359,11 @@ static void hook_bis_tick(void) {
             astro_call_set_mode(1u);
         }
     } else if (!exp_active && s_in_exp) {
-        /* Exposure finished: record exact shutter midpoint timestamp & center sensor! */
+        /* Exposure finished: record exact shutter midpoint timestamp & smoothly glide back to center! */
         uint32_t dur = (uint32_t)(now_ms - s_exp_t0_ms);
         s_last_exp_mid_ms = s_exp_t0_ms + (dur / 2u);
         s_in_exp = 0u;
-        astro_release_to_center();
+        astro_begin_smooth_return(now_ms);
         return;
     }
 
@@ -289,14 +385,7 @@ static void hook_bis_tick(void) {
 
     int32_t tx = 0, ty = 0, tr = 0;
 
-    if (mode == ASTRO_MODE_TEST_X) {
-        /* Built-in indoor verification: 2s dot + 150um gap + 8s ramp to +450um */
-        if (elapsed > 2000u) {
-            uint32_t mv = elapsed - 2000u;
-            if (mv > 8000u) mv = 8000u;
-            tx = 1500 + (int32_t)((mv * 3000u) / 8000u);
-        }
-    } else if (mode == ASTRO_MODE_TRACK && s_sol.valid) {
+    if (mode == ASTRO_MODE_TRACK && s_sol.valid) {
         tx = (int32_t)astro_sdiv64((int64_t)s_sol.vx_0p1um_per_1000s * (int64_t)elapsed, 1000000LL);
         ty = (int32_t)astro_sdiv64((int64_t)s_sol.vy_0p1um_per_1000s * (int64_t)elapsed, 1000000LL);
         if (s_roll_comp_en && s_sol.roll_valid)
@@ -317,11 +406,12 @@ static void hook_bis_tick(void) {
         if (tr >  ASTRO_MAX_ROLL_MDEG) { tr =  ASTRO_MAX_ROLL_MDEG; s_hit_limit = 1u; }
         if (tr < -ASTRO_MAX_ROLL_MDEG) { tr = -ASTRO_MAX_ROLL_MDEG; s_hit_limit = 1u; }
     } else {
-        astro_release_to_center();
+        astro_begin_smooth_return(now_ms);
         return;
     }
 
     astro_call_set_pos(tx, ty, tr);
+    s_cur_tx = tx; s_cur_ty = ty; s_cur_tr = tr;
     if (astro_rd_u32(dsp_ram + 0x30u) != 1u)
         astro_call_set_mode(1u);
 
@@ -366,7 +456,7 @@ static void astro_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         s_shot1_nstars = astro_extract_stars_luma(y_ptr, pass->w, pass->bake_h, pass->y_stride, s_shot1_stars);
         if (s_shot1_nstars < 2u) {
             s_cal_state = CAL_ERR_FEW_STARS;
-            astro_post_toast_async("星点不足(<2颗)，请提高ISO或延长短曝重试|Too few stars (<2), retry", S1_UI_TOAST_WARN, 0);
+            astro_post_toast_async("星点不足(<2颗)，请提高ISO或延长短曝重试|Too few stars (<2), retry", S1_UI_TOAST_WARN, 0, 0);
             s_cal_state = CAL_WAIT_SHOT1; /* Keep waiting for a good Shot 1! */
             return;
         }
@@ -381,33 +471,34 @@ static void astro_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         astr_cat(msg, &p, sizeof(msg), "星)，等10秒拍第2张|Cal 1/2 (");
         astr_u32(msg, &p, sizeof(msg), s_shot1_nstars);
         astr_cat(msg, &p, sizeof(msg), " stars), wait 10s");
-        astro_post_toast_async(msg, S1_UI_TOAST_INFO, 0);
+        astro_post_toast_async(msg, S1_UI_TOAST_INFO, 0, 0);
     } else if (s_cal_state == CAL_WAIT_SHOT2) {
         uint32_t dt_ms = (uint32_t)(mid_ms - s_shot1_mid_ms);
         if (dt_ms < ASTRO_MIN_DT_MS || dt_ms > ASTRO_MAX_DT_MS) {
             s_cal_state = CAL_ERR_DT_RANGE;
-            astro_post_toast_async("两张间隔需在 3~300 秒内，请重拍第2张|Interval must be 3-300s", S1_UI_TOAST_WARN, 0);
+            astro_post_toast_async("两张间隔需在 3~300 秒内，请重拍第2张|Interval must be 3-300s", S1_UI_TOAST_WARN, 0, 0);
             s_cal_state = CAL_WAIT_SHOT2;
             return;
         }
         s_shot2_nstars = astro_extract_stars_luma(y_ptr, pass->w, pass->bake_h, pass->y_stride, s_shot2_stars);
         if (s_shot2_nstars < 2u) {
-            astro_post_toast_async("第2张星点不足(<2颗)，请重拍第2张|Shot 2 too few stars", S1_UI_TOAST_WARN, 0);
+            astro_post_toast_async("第2张星点不足(<2颗)，请重拍第2张|Shot 2 too few stars", S1_UI_TOAST_WARN, 0, 0);
             return;
         }
         if (!astro_solve_rigid_motion(s_shot1_stars, s_shot1_nstars,
                                       s_shot2_stars, s_shot2_nstars, dt_ms, &s_sol)) {
             s_cal_state = CAL_ERR_MATCH_FAIL;
-            astro_post_toast_async("星点匹配失败(请勿碰三脚架并等待>=10s)|Star match failed", S1_UI_TOAST_WARN, 0);
+            astro_post_toast_async("星点匹配失败(请勿碰三脚架并等待>=10s)|Star match failed", S1_UI_TOAST_WARN, 0, 0);
             s_cal_state = CAL_WAIT_SHOT1; /* Restart clean */
             return;
         }
 
         /* Success! Automatically transition straight into TRACK mode!
-         * CRITICAL: NEVER call photo_set_active() synchronously here because we are
-         * inside s1_photo's CDU callback holding s_cdu_lock! Defer to uiTSK via s1_sched! */
+         * CRITICAL: NEVER call photo_set_active() or kv_flush() synchronously here because
+         * we are inside s1_photo's CDU callback holding s_cdu_lock! Defer both to uiTSK! */
         s_cal_state  = CAL_READY;
         s_astro_mode = ASTRO_MODE_TRACK;
+        s_prev_mode  = ASTRO_MODE_TRACK;
 
         uint32_t rmax_um = (uint32_t)(astro_max_travel_0p1um() / 10);
         uint32_t max_s = (s_sol.speed_0p01um_s > 0u) ? ((rmax_um * 100u) / s_sol.speed_0p01um_s) : 999u;
@@ -418,12 +509,12 @@ static void astro_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         msg[0] = '\0';
         astr_cat(msg, &p, sizeof(msg), "校准成功 ");
         astr_u32(msg, &p, sizeof(msg), s_sol.inliers);
-        astr_cat(msg, &p, sizeof(msg), "星 | 已切追踪(约");
+        astr_cat(msg, &p, sizeof(msg), "星 | 已保存并切追踪(约");
         astr_u32(msg, &p, sizeof(msg), max_s);
-        astr_cat(msg, &p, sizeof(msg), "s)|Cal OK ");
+        astr_cat(msg, &p, sizeof(msg), "s)|Cal Saved ");
         astr_u32(msg, &p, sizeof(msg), s_sol.inliers);
         astr_cat(msg, &p, sizeof(msg), "s -> Track");
-        astro_post_toast_async(msg, S1_UI_TOAST_OK, 1);
+        astro_post_toast_async(msg, S1_UI_TOAST_OK, 1, 1);
     }
 }
 
@@ -446,8 +537,24 @@ static void on_astro_mode_chg(int32_t v) {
             s_astro_api->ui_show_toast("尚无校准数据，已切至双帧校准：请拍第1张|No cal, shoot 1/2", S1_UI_TOAST_WARN);
         return;
     }
+    if (v == ASTRO_MODE_AUTO_CAL && s_sol.valid) {
+        uint32_t now = astro_now_ms();
+        if (!s_cal_ow_armed || (uint32_t)(now - s_cal_ow_t0_ms) > ASTRO_OVERWRITE_MS) {
+            s_cal_ow_armed = 1u;
+            s_cal_ow_t0_ms = now;
+            s_astro_mode   = s_prev_mode; /* Revert selection until confirmed! */
+            if (s_astro_api && s_astro_api->ui_show_toast)
+                s_astro_api->ui_show_toast("已有校准数据！再次选择将覆盖并重新校准|Cal exists! Select again to overwrite", S1_UI_TOAST_WARN);
+            return;
+        }
+        s_cal_ow_armed = 0u;
+    } else {
+        s_cal_ow_armed = 0u;
+    }
+
     if (v < ASTRO_MODE_OFF || v >= (int32_t)ASTRO_MODE_COUNT) v = ASTRO_MODE_OFF;
     s_astro_mode = v;
+    s_prev_mode  = v;
 
     if (v == ASTRO_MODE_AUTO_CAL) {
         s_cal_state    = CAL_WAIT_SHOT1;
@@ -461,7 +568,6 @@ static void on_astro_mode_chg(int32_t v) {
         const char *msg =
             (v == ASTRO_MODE_AUTO_CAL) ? "双帧校准：请间隔10~20s拍2张短曝|Auto Cal: 2 shots (10-20s)" :
             (v == ASTRO_MODE_TRACK)    ? "赤道仪追踪已就绪，直接拍长曝即可|Tracker Armed" :
-            (v == ASTRO_MODE_TEST_X)   ? "室内测试：拍10s检查 +X 点-空-线|Indoor +X 10s Test" :
                                          "传感器赤道仪：已关闭|Astrotracer: Off";
         s_astro_api->ui_show_toast(msg, (v == ASTRO_MODE_OFF) ? S1_UI_TOAST_INFO : S1_UI_TOAST_OK);
     }
@@ -472,11 +578,18 @@ static int on_clear_cal(void *ctx) {
     s_sol.valid = 0;
     s_sol.inliers = 0u;
     s_cal_state = CAL_IDLE;
+    s_cal_ow_armed = 0u;
     s_shot1_nstars = 0u;
     s_shot2_nstars = 0u;
-    if (s_astro_mode == ASTRO_MODE_TRACK || s_astro_mode == ASTRO_MODE_AUTO_CAL)
+    if (s_astro_mode == ASTRO_MODE_TRACK || s_astro_mode == ASTRO_MODE_AUTO_CAL) {
         s_astro_mode = ASTRO_MODE_OFF;
+        s_prev_mode  = ASTRO_MODE_OFF;
+    }
     astro_sync_photo_active();
+    if (s_astro_api && s_kv_h != S1_KV_INVALID_HANDLE && s_astro_api->kv_del) {
+        (void)s_astro_api->kv_del(s_kv_h, "cal");
+        if (s_astro_api->kv_flush) (void)s_astro_api->kv_flush();
+    }
     if (s_astro_api && s_astro_api->ui_show_toast)
         s_astro_api->ui_show_toast("已清除校准数据|Calibration Cleared", S1_UI_TOAST_INFO);
     return 0;
@@ -570,7 +683,7 @@ static const S1UiItem s_astro_menu_items[] = {
     {
         .label      = "清除校准数据|Clear Cal",
         .type       = S1_UI_ACTION,
-        .flags      = 0u,
+        .flags      = S1_UI_FLAG_CONFIRM,
         .persist_id = 0u,
         .u.action   = { "清除|Clear", on_clear_cal, 0 },
     },
@@ -614,12 +727,20 @@ static const S1UiPluginDesc s_astro_ui_desc = {
 
 static void astro_reset_state(void) {
     s_astro_mode        = ASTRO_MODE_OFF;
+    s_prev_mode         = ASTRO_MODE_OFF;
     s_travel_idx        = ASTRO_TRAVEL_800;
     s_roll_comp_en      = 1;
     s_fp_ok             = 0u;
+    s_kv_h              = S1_KV_INVALID_HANDLE;
     s_hk_bis_tick       = S1_HOOK_INVALID_ID;
     s_next_bis_tick     = 0;
     s_photo_h           = S1_PHOTO_INVALID_HANDLE;
+    s_cal_ow_armed      = 0u;
+    s_cal_ow_t0_ms      = 0u;
+    s_returning         = 0u;
+    s_ret_t0_ms         = 0u;
+    s_ret_x0 = 0; s_ret_y0 = 0; s_ret_r0 = 0;
+    s_cur_tx = 0; s_cur_ty = 0; s_cur_tr = 0;
     s_bis_ticks         = 0u;
     s_in_exp            = 0u;
     s_tracking_this_exp = 0u;
@@ -642,6 +763,7 @@ static void astro_reset_state(void) {
     s_sol.inliers        = 0u;
     s_pending_toast_reps = 0u;
     s_pending_photo_sync = 0u;
+    s_pending_kv_save    = 0u;
 }
 
 static void astro_on_deinit(void *ctx, uint32_t reason) {
@@ -649,7 +771,7 @@ static void astro_on_deinit(void *ctx, uint32_t reason) {
     s_astro_mode = ASTRO_MODE_OFF;
     s_cal_state  = CAL_IDLE;
     astro_sync_photo_active();
-    astro_release_to_center();
+    astro_release_to_center_immediate();
     if (s_photo_h != S1_PHOTO_INVALID_HANDLE && s_astro_api && s_astro_api->photo_unregister) {
         (void)s_astro_api->photo_unregister(s_photo_h);
         s_photo_h = S1_PHOTO_INVALID_HANDLE;
@@ -672,6 +794,11 @@ int plugin_init(const S1SdkApi *api) {
 
     if (api->deinit_register)
         (void)api->deinit_register(astro_on_deinit, 0);
+
+    if (api->kv_open_self) {
+        s_kv_h = api->kv_open_self();
+        astro_kv_load_solution();
+    }
 
     s_fp_ok = (uint8_t)astro_verify_fingerprints();
     if (s_fp_ok && api->hook_bl) {

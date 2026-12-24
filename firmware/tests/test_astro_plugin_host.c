@@ -27,6 +27,10 @@ static int32_t  g_bis_last_x     = 0;
 static int32_t  g_bis_last_y     = 0;
 static int32_t  g_bis_last_r     = 0;
 static uint32_t g_bis_pos_calls  = 0u;
+static uint8_t  g_kv_a[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_kv_a_len       = 0u;
+static uint8_t  g_kv_b[S1_KV_WIRE_BUF_BYTES];
+static uint32_t g_kv_b_len       = 0u;
 static int      g_photo_active   = 0;
 static int      g_in_cdu_lock    = 0;
 static s1_sched_cb_fn g_def_cb   = 0;
@@ -44,8 +48,8 @@ static uint16_t astro_rd_u16(uint32_t va) {
     return 0u;
 }
 static uint32_t astro_rd_u32(uint32_t va) {
-    if (va == S1_VA_BIS_DSP_RAM_PTR) return 0x20000000u;
-    if (va == 0x20000030u)           return g_bis_dsp_mode;
+    if (va == S1_VA_BIS_DSP_RAM_PTR)   return 0x20000000u;
+    if (va == 0x20000030u)             return g_bis_dsp_mode;
     return 0u;
 }
 static uint32_t astro_now_ms(void) { return g_now_ms; }
@@ -96,8 +100,23 @@ static const uint8_t *astro_host_map_y(uint32_t y_va) {
     if (y_va == 2u) return g_host_y_f2;
     return 0;
 }
-static int kv_rd_empty(const char *p, uint8_t *b, uint32_t m, uint32_t *o) { (void)p;(void)b;(void)m;(void)o; return -1; }
-static int kv_wr_noop(const char *p, const uint8_t *b, uint32_t l) { (void)p;(void)b;(void)l; return 0; }
+static int kv_rd_mem(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len) {
+    if (strstr(path, "S1_UD_A.BIN") && g_kv_a_len > 0u) {
+        uint32_t n = g_kv_a_len < max_len ? g_kv_a_len : max_len;
+        memcpy(buf, g_kv_a, n); *out_len = n; return 0;
+    }
+    if (strstr(path, "S1_UD_B.BIN") && g_kv_b_len > 0u) {
+        uint32_t n = g_kv_b_len < max_len ? g_kv_b_len : max_len;
+        memcpy(buf, g_kv_b, n); *out_len = n; return 0;
+    }
+    return -1;
+}
+static int kv_wr_mem(const char *path, const uint8_t *buf, uint32_t len) {
+    if (len > S1_KV_WIRE_BUF_BYTES) return -1;
+    if (strstr(path, "S1_UD_A.BIN")) { memcpy(g_kv_a, buf, len); g_kv_a_len = len; return 0; }
+    if (strstr(path, "S1_UD_B.BIN")) { memcpy(g_kv_b, buf, len); g_kv_b_len = len; return 0; }
+    return -1;
+}
 
 /* Render a realistic synthetic night sky luma frame (Gaussian PSF stars + hot pixels + stationary foreground blobs) */
 static void render_gaussian_star(uint8_t *img, uint32_t w, uint32_t h, double cx, double cy, double amp, double sigma) {
@@ -202,14 +221,22 @@ static void test_dual_frame_starfield_cal_and_track(void) {
     api.photo_unregister    = mock_photo_unreg;
     api.photo_set_active    = mock_photo_set_active;
     api.sched_post_deferred = mock_sched_post;
+    api.kv_open_self        = s1_kv_open_self;
+    api.kv_get_blob         = s1_kv_get_blob;
+    api.kv_set_blob         = s1_kv_set_blob;
+    api.kv_del              = s1_kv_del;
+    api.kv_flush            = s1_kv_flush;
 
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
     (void)s1_sched_init();
-    s1_kv_host_set_io(kv_rd_empty, kv_wr_noop);
+    s1_kv_host_set_io(kv_rd_mem, kv_wr_mem);
     s1_kv_init(0u);
     (void)s1_key_init();
     (void)s1_ui_init();
+    s1_kv_set_loading_owner("ASTRO.S1P");
     s1_ui_set_loading_owner(3, "ASTRO.S1P");
     assert(plugin_init(&api) == 0);
+    s1_kv_set_loading_owner(0);
     assert(s_fp_ok == 1u && g_photo_active == 0);
 
     /* Select Auto-Cal mode -> photo hook activates! */
@@ -287,17 +314,39 @@ static void test_dual_frame_starfield_cal_and_track(void) {
     int64_t r2 = (int64_t)g_bis_last_x * g_bis_last_x + (int64_t)g_bis_last_y * g_bis_last_y;
     assert(r2 <= 8001LL * 8001LL);
 
-    /* Exposure ends -> returns smoothly to (0,0,0) and restores saved mode 3 */
+    /* Exposure ends -> begins smooth 400ms silent return-to-center glide! */
     g_bis_exp_flags = 0u; hook_bis_tick();
-    assert(s_tracking_this_exp == 0u && g_bis_last_x == 0 && g_bis_last_y == 0 && g_bis_last_r == 0 && g_bis_dsp_mode == 3u);
+    assert(s_tracking_this_exp == 0u && s_returning == 1u);
+    g_now_ms += 200u; hook_bis_tick(); /* Halfway glide */
+    assert(s_returning == 1u && abs(g_bis_last_x) < 4200);
+    g_now_ms += 250u; hook_bis_tick(); /* Finished glide -> (0,0,0) and restores mode 3! */
+    assert(s_returning == 0u && g_bis_last_x == 0 && g_bis_last_y == 0 && g_bis_last_r == 0 && g_bis_dsp_mode == 3u);
 
-    /* Clean deinit */
+    /* Test overwrite double-confirmation guard when valid calibration already exists! */
+    on_astro_mode_chg(ASTRO_MODE_AUTO_CAL);
+    assert(s_astro_mode == ASTRO_MODE_TRACK && s_cal_ow_armed == 1u); /* First select warns & keeps TRACK! */
+    on_astro_mode_chg(ASTRO_MODE_AUTO_CAL);
+    assert(s_astro_mode == ASTRO_MODE_AUTO_CAL && s_cal_ow_armed == 0u && s_cal_state == CAL_WAIT_SHOT1);
+
+    /* Simulate cold reboot & verify persisted calibration reloads cleanly (mode defaults OFF)! */
+    int32_t saved_vx = s_sol.vx_0p1um_per_1000s;
+    int32_t saved_vy = s_sol.vy_0p1um_per_1000s;
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
     assert(s_astro_mode == ASTRO_MODE_OFF && s_photo_h == S1_PHOTO_INVALID_HANDLE);
 
+    s1_kv_init(0u);
+    (void)s1_key_init();
+    (void)s1_ui_init();
+    s1_kv_set_loading_owner("ASTRO.S1P");
+    s1_ui_set_loading_owner(3, "ASTRO.S1P");
+    assert(plugin_init(&api) == 0);
+    s1_kv_set_loading_owner(0);
+    assert(s_astro_mode == ASTRO_MODE_OFF && s_cal_state == CAL_READY && s_sol.valid == 1);
+    assert(s_sol.vx_0p1um_per_1000s == saved_vx && s_sol.vy_0p1um_per_1000s == saved_vy);
+
     free(f1);
     free(f2);
-    printf("[PASS] test_dual_frame_starfield_cal_and_track\n");
+    printf("[PASS] test_dual_frame_starfield_cal_and_track (incl. KV persist, overwrite guard & smooth return)\n");
 }
 
 int main(void) {
