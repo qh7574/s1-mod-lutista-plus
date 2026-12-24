@@ -28,29 +28,61 @@ static const S1SdkApi *s_tools_api = 0;
 
 /* ========================= Menu, Subpage & Quick Float Descriptors ========================= */
 
-static const S1UiItem s_tf_subpage_items[] = {
-    {
+enum {
+    TF_SI_MODE = 0,
+    TF_SI_SENS,
+    TF_SI_ADD_CUSTOM,
+    TF_SI_EDIT_CUSTOM,
+    TF_SI_DEL_CUSTOM,
+    TF_SI_HUD,
+    TF_SI_STATUS,
+    TF_SI_COUNT
+};
+
+static S1UiItem s_tf_subpage_items[TF_SI_COUNT] = {
+    [TF_SI_MODE] = {
         .label      = "触发模式|Trigger Mode",
         .type       = S1_UI_ENUM,
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 3u,
         .u.enm      = { &s_tf_mode, k_tf_mode_opts, TF_MODE_COUNT, on_tf_mode_chg },
     },
-    {
+    [TF_SI_SENS] = {
         .label      = "灵敏度|Sensitivity",
         .type       = S1_UI_PICKER,
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 4u,
-        .u.picker   = { &s_tf_sens, k_tf_sens_opts, TF_SENS_COUNT, 0, 0, 0, on_tf_sens_chg },
+        .u.picker   = { &s_tf_sens, 0, TF_PRESET_COUNT, tf_get_sens_count, tf_get_sens_label, 0, on_tf_sens_chg },
     },
-    {
+    [TF_SI_ADD_CUSTOM] = {
+        .label      = "添加自定义灵敏度|Add Custom Sens",
+        .type       = S1_UI_ACTION,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.action   = { "添加|Add", act_tf_add_custom, 0 },
+    },
+    [TF_SI_EDIT_CUSTOM] = {
+        .label      = "编辑当前自定义|Edit Custom",
+        .type       = S1_UI_ACTION,
+        .flags      = S1_UI_FLAG_HIDDEN,
+        .persist_id = 0u,
+        .u.action   = { "编辑|Edit", act_tf_edit_custom, 0 },
+    },
+    [TF_SI_DEL_CUSTOM] = {
+        .label      = "删除当前自定义|Delete Custom",
+        .type       = S1_UI_ACTION,
+        .flags      = S1_UI_FLAG_HIDDEN | S1_UI_FLAG_CONFIRM,
+        .persist_id = 0u,
+        .u.action   = { "删除|Delete", act_tf_del_custom, 0 },
+    },
+    [TF_SI_HUD] = {
         .label      = "实时指示器|Live Indicator",
         .type       = S1_UI_TOGGLE,
         .flags      = S1_UI_FLAG_PERSIST,
         .persist_id = 5u,
         .u.toggle   = { &s_tf_hud_en, on_tf_hud_chg },
     },
-    {
+    [TF_SI_STATUS] = {
         .label      = "实时状态|Live Status",
         .type       = S1_UI_INFO,
         .flags      = 0u,
@@ -58,6 +90,18 @@ static const S1UiItem s_tf_subpage_items[] = {
         .u.info     = { .refresh_ms = 250u, .fmt_value = tf_fmt_live_diag },
     },
 };
+
+static void tools_sync_tf_ui_visibility(void) {
+    int is_custom = (s_tf_sens >= (int32_t)TF_PRESET_COUNT &&
+                     (uint32_t)(s_tf_sens - (int32_t)TF_PRESET_COUNT) < s_tf_custom_cnt) ? 1 : 0;
+    if (is_custom) {
+        s_tf_subpage_items[TF_SI_EDIT_CUSTOM].flags &= (uint8_t)~S1_UI_FLAG_HIDDEN;
+        s_tf_subpage_items[TF_SI_DEL_CUSTOM].flags  &= (uint8_t)~S1_UI_FLAG_HIDDEN;
+    } else {
+        s_tf_subpage_items[TF_SI_EDIT_CUSTOM].flags |= S1_UI_FLAG_HIDDEN;
+        s_tf_subpage_items[TF_SI_DEL_CUSTOM].flags  |= S1_UI_FLAG_HIDDEN;
+    }
+}
 
 static const S1UiPage s_tf_settings_page = {
     .title = "陷阱对焦设置|Trap Focus Settings",
@@ -113,6 +157,13 @@ static const S1UiItem s_tools_float_items[] = {
         .u.toggle   = { &s_tf_enabled, on_tf_enabled_chg },
     },
     {
+        .label      = "对焦阈值|Focus Thresh",
+        .type       = S1_UI_PICKER,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.picker   = { &s_tf_sens, 0, TF_PRESET_COUNT, tf_get_sens_count, tf_get_sens_label, 0, on_tf_sens_chg },
+    },
+    {
         .label      = "焦点指示器|Focus Meter",
         .type       = S1_UI_TOGGLE,
         .flags      = 0u,
@@ -145,8 +196,10 @@ int plugin_init(const S1SdkApi *api) {
 
     shto_reset_defaults();
     tf_reset_defaults();
+    tf_load_presets_kv();
     if (!api->ui_register_plugin || api->ui_register_plugin(&s_tools_ui_desc) < 0)
         return -2;
+    tools_sync_tf_ui_visibility();
 
     if (api->deinit_register)
         (void)api->deinit_register(tools_on_deinit, 0);

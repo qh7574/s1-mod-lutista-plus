@@ -106,7 +106,7 @@ F:\
 ├── S1_PLUG.LST     插件清单
 ├── LUT.S1P         LUT 监看与照片处理
 ├── UNLOCK.S1P      扩展功能（视频解锁与 SD 修复）
-├── TOOLS.S1P       实用小工具（关机快门帘保护等）
+├── TOOLS.S1P       实用小工具（关机快门帘保护、MF 陷阱对焦）
 ├── BACKUP.S1P      本机 EEPROM 与校准数据备份
 ├── SHA256SUMS.txt  供电脑核对上述六个文件
 └── LUT\            用户调色文件，可暂时留空

@@ -44,8 +44,28 @@ typedef enum {
     TF_SENS_MED       = 2,
     TF_SENS_HIGH      = 3,
     TF_SENS_VERY_HIGH = 4,
-    TF_SENS_COUNT     = 5
+    TF_PRESET_COUNT   = 5
 } TfSensitivity;
+
+#define TF_MAX_CUSTOM_PRESETS  16u
+#define TF_PRESET_NAME_MAX     12u /* up to 11 ASCII chars + NUL */
+#define TF_CUSTOM_TH_MIN       50
+#define TF_CUSTOM_TH_MAX       950
+
+typedef struct {
+    char     name[TF_PRESET_NAME_MAX]; /* Optional ASCII label ("" -> auto C1..C16) */
+    uint16_t thresh;                   /* 50..950 */
+    uint16_t reserved;
+} TfCustomPreset;
+
+typedef struct {
+    uint32_t       magic;              /* 0x31504654u = "TFP1" */
+    uint32_t       count;              /* 0..TF_MAX_CUSTOM_PRESETS */
+    TfCustomPreset items[TF_MAX_CUSTOM_PRESETS];
+} TfCustomPresetBlob;                  /* Naturally 4B-aligned, 264 B total */
+
+#define TF_PRESET_BLOB_MAGIC   0x31504654u /* "TFP1" */
+#define TF_PRESET_KV_KEY       "tf_pr"
 
 typedef enum {
     TF_DRIVE_BLOCKED = 0,
@@ -66,23 +86,27 @@ typedef enum {
 #define TF_SCHED_PERIOD_MS     16u  /* ~62.5 Hz uiTSK polling */
 #define TF_SETTLE_MS           50u  /* IBIS activation settle before arming */
 #define TF_SINGLE_PULSE_MS     65u  /* Virtual SHUTTER_FULL pulse (>= 4 HW key scans) */
+#define TF_LV_RETURN_GUARD_MS  220u /* Cooldown after returning from capture/postview/menu */
 #define TF_CONSEC_HIT_FRAMES   2u   /* 2 consecutive frames above threshold to fire */
 #define TF_CONSEC_DROP_FRAMES  2u   /* 2 consecutive frames below hysteresis to stop burst */
 #define TF_HYST_PCT            80u  /* Burst release floor = 80% of trigger threshold */
 #define TF_IDLE_SAMPLE_DIV     1u   /* Sample every 16ms tick (~62.5 Hz) for instant response */
 #define TF_HUD_MIN_REDRAW_MS   25u  /* Smooth ~40 Hz HUD animation */
+#define TF_HUD_POST_LV_MS      1000u/* Burst keep-alive window after returning from capture/menu */
+#define TF_HUD_BURST_REDRAW_MS 120u /* Re-assert HUD over post-shot stock OSD clear */
+#define TF_HUD_KEEPALIVE_MS    400u /* Gentle 2.5 Hz keep-alive so static HUD never vanishes */
 
-/* 5-level normalized sharpness thresholds (0..1000 scale) */
-static const uint16_t k_tf_thresh[TF_SENS_COUNT] = {
-    660u, /* Very Low  */
-    520u, /* Low       */
-    380u, /* Medium    */
-    260u, /* High      */
-    160u  /* Very High */
+/* 5-level optical edge-steepness thresholds (0..1000 scale, Top-K MTF steepness) */
+static const uint16_t k_tf_thresh[TF_PRESET_COUNT] = {
+    700u, /* Very Low  (razor-sharp prime / high-contrast) */
+    580u, /* Low       (crisp focus on normal subjects)    */
+    460u, /* Medium    (balanced default, zoom & low-con)  */
+    350u, /* High      (soft lens / subtle portrait edges) */
+    240u  /* Very High (vintage soft lens / low contrast)  */
 };
 
 /* Additional jump above background baseline required in Intrusion mode */
-static const uint16_t k_tf_jump[TF_SENS_COUNT] = {
+static const uint16_t k_tf_jump[TF_PRESET_COUNT] = {
     200u, /* Very Low  */
     160u, /* Low       */
     120u, /* Medium    */
@@ -95,25 +119,33 @@ static const char *const k_tf_mode_opts[TF_MODE_COUNT] = {
     "闯入触发|Intrusion"
 };
 
-static const char *const k_tf_sens_opts[TF_SENS_COUNT] = {
-    "极低|Very Low",
-    "低|Low",
-    "中|Medium",
-    "高|High",
-    "极高|Very High"
+static const char *const k_tf_sens_opts[TF_PRESET_COUNT] = {
+    "极低 700|VLow 700",
+    "低 580|Low 580",
+    "中 460|Med 460",
+    "高 350|High 350",
+    "极高 240|VHigh 240"
 };
 
 /* ========================= Persistent Settings & Runtime State ========================= */
 
-static int32_t s_tf_enabled = 0;            /* KV persist_id=2: Master switch (default OFF) */
-static int32_t s_tf_mode    = TF_MODE_PEAK; /* KV persist_id=3: 0=Peak, 1=Intrusion */
-static int32_t s_tf_sens    = TF_SENS_MED;  /* KV persist_id=4: 0..4 (default Medium) */
-static int32_t s_tf_hud_en  = 1;            /* KV persist_id=5: Live View indicator ON */
+static int32_t        s_tf_enabled = 0;            /* KV persist_id=2: Master switch (default OFF) */
+static int32_t        s_tf_mode    = TF_MODE_PEAK; /* KV persist_id=3: 0=Peak, 1=Intrusion */
+static int32_t        s_tf_sens    = TF_SENS_MED;  /* KV persist_id=4: 0..4 built-in, 5..20 custom */
+static int32_t        s_tf_hud_en  = 1;            /* KV persist_id=5: Live View indicator ON */
+static S1KvHandle     s_tf_kv      = S1_KV_INVALID_HANDLE;
+static uint32_t       s_tf_custom_cnt = 0u;
+static TfCustomPreset s_tf_customs[TF_MAX_CUSTOM_PRESETS];
+
+/* Hook implemented in tools_plugin.c to show/hide Edit & Delete rows for custom presets */
+static void tools_sync_tf_ui_visibility(void);
 
 typedef struct TfRuntime {
     uint8_t   fsm;
     uint8_t   drive_kind;
     uint8_t   virt_shutter_on;
+    uint8_t   single_latched;  /* Survives shutter blackout/postview! Cleared ONLY on real half-press release */
+    uint8_t   in_lv_prev;      /* Tracks Live View re-entry to enforce post-capture/post-menu cooldown */
     uint8_t   consec_hits;
     uint8_t   consec_drops;
     uint8_t   idle_div_cnt;
@@ -128,6 +160,7 @@ typedef struct TfRuntime {
     int16_t   box_x2;
     int16_t   box_y2;
     uint32_t  state_enter_ms;
+    uint32_t  lv_enter_ms;     /* Timestamp of last transition into ready Live View */
     uint32_t  last_hud_redraw_ms;
     uint16_t  last_hud_score;
     uint8_t   last_hud_state;
@@ -395,7 +428,9 @@ static int tf_probe_lv_desc(uint32_t base,
                             const uint8_t **out_y, uint32_t *out_stride,
                             uint32_t *out_w, uint32_t *out_h,
                             uint32_t *out_pxstep, uint32_t *out_tiled) {
-    /* 1. Stream L4 (+0x188..+0x194): 200 KiB 12-frame ring, 0x0056AB3A: 64 px/64 B = pure 8-bit linear (432x288, S640)! */
+    /* 1. Stream L4 (+0x188..+0x194): 200 KiB 12-frame ring, 0x0056AB3A: 64 px/64 B = pure 8-bit linear (432x288, S640)!
+     *    100% real-HW verified clean linear 8-bit luma. (L5 +0x1A0 is intentionally skipped: its 48px/64B width=862
+     *    format is non-3-in-4 ISP internal packing that scores ~860..900 on defocused scenes!) */
     {
         uint32_t dma = tf_rd32(base + 0x188u);
         uint32_t sz  = tf_rd32(base + 0x18Cu);
@@ -409,24 +444,6 @@ static int tf_probe_lv_desc(uint32_t base,
             uint32_t ch = tf_rd16(S1_VA_ISP_L4_CFG + 6u);
             if (cw >= 128u && cw <= st && ch >= 64u && ch <= h) { w = cw; h = ch; }
             if (tf_validate_linear_buf(dma, st, w, h, fmt, 5u, 0u,
-                                       out_y, out_stride, out_w, out_h, out_pxstep, out_tiled))
-                return 1;
-        }
-    }
-    /* 2. Stream L5 (+0x1A0..+0x1AC): 1.25 MiB 12-frame ring, 0x0056AB14: 48 px/64 B = 10-bit 3px/4B (864x576, S1152)! */
-    {
-        uint32_t dma = tf_rd32(base + 0x1A0u);
-        uint32_t sz  = tf_rd32(base + 0x1A4u);
-        uint32_t st  = tf_rd32(base + 0x1A8u);
-        uint32_t fmt = tf_rd8(base + 0x1ACu);
-        if (dma != 0u && s_tf.last_y_dma == 0u) { s_tf.last_y_dma = dma; s_tf.last_y_sreg = st; }
-        if (st >= 128u && st <= 8192u && sz >= st * 64u && sz <= 0x200000u) {
-            uint32_t h = sz / st;
-            uint32_t w = 0u;
-            uint32_t cw = tf_rd16(S1_VA_ISP_L5_CFG + 4u);
-            uint32_t ch = tf_rd16(S1_VA_ISP_L5_CFG + 6u);
-            if (cw >= 128u && cw <= (st * 3u) / 4u && ch >= 64u && ch <= h) { w = cw; h = ch; }
-            if (tf_validate_linear_buf(dma, st, w, h, fmt, 4u, 3u,
                                        out_y, out_stride, out_w, out_h, out_pxstep, out_tiled))
                 return 1;
         }
@@ -835,9 +852,47 @@ static uint32_t tf_detect_3in4_mode(const uint8_t *y_buf, uint32_t stride,
     return best_m;
 }
 
-/* Computes normalized sharpness score (0..1000) inside focus ROI on Live View Y plane.
- * Uses 3x3 smoothed Sobel gradient + noise deadzone + local luma normalization so high-ISO
- * noise in dark scenes stays suppressed while crisp in-focus edges score cleanly across lighting.
+static inline uint32_t tf_abs_diff(uint32_t a, uint32_t b) {
+    return (a >= b) ? (a - b) : (b - a);
+}
+
+/* Monotonic 1-px edge slope on 3 consecutive samples (a, b, c):
+ *   = min(|c - a|, max(|b - a|, |c - b|))
+ *   - 0 on single-pixel noise spikes (a=14, b=34, c=14 -> |c-a|=0)
+ *   - 1x slope on defocused ramps (vs 2x for plain |c-a| -> 2x stronger defocus rejection!)
+ *   - 100% full amplitude on crisp 1-px in-focus step edges (100, 100, 142 -> 42)! */
+static inline uint32_t tf_mono_edge(uint32_t a, uint32_t b, uint32_t c) {
+    uint32_t span2 = tf_abs_diff(c, a);
+    uint32_t d1    = tf_abs_diff(b, a);
+    uint32_t d2    = tf_abs_diff(c, b);
+    uint32_t mx1   = (d1 >= d2) ? d1 : d2;
+    return (span2 <= mx1) ? span2 : mx1;
+}
+
+static inline void tf_minmax5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e,
+                              uint32_t *omin, uint32_t *omax) {
+    uint32_t mn = a, mx = a;
+    if (b < mn) mn = b;
+    if (b > mx) mx = b;
+    if (c < mn) mn = c;
+    if (c > mx) mx = c;
+    if (d < mn) mn = d;
+    if (d > mx) mx = d;
+    if (e < mn) mn = e;
+    if (e > mx) mx = e;
+    *omin = mn; *omax = mx;
+}
+
+/* Computes optical edge-steepness sharpness score (0..1000) inside focus ROI.
+ * Key properties (texture-density & contrast-invariant MTF metric):
+ *   1. Measures 1-px smoothed edge slope divided by +-3-px local contrast span:
+ *        steep = ((g_fine - dz) * 1000) / (g_span + 18)
+ *      -> Slightly defocused high-contrast texture has wide span & low slope (won't fire early!).
+ *      -> Dead-on in-focus low-contrast edge has narrow span & high slope (fires reliably!).
+ *      -> High-ISO dark noise is suppressed by 3-px orthogonal smoothing + dark-luma deadzone.
+ *   2. Aggregates ONLY the Top-K sharpest edges via a 32-bin O(1) histogram (64 B stack),
+ *      eliminating area-coverage bias so sparse subjects (single eye/edge) and dense textures
+ *      trigger consistently at the exact same optical focus sharpness!
  * Returns 1 on valid frame, 0 if frame buffer unavailable or blacked out (exposure/shutter). */
 static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, int16_t y2_pm,
                                  uint16_t *out_score) {
@@ -858,11 +913,13 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
     int32_t rx2 = ((int32_t)x2_pm * (int32_t)fw) / 1000;
     int32_t ry2 = ((int32_t)y2_pm * (int32_t)fh) / 1000;
 
+    int32_t pad_x = (tiled == 2u) ? (dx + 1) : (dx * 3);
+    int32_t pad_y = (tiled == 2u) ? 2 : 3;
     if (dx > 1) { rx1 &= ~1; rx2 &= ~1; }
-    if (rx1 < dx + 1) rx1 = dx + 1;
-    if (ry1 < 2) ry1 = 2;
-    if (rx2 > (int32_t)fw - dx - 2) rx2 = (int32_t)fw - dx - 2;
-    if (ry2 > (int32_t)fh - 3) ry2 = (int32_t)fh - 3;
+    if (rx1 < pad_x) rx1 = pad_x;
+    if (ry1 < pad_y) ry1 = pad_y;
+    if (rx2 > (int32_t)fw - pad_x - 1) rx2 = (int32_t)fw - pad_x - 1;
+    if (ry2 > (int32_t)fh - pad_y - 1) ry2 = (int32_t)fh - pad_y - 1;
     if (rx2 <= rx1 + dx * 2 || ry2 <= ry1 + 4) return 0;
 
     /* For 2-byte/px buffers (YUYV vs 16-bit LE luma), select the smoother byte lane */
@@ -884,8 +941,8 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
     if (tiled == 3u) {
         wi1 = rx1 / 3;
         wi2 = rx2 / 3;
-        int32_t max_wi = (int32_t)(stride / 4u) - 1;
-        if (wi1 < 0) wi1 = 0;
+        int32_t max_wi = (int32_t)(stride / 4u) - 2;
+        if (wi1 < 1) wi1 = 1;
         if (wi2 > max_wi) wi2 = max_wi;
         if (wi2 < wi1) return 0;
         pack_mode = tf_detect_3in4_mode(y_buf, stride, wi1, wi2, ry1, ry2);
@@ -894,7 +951,7 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
         if (step_wi < 1) step_wi = 1;
     }
 
-    /* Adaptive stride so total evaluated pixels stay <= ~900 (< 0.15ms on Cortex-A9!) */
+    /* Adaptive stride so total evaluated points stay <= ~850 (< 0.25ms on Cortex-A9!) */
     int32_t rw = rx2 - rx1;
     int32_t rh = ry2 - ry1;
     int32_t step_x = rw / 28;
@@ -903,20 +960,22 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
     if (dx > 1) step_x = (step_x + 1) & ~1;
     if (step_y < 1) step_y = 1;
 
-    uint32_t total_pts  = 0u;
-    uint32_t weak_pts   = 0u;
-    uint32_t strong_pts = 0u;
-    uint32_t edge_sum   = 0u;
-    uint32_t strong_sum = 0u;
-    uint32_t luma_sum   = 0u;
-    uint32_t max_luma   = 0u;
+    uint16_t hist[32];
+    for (uint32_t i = 0u; i < 32u; ++i) hist[i] = 0u;
+
+    uint32_t total_pts = 0u;
+    uint32_t edge_cnt  = 0u;
+    uint32_t luma_sum  = 0u;
+    uint32_t max_luma  = 0u;
 
     for (int32_t y = ry1; y <= ry2; y += step_y) {
-        const uint8_t *r0 = 0, *r1 = 0, *r2 = 0;
+        const uint8_t *rm3 = 0, *r0 = 0, *r1 = 0, *r2 = 0, *rp3 = 0;
         if (tiled != 2u) {
-            r0 = y_buf + (uint32_t)(y - 1) * stride + byte_off;
-            r1 = y_buf + (uint32_t)y * stride + byte_off;
-            r2 = y_buf + (uint32_t)(y + 1) * stride + byte_off;
+            rm3 = y_buf + (uint32_t)(y - 3) * stride + byte_off;
+            r0  = y_buf + (uint32_t)(y - 1) * stride + byte_off;
+            r1  = y_buf + (uint32_t)y * stride + byte_off;
+            r2  = y_buf + (uint32_t)(y + 1) * stride + byte_off;
+            rp3 = y_buf + (uint32_t)(y + 3) * stride + byte_off;
         }
 
         int32_t x_start = (tiled == 3u) ? wi1 : rx1;
@@ -924,15 +983,70 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
         int32_t x_step  = (tiled == 3u) ? step_wi : step_x;
 
         for (int32_t x = x_start; x <= x_end; x += x_step) {
-            uint32_t p00, p01, p02, p10, p11, p12, p20, p21, p22;
+            uint32_t g_fine = 0u, g_span = 0u, loc_y = 0u, center_y = 0u;
+
             if (tiled == 3u) {
-                /* 10-bit 3 pixels in 4 bytes: one word per row gives all 9 Sobel neighbors! */
+                /* L5 10-bit 3px/4B: word wi=(x-1,x,x+1), wi-1=(x-4,x-3,x-2), wi+1=(x+2,x+3,x+4)! */
                 uint32_t off = (uint32_t)x * 4u;
+                uint32_t p00, p01, p02, p10, p11, p12, p20, p21, p22;
+                uint32_t q0a, q0b, q0c, q1a, q1b, q1c, q2a, q2b, q2c;
                 tf_unpack_3in4(tf_rd32_unaligned(r0 + off), pack_mode, &p00, &p01, &p02);
                 tf_unpack_3in4(tf_rd32_unaligned(r1 + off), pack_mode, &p10, &p11, &p12);
                 tf_unpack_3in4(tf_rd32_unaligned(r2 + off), pack_mode, &p20, &p21, &p22);
+
+                /* 3-row smoothed horizontal profile: L3(x-3), L2(x-2), L1(x-1), C1(x), R1(x+1), R2(x+2), R3(x+3) */
+                tf_unpack_3in4(tf_rd32_unaligned(r0 + off - 4u), pack_mode, &q0a, &q0b, &q0c);
+                tf_unpack_3in4(tf_rd32_unaligned(r1 + off - 4u), pack_mode, &q1a, &q1b, &q1c);
+                tf_unpack_3in4(tf_rd32_unaligned(r2 + off - 4u), pack_mode, &q2a, &q2b, &q2c);
+                uint32_t l3 = (q0b + 2u * q1b + q2b) >> 2;
+                uint32_t l2 = (q0c + 2u * q1c + q2c) >> 2;
+
+                tf_unpack_3in4(tf_rd32_unaligned(r0 + off + 4u), pack_mode, &q0a, &q0b, &q0c);
+                tf_unpack_3in4(tf_rd32_unaligned(r1 + off + 4u), pack_mode, &q1a, &q1b, &q1c);
+                tf_unpack_3in4(tf_rd32_unaligned(r2 + off + 4u), pack_mode, &q2a, &q2b, &q2c);
+                uint32_t r2v = (q0a + 2u * q1a + q2a) >> 2;
+                uint32_t r3  = (q0b + 2u * q1b + q2b) >> 2;
+
+                uint32_t l1 = (p00 + 2u * p10 + p20) >> 2;
+                uint32_t c1 = (p01 + 2u * p11 + p21) >> 2;
+                uint32_t r1v = (p02 + 2u * p12 + p22) >> 2;
+
+                /* Monotonic 1-px edge slope across all 3 pixels in word (x-1, x, x+1):
+                 * rejects single-pixel noise spikes, halves defocused ramp response, keeps 100% of 1-px steps! */
+                uint32_t dx_1 = tf_mono_edge(l1, c1, r1v);
+                uint32_t dxb  = tf_mono_edge(l2, l1, c1);
+                uint32_t dxc  = tf_mono_edge(c1, r1v, r2v);
+                if (dxb > dx_1) dx_1 = dxb;
+                if (dxc > dx_1) dx_1 = dxc;
+
+                uint32_t xmn, xmx;
+                tf_minmax5(l3, l1, c1, r1v, r3, &xmn, &xmx);
+                if (l2  < xmn) xmn = l2;
+                if (l2  > xmx) xmx = l2;
+                if (r2v < xmn) xmn = r2v;
+                if (r2v > xmx) xmx = r2v;
+                uint32_t span_x = xmx - xmn;
+
+                /* 3-col smoothed vertical profile: T3(y-3), T1(y-1), M1(y), B1(y+1), B3(y+3) */
+                tf_unpack_3in4(tf_rd32_unaligned(rm3 + off), pack_mode, &q0a, &q0b, &q0c);
+                uint32_t t3 = (q0a + 2u * q0b + q0c) >> 2;
+                tf_unpack_3in4(tf_rd32_unaligned(rp3 + off), pack_mode, &q0a, &q0b, &q0c);
+                uint32_t b3 = (q0a + 2u * q0b + q0c) >> 2;
+                uint32_t t1 = (p00 + 2u * p01 + p02) >> 2;
+                uint32_t m1 = (p10 + 2u * p11 + p12) >> 2;
+                uint32_t b1 = (p20 + 2u * p21 + p22) >> 2;
+
+                uint32_t dy_1 = tf_mono_edge(t1, m1, b1);
+                uint32_t ymn, ymx;
+                tf_minmax5(t3, t1, m1, b1, b3, &ymn, &ymx);
+                uint32_t span_y = ymx - ymn;
+
+                if (dx_1 >= dy_1) { g_fine = dx_1; g_span = span_x; }
+                else              { g_fine = dy_1; g_span = span_y; }
+                loc_y    = (m1 + t1 + b1 + l1 + r1v) / 5u;
+                center_y = p11;
             } else if (tiled == 2u) {
-                /* 8x8 uncompressed tiled Y: stay strictly inside each 8x8 tile (1..6) */
+                /* 8x8 uncompressed tiled Y fallback: stay inside 8x8 tile (1..6) */
                 uint32_t lx = (uint32_t)x & 7u;
                 uint32_t ly = (uint32_t)y & 7u;
                 if (lx == 0u || lx == 7u || ly == 0u || ly == 7u) continue;
@@ -940,44 +1054,67 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
                 const uint8_t *t0 = tb + (ly - 1u) * 8u;
                 const uint8_t *t1 = tb + ly * 8u;
                 const uint8_t *t2 = tb + (ly + 1u) * 8u;
-                p00 = t0[lx - 1u]; p01 = t0[lx]; p02 = t0[lx + 1u];
-                p10 = t1[lx - 1u]; p11 = t1[lx]; p12 = t1[lx + 1u];
-                p20 = t2[lx - 1u]; p21 = t2[lx]; p22 = t2[lx + 1u];
+                uint32_t l1  = (t0[lx - 1u] + 2u * t1[lx - 1u] + t2[lx - 1u]) >> 2;
+                uint32_t c1  = (t0[lx]      + 2u * t1[lx]      + t2[lx])      >> 2;
+                uint32_t r1v = (t0[lx + 1u] + 2u * t1[lx + 1u] + t2[lx + 1u]) >> 2;
+                uint32_t tv  = (t0[lx - 1u] + 2u * t0[lx]      + t0[lx + 1u]) >> 2;
+                uint32_t mv  = (t1[lx - 1u] + 2u * t1[lx]      + t1[lx + 1u]) >> 2;
+                uint32_t bv  = (t2[lx - 1u] + 2u * t2[lx]      + t2[lx + 1u]) >> 2;
+                uint32_t dx_1 = tf_mono_edge(l1, c1, r1v);
+                uint32_t dy_1 = tf_mono_edge(tv, mv, bv);
+                uint32_t mn, mx;
+                tf_minmax5(l1, c1, r1v, tv, bv, &mn, &mx);
+                g_fine   = (dx_1 >= dy_1) ? dx_1 : dy_1;
+                g_span   = mx - mn;
+                loc_y    = (mv + tv + bv + l1 + r1v) / 5u;
+                center_y = t1[lx];
             } else {
-                p00 = r0[x - dx]; p01 = r0[x]; p02 = r0[x + dx];
-                p10 = r1[x - dx]; p11 = r1[x]; p12 = r1[x + dx];
-                p20 = r2[x - dx]; p21 = r2[x]; p22 = r2[x + dx];
+                /* Linear 8-bit (L4 432x288 / LC / LB / host tests): monotonic 1-px slope vs +-3-px span */
+                int32_t dx3 = dx * 3;
+                uint32_t l3  = ((uint32_t)r0[x - dx3] + 2u * (uint32_t)r1[x - dx3] + (uint32_t)r2[x - dx3]) >> 2;
+                uint32_t l1  = ((uint32_t)r0[x - dx]  + 2u * (uint32_t)r1[x - dx]  + (uint32_t)r2[x - dx])  >> 2;
+                uint32_t c1  = ((uint32_t)r0[x]       + 2u * (uint32_t)r1[x]       + (uint32_t)r2[x])       >> 2;
+                uint32_t r1v = ((uint32_t)r0[x + dx]  + 2u * (uint32_t)r1[x + dx]  + (uint32_t)r2[x + dx])  >> 2;
+                uint32_t r3  = ((uint32_t)r0[x + dx3] + 2u * (uint32_t)r1[x + dx3] + (uint32_t)r2[x + dx3]) >> 2;
+
+                uint32_t dx_1 = tf_mono_edge(l1, c1, r1v);
+                uint32_t xmn, xmx;
+                tf_minmax5(l3, l1, c1, r1v, r3, &xmn, &xmx);
+                uint32_t span_x = xmx - xmn;
+
+                uint32_t t3 = ((uint32_t)rm3[x - dx] + 2u * (uint32_t)rm3[x] + (uint32_t)rm3[x + dx]) >> 2;
+                uint32_t t1 = ((uint32_t)r0[x - dx]  + 2u * (uint32_t)r0[x]  + (uint32_t)r0[x + dx])  >> 2;
+                uint32_t m1 = ((uint32_t)r1[x - dx]  + 2u * (uint32_t)r1[x]  + (uint32_t)r1[x + dx])  >> 2;
+                uint32_t b1 = ((uint32_t)r2[x - dx]  + 2u * (uint32_t)r2[x]  + (uint32_t)r2[x + dx])  >> 2;
+                uint32_t b3 = ((uint32_t)rp3[x - dx] + 2u * (uint32_t)rp3[x] + (uint32_t)rp3[x + dx]) >> 2;
+
+                uint32_t dy_1 = tf_mono_edge(t1, m1, b1);
+                uint32_t ymn, ymx;
+                tf_minmax5(t3, t1, m1, b1, b3, &ymn, &ymx);
+                uint32_t span_y = ymx - ymn;
+
+                if (dx_1 >= dy_1) { g_fine = dx_1; g_span = span_x; }
+                else              { g_fine = dy_1; g_span = span_y; }
+                loc_y    = (m1 + t1 + b1 + l1 + r1v) / 5u;
+                center_y = r1[x];
             }
 
-            luma_sum += p11;
-            if (p11 > max_luma) max_luma = p11;
+            luma_sum += center_y;
+            if (center_y > max_luma) max_luma = center_y;
             total_pts++;
 
-            /* 3x3 smoothed Sobel H & V gradients (naturally attenuates single-pixel ISO speckle) */
-            int32_t gx = (int32_t)(p02 + 2u * p12 + p22) - (int32_t)(p00 + 2u * p10 + p20);
-            int32_t gy = (int32_t)(p20 + 2u * p21 + p22) - (int32_t)(p00 + 2u * p01 + p02);
-            if (gx < 0) gx = -gx;
-            if (gy < 0) gy = -gy;
+            /* Noise-adaptive deadzone (extra +3 in deep shadows to crush high-ISO dark grain) */
+            uint32_t dz = (loc_y < 48u) ? 10u : 7u;
+            if (g_fine <= dz || g_span < 14u) continue;
 
-            /* Scaled raw gradient (0..~510); balanced deadzone (8) + dark-floor (+64)
-             * suppresses dark high-ISO grain while keeping real soft/moderate edges responsive */
-            uint32_t raw_g = (uint32_t)(gx + gy) >> 2;
-            if (raw_g <= 8u) continue;
-            uint32_t adj_g = raw_g - 8u;
+            uint32_t eff = g_fine - dz;
+            uint32_t steep = (eff * 1000u) / (g_span + 18u);
+            if (steep > 1000u) steep = 1000u;
 
-            /* Local brightness normalization with dark-floor protection (+64) */
-            uint32_t loc_y = (p11 + p10 + p12 + p01 + p21) / 5u;
-            uint32_t norm_g = (adj_g * 256u) / (loc_y + 64u);
-            if (norm_g > 600u) norm_g = 600u;
-
-            if (norm_g >= 12u) {
-                weak_pts++;
-                edge_sum += norm_g;
-                if (norm_g >= 28u) {
-                    strong_pts++;
-                    strong_sum += norm_g;
-                }
-            }
+            uint32_t bin = steep >> 5;
+            if (bin > 31u) bin = 31u;
+            hist[bin]++;
+            edge_cnt++;
         }
     }
 
@@ -985,29 +1122,28 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
     /* Reject blacked-out frames (during mechanical shutter / exposure blackout) */
     if (max_luma < 8u && (luma_sum / total_pts) < 4u) return 0;
 
-    /* Two-tier sharpness score (0..1000):
-     *   - Strong edges (norm_g >= 28): full strength (0..700) + coverage (0..300)
-     *   - Weak/soft edges only (12..27): gentle low-range meter response (0..120) so the bar
-     *     never looks dead/empty on soft focus while high-ISO dark grain stays safely < 120. */
+    /* Texture-density-invariant Top-K sharpest edges average (top 12.5%, clamped to 4..24 edges).
+     * Sparse single edges (eyes/contours) and dense textures score identically at true focus! */
     uint32_t score = 0u;
-    if (strong_pts > 0u) {
-        uint32_t avg_strong = strong_sum / strong_pts; /* 28..600 */
-        uint32_t strength_part = (avg_strong * 700u) / 220u;
-        if (strength_part > 700u) strength_part = 700u;
+    if (edge_cnt > 0u) {
+        uint32_t top_k = edge_cnt >> 3;
+        if (top_k < 4u)  top_k = 4u;
+        if (top_k > 24u) top_k = 24u;
+        if (top_k > edge_cnt) top_k = edge_cnt;
 
-        uint32_t cov_permille = (strong_pts * 1000u) / total_pts;
-        uint32_t cov_part = (cov_permille * 300u) / 250u;
-        if (cov_part > 300u) cov_part = 300u;
-
-        score = strength_part + cov_part;
-        if (cov_permille < 20u)
-            score = (score * (cov_permille + 4u)) / 24u;
-    } else if (weak_pts > 0u) {
-        uint32_t avg_weak = edge_sum / weak_pts; /* 12..27 */
-        uint32_t cov_w = (weak_pts * 100u) / total_pts;
-        if (cov_w > 40u) cov_w = 40u;
-        score = (avg_weak * cov_w) / 10u; /* max ~108 */
-        if (score > 110u) score = 110u;
+        uint32_t rem = top_k;
+        uint32_t sum = 0u;
+        for (int32_t b = 31; b >= 0 && rem > 0u; --b) {
+            uint32_t cnt = (uint32_t)hist[b];
+            if (cnt == 0u) continue;
+            uint32_t take = (cnt < rem) ? cnt : rem;
+            sum += take * ((uint32_t)b * 32u + 16u);
+            rem -= take;
+        }
+        score = sum / top_k;
+        /* Anti-speckle guard: fewer than 4 edge points in the entire box scales down smoothly */
+        if (edge_cnt < 4u)
+            score = (score * edge_cnt) / 4u;
     }
     if (score > 1000u) score = 1000u;
 
@@ -1017,14 +1153,33 @@ static int tf_eval_roi_sharpness(int16_t x1_pm, int16_t y1_pm, int16_t x2_pm, in
 
 /* ========================= Effective Threshold & HUD Provider ========================= */
 
-static uint16_t tf_compute_eff_thresh(void) {
-    int32_t sens = s_tf_sens;
-    if (sens < 0) sens = 0;
-    if (sens >= TF_SENS_COUNT) sens = TF_SENS_COUNT - 1;
+static uint16_t tf_clamp_thresh(int32_t v) {
+    if (v < TF_CUSTOM_TH_MIN) v = TF_CUSTOM_TH_MIN;
+    if (v > TF_CUSTOM_TH_MAX) v = TF_CUSTOM_TH_MAX;
+    return (uint16_t)v;
+}
 
-    uint16_t base_th = k_tf_thresh[sens];
+static uint16_t tf_compute_eff_thresh(void) {
+    int32_t total = (int32_t)TF_PRESET_COUNT + (int32_t)s_tf_custom_cnt;
+    int32_t sens = s_tf_sens;
+    if (sens < 0 || sens >= total) sens = TF_SENS_MED;
+
+    uint16_t base_th;
+    uint16_t jump;
+    if (sens >= (int32_t)TF_PRESET_COUNT) {
+        uint32_t ci = (uint32_t)(sens - (int32_t)TF_PRESET_COUNT);
+        base_th = tf_clamp_thresh((int32_t)s_tf_customs[ci].thresh);
+        uint32_t j = (uint32_t)base_th / 4u;
+        if (j < 50u)  j = 50u;
+        if (j > 220u) j = 220u;
+        jump = (uint16_t)j;
+    } else {
+        base_th = k_tf_thresh[sens];
+        jump    = k_tf_jump[sens];
+    }
+
     if (s_tf_mode == TF_MODE_INTRUSION && s_tf.base_valid) {
-        uint32_t dyn = (uint32_t)s_tf.base_score + (uint32_t)k_tf_jump[sens];
+        uint32_t dyn = (uint32_t)s_tf.base_score + (uint32_t)jump;
         if (dyn > 950u) dyn = 950u;
         if (dyn > base_th) return (uint16_t)dyn;
     }
@@ -1073,7 +1228,20 @@ static void tf_maybe_redraw_hud(uint32_t now_ms) {
     int32_t diff = (int32_t)s_tf.cur_score - (int32_t)s_tf.last_hud_score;
     if (diff < 0) diff = -diff;
 
-    if (changed || (diff >= 3 && (now_ms - s_tf.last_hud_redraw_ms) >= TF_HUD_MIN_REDRAW_MS)) {
+    /* Post-capture / post-menu keep-alive: stock firmware occasionally clears the OSD surface
+     * 100..400ms after shutter capture or Auto-Review exits; periodic re-invalidate guarantees
+     * the Live View focus box & meter ALWAYS stay visible without requiring a key/half-press! */
+    uint32_t since_redraw = now_ms - s_tf.last_hud_redraw_ms;
+    int keepalive = 0;
+    if (cur_vis) {
+        if ((now_ms - s_tf.lv_enter_ms) < TF_HUD_POST_LV_MS) {
+            if (since_redraw >= TF_HUD_BURST_REDRAW_MS) keepalive = 1;
+        } else if (since_redraw >= TF_HUD_KEEPALIVE_MS) {
+            keepalive = 1;
+        }
+    }
+
+    if (changed || keepalive || (diff >= 3 && since_redraw >= TF_HUD_MIN_REDRAW_MS)) {
         s_tf.last_hud_vis       = cur_vis;
         s_tf.last_hud_state     = s_tf.fsm;
         s_tf.last_hud_score     = s_tf.cur_score;
@@ -1116,25 +1284,35 @@ static void tf_tick(void *ctx) {
     (void)ctx;
     uint32_t now = tf_now_ms();
 
+    /* Track physical half-press release unconditionally (even during capture blackout / postview / menu)
+     * so Single-Shot latch survives shutter blackout & clears ONLY when user physically releases shutter! */
+    int phys_half = tf_is_phys_half();
+    int phys_full = tf_is_phys_full();
+    if (!phys_half)
+        s_tf.single_latched = 0u;
+
     /* 1. Safety gates */
     TfDriveKind drv = TF_DRIVE_BLOCKED;
     if (!tf_gates_ready(&drv)) {
+        s_tf.in_lv_prev = 0u;
         if (s_tf.fsm != TF_FSM_OFF || s_tf.virt_shutter_on)
             tf_disarm_to_off(now);
         return;
+    }
+    if (!s_tf.in_lv_prev) {
+        s_tf.in_lv_prev  = 1u;
+        s_tf.lv_enter_ms = now;
     }
     s_tf.drive_kind = (uint8_t)drv;
 
     /* 2. Sync stock focus region box */
     tf_read_focus_box_permille(&s_tf.box_x1, &s_tf.box_y1, &s_tf.box_x2, &s_tf.box_y2);
 
-    /* 3. Read raw physical shutter state (unaffected by virtual injection) */
-    int phys_half = tf_is_phys_half();
-    int phys_full = tf_is_phys_full();
-
-    /* Manual full-press always wins with zero interference */
+    /* 3. Manual full-press always wins with zero interference */
     if (phys_full) {
         tf_set_virt_full(0);
+        if (drv == TF_DRIVE_SINGLE)
+            s_tf.single_latched = 1u;
         if (s_tf.fsm == TF_FSM_SETTLE || s_tf.fsm == TF_FSM_ARMED ||
             s_tf.fsm == TF_FSM_FIRING_SINGLE || s_tf.fsm == TF_FSM_FIRING_BURST) {
             s_tf.fsm = (drv == TF_DRIVE_SINGLE) ? TF_FSM_LATCHED : TF_FSM_ARMED;
@@ -1147,10 +1325,11 @@ static void tf_tick(void *ctx) {
 
     /* Completely releasing shutter immediately disarms */
     if (!phys_half) {
+        s_tf.single_latched = 0u;
         if (s_tf.fsm != TF_FSM_IDLE)
             tf_disarm_to_idle(now);
 
-        /* In IDLE, sample at ~20Hz only when HUD indicator is enabled */
+        /* In IDLE, sample when HUD indicator is enabled */
         if (s_tf_hud_en) {
             s_tf.idle_div_cnt++;
             if (s_tf.idle_div_cnt >= TF_IDLE_SAMPLE_DIV) {
@@ -1169,8 +1348,12 @@ static void tf_tick(void *ctx) {
         return;
     }
 
-    /* 4. Half-press is held -> manage settle / armed / firing / latched transitions */
-    if (s_tf.fsm == TF_FSM_OFF || s_tf.fsm == TF_FSM_IDLE) {
+    /* 4. Half-press is held -> if Single-Shot already fired on this half-press, stay strictly LATCHED
+     *    even after returning from mechanical shutter blackout / Auto-Review! */
+    if (drv == TF_DRIVE_SINGLE && s_tf.single_latched && s_tf.fsm != TF_FSM_FIRING_SINGLE) {
+        tf_set_virt_full(0);
+        s_tf.fsm = TF_FSM_LATCHED;
+    } else if (s_tf.fsm == TF_FSM_OFF || s_tf.fsm == TF_FSM_IDLE) {
         s_tf.fsm            = TF_FSM_SETTLE;
         s_tf.state_enter_ms = now;
         s_tf.consec_hits    = 0u;
@@ -1201,6 +1384,9 @@ static void tf_tick(void *ctx) {
 
     if (s_tf.fsm == TF_FSM_LATCHED) {
         s_tf.eff_thresh = tf_compute_eff_thresh();
+        s_tf.lv_score   = s_tf.cur_score;
+        s_tf.lv_thresh  = s_tf.eff_thresh;
+        s_tf.lv_fsm     = s_tf.fsm;
         tf_maybe_redraw_hud(now);
         return;
     }
@@ -1210,7 +1396,8 @@ static void tf_tick(void *ctx) {
             s_tf.base_accum += raw_sc;
             s_tf.base_samples++;
         }
-        if ((now - s_tf.state_enter_ms) >= TF_SETTLE_MS) {
+        if ((now - s_tf.state_enter_ms) >= TF_SETTLE_MS &&
+            (now - s_tf.lv_enter_ms) >= TF_LV_RETURN_GUARD_MS) {
             if (s_tf.base_samples > 0u) {
                 s_tf.base_score = (uint16_t)(s_tf.base_accum / (uint32_t)s_tf.base_samples);
                 s_tf.base_valid = 1u;
@@ -1238,6 +1425,8 @@ static void tf_tick(void *ctx) {
             s_tf.consec_drops   = 0u;
             s_tf.state_enter_ms = now;
             s_tf.shots_triggered++;
+            if (drv == TF_DRIVE_SINGLE)
+                s_tf.single_latched = 1u; /* Latch IMMEDIATELY before shutter blackout can interrupt! */
             tf_set_virt_full(1);
             s_tf.fsm = (drv == TF_DRIVE_BURST) ? TF_FSM_FIRING_BURST : TF_FSM_FIRING_SINGLE;
         }
@@ -1273,6 +1462,8 @@ static void tf_tick(void *ctx) {
 static void on_tf_enabled_chg(int32_t new_val) {
     s_tf_enabled = new_val ? 1 : 0;
     if (!s_tf_enabled) {
+        s_tf.single_latched = 0u;
+        s_tf.in_lv_prev     = 0u;
         tf_disarm_to_off(tf_now_ms());
     }
     if (s_tools_api && s_tools_api->ui_show_toast) {
@@ -1289,10 +1480,279 @@ static void on_tf_mode_chg(int32_t new_val) {
     s_tf.eff_thresh = tf_compute_eff_thresh();
 }
 
+static uint32_t tf_str_app(char *dst, uint32_t pos, uint32_t cap, const char *s);
+static uint32_t tf_u32_app(char *dst, uint32_t pos, uint32_t cap, uint32_t v);
+
+static void tf_copy_preset(TfCustomPreset *dst, const TfCustomPreset *src) {
+    for (uint32_t i = 0u; i < TF_PRESET_NAME_MAX; ++i) dst->name[i] = src->name[i];
+    dst->thresh   = src->thresh;
+    dst->reserved = src->reserved;
+}
+
+static void tf_save_presets_kv(int do_flush) {
+    if (!s_tools_api || !s_tools_api->kv_set_blob) return;
+    if (s_tf_kv < 0 && s_tools_api->kv_open_self)
+        s_tf_kv = s_tools_api->kv_open_self();
+    if (s_tf_kv < 0) return;
+
+    TfCustomPresetBlob blob;
+    uint8_t *bp = (uint8_t *)&blob;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(blob); ++i) bp[i] = 0u;
+    blob.magic = TF_PRESET_BLOB_MAGIC;
+    blob.count = s_tf_custom_cnt;
+    for (uint32_t i = 0u; i < s_tf_custom_cnt && i < TF_MAX_CUSTOM_PRESETS; ++i)
+        tf_copy_preset(&blob.items[i], &s_tf_customs[i]);
+    (void)s_tools_api->kv_set_blob(s_tf_kv, TF_PRESET_KV_KEY, &blob, (uint32_t)sizeof(blob));
+    if (do_flush && s_tools_api->kv_flush)
+        (void)s_tools_api->kv_flush();
+}
+
+static void tf_load_presets_kv(void) {
+    s_tf_custom_cnt = 0u;
+    if (!s_tools_api || !s_tools_api->kv_open_self || !s_tools_api->kv_get_blob) return;
+    s_tf_kv = s_tools_api->kv_open_self();
+    if (s_tf_kv < 0) return;
+
+    TfCustomPresetBlob blob;
+    uint32_t out_len = 0u;
+    if (s_tools_api->kv_get_blob(s_tf_kv, TF_PRESET_KV_KEY, &blob, (uint32_t)sizeof(blob), &out_len) != S1_KV_OK)
+        return;
+    if (out_len < 8u || blob.magic != TF_PRESET_BLOB_MAGIC) return;
+    uint32_t cnt = blob.count;
+    if (cnt > TF_MAX_CUSTOM_PRESETS) cnt = TF_MAX_CUSTOM_PRESETS;
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        tf_copy_preset(&s_tf_customs[i], &blob.items[i]);
+        s_tf_customs[i].name[TF_PRESET_NAME_MAX - 1u] = '\0';
+        s_tf_customs[i].thresh = tf_clamp_thresh((int32_t)s_tf_customs[i].thresh);
+        s_tf_customs[i].reserved = 0u;
+    }
+    s_tf_custom_cnt = cnt;
+}
+
+static uint16_t tf_get_sens_count(void *ctx) {
+    (void)ctx;
+    return (uint16_t)(TF_PRESET_COUNT + s_tf_custom_cnt);
+}
+
+static void tf_get_sens_label(uint16_t idx, char *buf, uint32_t cap, void *ctx) {
+    (void)ctx;
+    if (!buf || cap == 0u) return;
+    buf[0] = '\0';
+    if (idx < TF_PRESET_COUNT) {
+        (void)tf_str_app(buf, 0u, cap, k_tf_sens_opts[idx]);
+        return;
+    }
+    uint32_t ci = (uint32_t)idx - TF_PRESET_COUNT;
+    if (ci >= s_tf_custom_cnt) return;
+    uint32_t v = (uint32_t)tf_clamp_thresh((int32_t)s_tf_customs[ci].thresh);
+    uint32_t p = 0u;
+    if (s_tf_customs[ci].name[0]) {
+        p = tf_str_app(buf, p, cap, s_tf_customs[ci].name);
+        p = tf_str_app(buf, p, cap, " ");
+        (void)tf_u32_app(buf, p, cap, v);
+    } else {
+        p = tf_str_app(buf, p, cap, "自定");
+        p = tf_u32_app(buf, p, cap, ci + 1u);
+        p = tf_str_app(buf, p, cap, " ");
+        p = tf_u32_app(buf, p, cap, v);
+        p = tf_str_app(buf, p, cap, "|C");
+        p = tf_u32_app(buf, p, cap, ci + 1u);
+        p = tf_str_app(buf, p, cap, " ");
+        (void)tf_u32_app(buf, p, cap, v);
+    }
+}
+
+/* Parse user keyboard input into optional ASCII name + threshold (50..950):
+ *   - Pure digits      : "520"        -> name="",      thresh=520
+ *   - NAME-VAL / _VAL  : "2060-520"   -> name="2060",  thresh=520
+ *   - Trailing digits  : "LENS520"    -> name="LENS",  thresh=520
+ * Returns 1 if valid threshold digits found, 0 otherwise. */
+static int tf_parse_preset_input(const char *text, char *out_name, uint32_t name_cap, uint16_t *out_th) {
+    if (!text || !text[0] || !out_name || name_cap == 0u || !out_th) return 0;
+    out_name[0] = '\0';
+
+    uint32_t len = 0u;
+    while (text[len]) len++;
+
+    /* Find last '-' or '_' separator whose suffix is non-empty pure digits */
+    int32_t sep = -1;
+    for (int32_t i = (int32_t)len - 1; i >= 0; --i) {
+        if (text[i] == '-' || text[i] == '_') { sep = i; break; }
+    }
+
+    uint32_t num_start = 0u;
+    uint32_t name_end  = 0u;
+    if (sep >= 0 && (uint32_t)(sep + 1) < len) {
+        int all_dig = 1;
+        for (uint32_t j = (uint32_t)(sep + 1); j < len; ++j) {
+            if (text[j] < '0' || text[j] > '9') { all_dig = 0; break; }
+        }
+        if (all_dig) {
+            num_start = (uint32_t)(sep + 1);
+            name_end  = (uint32_t)sep;
+        } else {
+            return 0;
+        }
+    } else {
+        /* Scan backwards for trailing digits */
+        uint32_t k = len;
+        while (k > 0u && text[k - 1u] >= '0' && text[k - 1u] <= '9') k--;
+        if (k == len) return 0; /* No trailing digits at all */
+        num_start = k;
+        name_end  = k;
+    }
+
+    uint32_t val = 0u;
+    uint32_t digits = 0u;
+    for (uint32_t j = num_start; j < len; ++j) {
+        if (text[j] < '0' || text[j] > '9') return 0;
+        if (digits < 4u) val = val * 10u + (uint32_t)(text[j] - '0');
+        digits++;
+    }
+    if (digits == 0u) return 0;
+
+    /* Copy optional prefix name (trimming trailing '-'/'_') */
+    while (name_end > 0u && (text[name_end - 1u] == '-' || text[name_end - 1u] == '_'))
+        name_end--;
+    uint32_t n = 0u;
+    for (uint32_t j = 0u; j < name_end && n + 1u < name_cap; ++j)
+        out_name[n++] = text[j];
+    out_name[n] = '\0';
+
+    *out_th = tf_clamp_thresh((int32_t)val);
+    return 1;
+}
+
+static void tf_show_preset_toast(const char *zh_pfx, const char *en_pfx, uint32_t ci) {
+    if (!s_tools_api || !s_tools_api->ui_show_toast || ci >= s_tf_custom_cnt) return;
+    char msg[96];
+    uint32_t p = 0u;
+    uint32_t v = (uint32_t)s_tf_customs[ci].thresh;
+    p = tf_str_app(msg, p, sizeof(msg), zh_pfx);
+    if (s_tf_customs[ci].name[0]) {
+        p = tf_str_app(msg, p, sizeof(msg), s_tf_customs[ci].name);
+    } else {
+        p = tf_str_app(msg, p, sizeof(msg), "自定");
+        p = tf_u32_app(msg, p, sizeof(msg), ci + 1u);
+    }
+    p = tf_str_app(msg, p, sizeof(msg), " (");
+    p = tf_u32_app(msg, p, sizeof(msg), v);
+    p = tf_str_app(msg, p, sizeof(msg), ")|");
+    p = tf_str_app(msg, p, sizeof(msg), en_pfx);
+    if (s_tf_customs[ci].name[0]) {
+        p = tf_str_app(msg, p, sizeof(msg), s_tf_customs[ci].name);
+    } else {
+        p = tf_str_app(msg, p, sizeof(msg), "C");
+        p = tf_u32_app(msg, p, sizeof(msg), ci + 1u);
+    }
+    p = tf_str_app(msg, p, sizeof(msg), " (");
+    p = tf_u32_app(msg, p, sizeof(msg), v);
+    (void)tf_str_app(msg, p, sizeof(msg), ")");
+    s_tools_api->ui_show_toast(msg, S1_UI_TOAST_OK);
+}
+
+static void on_tf_add_custom_done(int confirmed, const char *text, void *ctx) {
+    (void)ctx;
+    if (!confirmed || !text) return;
+    if (s_tf_custom_cnt >= TF_MAX_CUSTOM_PRESETS) return;
+    char name[TF_PRESET_NAME_MAX];
+    uint16_t th = 0u;
+    if (!tf_parse_preset_input(text, name, sizeof(name), &th)) {
+        if (s_tools_api && s_tools_api->ui_show_toast)
+            s_tools_api->ui_show_toast("格式: 阈值 或 名称-阈值 (50-950)|Format: VAL or NAME-VAL", S1_UI_TOAST_WARN);
+        return;
+    }
+    uint32_t ci = s_tf_custom_cnt++;
+    for (uint32_t i = 0u; i < TF_PRESET_NAME_MAX; ++i) s_tf_customs[ci].name[i] = name[i];
+    s_tf_customs[ci].thresh   = th;
+    s_tf_customs[ci].reserved = 0u;
+    s_tf_sens = (int32_t)(TF_PRESET_COUNT + ci);
+    s_tf.eff_thresh = tf_compute_eff_thresh();
+    tools_sync_tf_ui_visibility();
+    tf_save_presets_kv(1);
+    tf_show_preset_toast("已添加: ", "Added: ", ci);
+}
+
+static int act_tf_add_custom(void *ctx) {
+    (void)ctx;
+    if (s_tf_custom_cnt >= TF_MAX_CUSTOM_PRESETS) {
+        if (s_tools_api && s_tools_api->ui_show_toast)
+            s_tools_api->ui_show_toast("自定义灵敏度已满 (最多16组)|Max 16 Custom Presets", S1_UI_TOAST_WARN);
+        return -1;
+    }
+    if (s_tools_api && s_tools_api->ui_open_text_input) {
+        return s_tools_api->ui_open_text_input(
+            "阈值或 名称-阈值 (50-950)|VAL or NAME-VAL (50-950)", "", 15u, on_tf_add_custom_done, 0);
+    }
+    return -1;
+}
+
+static void on_tf_edit_custom_done(int confirmed, const char *text, void *ctx) {
+    (void)ctx;
+    if (!confirmed || !text) return;
+    if (s_tf_sens < (int32_t)TF_PRESET_COUNT) return;
+    uint32_t ci = (uint32_t)(s_tf_sens - (int32_t)TF_PRESET_COUNT);
+    if (ci >= s_tf_custom_cnt) return;
+    char name[TF_PRESET_NAME_MAX];
+    uint16_t th = 0u;
+    if (!tf_parse_preset_input(text, name, sizeof(name), &th)) {
+        if (s_tools_api && s_tools_api->ui_show_toast)
+            s_tools_api->ui_show_toast("格式: 阈值 或 名称-阈值 (50-950)|Format: VAL or NAME-VAL", S1_UI_TOAST_WARN);
+        return;
+    }
+    for (uint32_t i = 0u; i < TF_PRESET_NAME_MAX; ++i) s_tf_customs[ci].name[i] = name[i];
+    s_tf_customs[ci].thresh = th;
+    s_tf.eff_thresh = tf_compute_eff_thresh();
+    tf_save_presets_kv(1);
+    tf_show_preset_toast("已更新: ", "Updated: ", ci);
+}
+
+static int act_tf_edit_custom(void *ctx) {
+    (void)ctx;
+    if (s_tf_sens < (int32_t)TF_PRESET_COUNT) return -1;
+    uint32_t ci = (uint32_t)(s_tf_sens - (int32_t)TF_PRESET_COUNT);
+    if (ci >= s_tf_custom_cnt) return -1;
+    if (s_tools_api && s_tools_api->ui_open_text_input) {
+        char init_buf[20];
+        uint32_t p = 0u;
+        init_buf[0] = '\0';
+        if (s_tf_customs[ci].name[0]) {
+            p = tf_str_app(init_buf, p, sizeof(init_buf), s_tf_customs[ci].name);
+            p = tf_str_app(init_buf, p, sizeof(init_buf), "-");
+        }
+        (void)tf_u32_app(init_buf, p, sizeof(init_buf), (uint32_t)s_tf_customs[ci].thresh);
+        return s_tools_api->ui_open_text_input(
+            "编辑自定义 (名称-阈值)|Edit Custom (NAME-VAL)", init_buf, 15u, on_tf_edit_custom_done, 0);
+    }
+    return -1;
+}
+
+static int act_tf_del_custom(void *ctx) {
+    (void)ctx;
+    if (s_tf_sens < (int32_t)TF_PRESET_COUNT) return -1;
+    uint32_t ci = (uint32_t)(s_tf_sens - (int32_t)TF_PRESET_COUNT);
+    if (ci >= s_tf_custom_cnt) return -1;
+    for (uint32_t i = ci; i + 1u < s_tf_custom_cnt; ++i)
+        tf_copy_preset(&s_tf_customs[i], &s_tf_customs[i + 1u]);
+    s_tf_custom_cnt--;
+    if (s_tf_custom_cnt == 0u)
+        s_tf_sens = TF_SENS_MED;
+    else if (ci >= s_tf_custom_cnt)
+        s_tf_sens = (int32_t)(TF_PRESET_COUNT + s_tf_custom_cnt - 1u);
+    s_tf.eff_thresh = tf_compute_eff_thresh();
+    tools_sync_tf_ui_visibility();
+    tf_save_presets_kv(1);
+    if (s_tools_api && s_tools_api->ui_show_toast)
+        s_tools_api->ui_show_toast("已删除自定义灵敏度|Custom Preset Deleted", S1_UI_TOAST_INFO);
+    return 0;
+}
+
 static void on_tf_sens_chg(int32_t new_val) {
-    if (new_val < 0 || new_val >= TF_SENS_COUNT) new_val = TF_SENS_MED;
+    int32_t total = (int32_t)TF_PRESET_COUNT + (int32_t)s_tf_custom_cnt;
+    if (new_val < 0 || new_val >= total) new_val = TF_SENS_MED;
     s_tf_sens = new_val;
     s_tf.eff_thresh = tf_compute_eff_thresh();
+    tools_sync_tf_ui_visibility();
 }
 
 static void on_tf_hud_chg(int32_t new_val) {
@@ -1347,29 +1807,19 @@ static void tf_fmt_live_diag(char *buf, uint32_t cap) {
             (void)tf_u32_app(buf, p, cap, s_tf.last_y_sreg & 0xFFFFu);
             return;
         }
+        uint32_t th = s_tf.lv_thresh ? s_tf.lv_thresh : tf_compute_eff_thresh();
         p = tf_str_app(buf, p, cap, "就绪 ");
         p = tf_u32_app(buf, p, cap, s_tf.lv_score);
         p = tf_str_app(buf, p, cap, "/");
-        p = tf_u32_app(buf, p, cap, s_tf.lv_thresh ? s_tf.lv_thresh : tf_compute_eff_thresh());
+        p = tf_u32_app(buf, p, cap, th);
         p = tf_str_app(buf, p, cap, " T");
         p = tf_u32_app(buf, p, cap, s_tf.shots_triggered);
-        if (s_tf.last_y_ok) {
-            static const char *const k_ptag[9] = { "V0", "P0", "V1", "P1", "L5", "L4", "LC", "LB", "LA" };
-            uint32_t ti = s_tf.last_y_tag & 0x0Fu;
-            if (ti > 8u) ti = 0u;
-            p = tf_str_app(buf, p, cap, " ");
-            p = tf_str_app(buf, p, cap, k_ptag[ti]);
-            if (s_tf.last_y_tiled == 3u) {
-                p = tf_str_app(buf, p, cap, "M");
-                p = tf_u32_app(buf, p, cap, s_tf.last_y_pack);
-            }
-            p = tf_str_app(buf, p, cap, " ");
-            p = tf_u32_app(buf, p, cap, s_tf.last_y_w);
-            p = tf_str_app(buf, p, cap, "x");
-            p = tf_u32_app(buf, p, cap, s_tf.last_y_h);
-            p = tf_str_app(buf, p, cap, " S");
-            p = tf_u32_app(buf, p, cap, s_tf.last_y_stride);
-        }
+        p = tf_str_app(buf, p, cap, "|Ready ");
+        p = tf_u32_app(buf, p, cap, s_tf.lv_score);
+        p = tf_str_app(buf, p, cap, "/");
+        p = tf_u32_app(buf, p, cap, th);
+        p = tf_str_app(buf, p, cap, " T");
+        (void)tf_u32_app(buf, p, cap, s_tf.shots_triggered);
         return;
     }
     switch (blk) {
@@ -1398,8 +1848,37 @@ static void tf_fmt_live_diag(char *buf, uint32_t cap) {
 static void tf_fmt_settings_summary(char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
     int32_t m = (s_tf_mode >= 0 && s_tf_mode < TF_MODE_COUNT) ? s_tf_mode : 0;
-    int32_t s = (s_tf_sens >= 0 && s_tf_sens < TF_SENS_COUNT) ? s_tf_sens : TF_SENS_MED;
-    static const char *const k_sum[TF_MODE_COUNT][TF_SENS_COUNT] = {
+    int32_t total = (int32_t)TF_PRESET_COUNT + (int32_t)s_tf_custom_cnt;
+    int32_t s = (s_tf_sens >= 0 && s_tf_sens < total) ? s_tf_sens : TF_SENS_MED;
+    if (s >= (int32_t)TF_PRESET_COUNT) {
+        uint32_t ci = (uint32_t)(s - (int32_t)TF_PRESET_COUNT);
+        uint32_t v = (uint32_t)s_tf_customs[ci].thresh;
+        uint32_t p = 0u;
+        p = tf_str_app(buf, p, cap, (m == TF_MODE_INTRUSION) ? "闯入·" : "峰值·");
+        if (s_tf_customs[ci].name[0]) {
+            p = tf_str_app(buf, p, cap, s_tf_customs[ci].name);
+            p = tf_str_app(buf, p, cap, " ");
+            p = tf_u32_app(buf, p, cap, v);
+        } else {
+            p = tf_str_app(buf, p, cap, "自定");
+            p = tf_u32_app(buf, p, cap, ci + 1u);
+            p = tf_str_app(buf, p, cap, " ");
+            p = tf_u32_app(buf, p, cap, v);
+        }
+        p = tf_str_app(buf, p, cap, (m == TF_MODE_INTRUSION) ? "|Intr·" : "|Peak·");
+        if (s_tf_customs[ci].name[0]) {
+            p = tf_str_app(buf, p, cap, s_tf_customs[ci].name);
+            p = tf_str_app(buf, p, cap, " ");
+            (void)tf_u32_app(buf, p, cap, v);
+        } else {
+            p = tf_str_app(buf, p, cap, "C");
+            p = tf_u32_app(buf, p, cap, ci + 1u);
+            p = tf_str_app(buf, p, cap, " ");
+            (void)tf_u32_app(buf, p, cap, v);
+        }
+        return;
+    }
+    static const char *const k_sum[TF_MODE_COUNT][TF_PRESET_COUNT] = {
         { "峰值·极低|Peak·VLow", "峰值·低|Peak·Low", "峰值·中|Peak·Med", "峰值·高|Peak·High", "峰值·极高|Peak·VHigh" },
         { "闯入·极低|Intr·VLow", "闯入·低|Intr·Low", "闯入·中|Intr·Med", "闯入·高|Intr·High", "闯入·极高|Intr·VHigh" }
     };
@@ -1419,6 +1898,10 @@ static void tf_reset_defaults(void) {
     s_tf_mode       = TF_MODE_PEAK;
     s_tf_sens       = TF_SENS_MED;
     s_tf_hud_en     = 1;
+    s_tf_kv         = S1_KV_INVALID_HANDLE;
+    s_tf_custom_cnt = 0u;
+    uint8_t *cp = (uint8_t *)s_tf_customs;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(s_tf_customs); ++i) cp[i] = 0u;
     s_tf.eff_thresh = tf_compute_eff_thresh();
 }
 

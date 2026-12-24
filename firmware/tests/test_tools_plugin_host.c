@@ -187,6 +187,11 @@ static void boot_tools(S1SdkApi *api) {
     api->ui_register_plugin = s1_ui_register_plugin;
     api->ui_show_toast      = s1_ui_show_toast;
     api->ui_invalidate      = s1_ui_invalidate;
+    api->ui_open_text_input = s1_ui_open_text_input;
+    api->kv_open_self       = s1_kv_open_self;
+    api->kv_get_blob        = s1_kv_get_blob;
+    api->kv_set_blob        = s1_kv_set_blob;
+    api->kv_flush           = s1_kv_flush;
     api->deinit_register    = s1_deinit_register;
     api->sched_add_timer    = s1_sched_add_timer;
     api->sched_del_timer    = s1_sched_del_timer;
@@ -198,6 +203,7 @@ static void boot_tools(S1SdkApi *api) {
     (void)s1_sched_init();
     s1_kv_host_set_io(kv_rd, kv_wr);
     s1_kv_init(0u);
+    s1_kv_set_loading_owner("TOOLS.S1P");
     (void)s1_key_init();
     (void)s1_ui_init();
     s1_ui_set_loading_owner(2, "TOOLS.S1P");
@@ -295,7 +301,7 @@ static void test_merged_float_hotkey(void) {
     };
     static const S1UiPluginDesc tools_desc_flt = {
         .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 4u,
-        .float_items = s_tools_float_items, .float_count = 3u,
+        .float_items = s_tools_float_items, .float_count = 4u,
         .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
     };
     s1_ui_set_loading_owner(0, "LUT.S1P");
@@ -303,7 +309,7 @@ static void test_merged_float_hotkey(void) {
     s1_ui_set_loading_owner(1, "TOOLS.S1P");
     assert(s1_ui_register_plugin(&tools_desc_flt) == 1);
 
-    /* Simulate long-press on EXPOSE (b0=0x02000000, held 600ms) -> opens ONE merged float with LUT[0] then TOOLS[0..2]! */
+    /* Simulate long-press on EXPOSE (b0=0x02000000, held 600ms) -> opens ONE merged float with LUT[0] then TOOLS[0..3]! */
     uint32_t pkt[22];
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x02000000u; pkt[1] = 0x02000000u;
@@ -314,11 +320,12 @@ static void test_merged_float_hotkey(void) {
     assert(st->mode == S1_UI_MODE_FLOAT);
     const S1UiItem *items[8];
     uint16_t cnt = s1_ui_get_active_items(items, 8u);
-    assert(cnt == 4u);
+    assert(cnt == 5u);
     assert(items[0] == &lut_flt[0]);
     assert(items[1] == &s_tools_float_items[0]);
     assert(items[2] == &s_tools_float_items[1]);
     assert(items[3] == &s_tools_float_items[2]);
+    assert(items[4] == &s_tools_float_items[3]);
     assert(st->active_float_idx == 0u); /* Hovering item 0 -> LUT */
 
     /* Release EXPOSE then press RIGHT (b0=0x00000002) -> moves to item 1, active_float_idx switches to TOOLS (1)! */
@@ -493,6 +500,7 @@ static void test_trapfocus_single_burst_intrusion_and_persist(void) {
     m.raw_drive = 2u; m.logical_drive = 0u;
     m.y_buf = g_tf_y_blur;
     tf_step(&m, 16u);
+    tf_step(&m, 240u); /* Clear initial LV entry cooldown */
     assert(s_tf.fsm == TF_FSM_IDLE);
 
     m.phys_half = 1u;
@@ -504,14 +512,20 @@ static void test_trapfocus_single_burst_intrusion_and_persist(void) {
     tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_ARMED && m.virt_full == 0u); /* 1st hit */
     tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_FIRING_SINGLE && m.virt_full == 1u && m.virt_full_rises == 1u); /* 2nd hit -> FIRE! */
 
-    /* After 65ms pulse finishes -> releases virtual full & stays LATCHED while half-press still held! */
-    tf_step(&m, 70u); assert(s_tf.fsm == TF_FSM_LATCHED && m.virt_full == 0u);
-    tf_step(&m, 16u); tf_step(&m, 16u);
-    assert(s_tf.fsm == TF_FSM_LATCHED && m.virt_full_rises == 1u); /* Must NOT re-fire! */
+    /* Real-HW regression test: shutter blackout / postview interrupts mid-pulse while half-press stays held!
+     * Must release virtual shutter immediately AND stay strictly LATCHED after returning to Live View! */
+    m.screen_state = S1_KEY_SCOPE_OTHER;
+    tf_step(&m, 32u);
+    assert(s_tf.fsm == TF_FSM_OFF && m.virt_full == 0u && s_tf.single_latched == 1u);
+    m.screen_state = S1_KEY_SCOPE_LIVEVIEW;
+    tf_step(&m, 300u);
+    tf_step(&m, 240u); /* Wait past TF_LV_RETURN_GUARD_MS while still holding half-press */
+    tf_step(&m, 16u); tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_LATCHED && m.virt_full == 0u && m.virt_full_rises == 1u); /* NEVER re-fires! */
 
-    /* Releasing half-press disarms cleanly back to IDLE */
+    /* Releasing half-press disarms cleanly back to IDLE & clears single_latched */
     m.phys_half = 0u;
-    tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_IDLE && m.virt_full == 0u);
+    tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_IDLE && m.virt_full == 0u && s_tf.single_latched == 0u);
 
     /* 2. Burst I/II: holds virtual SHUTTER_FULL continuously while in-focus, stops below 80% hysteresis, re-fires on next subject! */
     m.raw_drive = 0u; m.logical_drive = 1u;
@@ -648,12 +662,159 @@ static void test_trapfocus_l5_10bit_3in4(void) {
     printf("[PASS] test_trapfocus_l5_10bit_3in4 (M0..M3)\n");
 }
 
+static void test_trapfocus_steepness_texture_invariance(void) {
+    /* Verify the two core properties of the Top-K MTF edge-steepness engine:
+     *   1) Slightly defocused HIGH-CONTRAST dense texture (full-box 20..235 ramp over 6 px)
+     *      must score LOW (< 320) so dense high-contrast scenes do NOT misfire early!
+     *   2) Dead-on in-focus SPARSE single low-contrast edge (delta=42, <5% area in blank box)
+     *      must score HIGH (>= 460) so sparse subjects trigger reliably without area penalty! */
+    static uint8_t buf_defocus_dense[TF_TEST_W * TF_TEST_H];
+    static uint8_t buf_sparse_sharp[TF_TEST_W * TF_TEST_H];
+
+    /* 1. Dense high-contrast periodic triangle ramp (period=14 px, 7 px rise 20->235, 7 px fall) */
+    for (uint32_t y = 0u; y < TF_TEST_H; ++y) {
+        for (uint32_t x = 0u; x < TF_TEST_W; ++x) {
+            uint32_t ph = x % 14u;
+            uint32_t ramp = (ph <= 7u) ? ph : (14u - ph);
+            buf_defocus_dense[y * TF_TEST_W + x] = (uint8_t)(20u + (ramp * 215u) / 7u);
+        }
+    }
+    /* 2. 95% blank gray box with ONE single sharp low-contrast vertical edge (100 -> 142) */
+    for (uint32_t y = 0u; y < TF_TEST_H; ++y) {
+        for (uint32_t x = 0u; x < TF_TEST_W; ++x) {
+            buf_sparse_sharp[y * TF_TEST_W + x] = (x >= 160u) ? 142u : 100u;
+        }
+    }
+
+    TfMockHw m;
+    tf_init_mock(&m);
+    s_tf_mock = &m;
+
+    uint16_t sc_defocus_dense = 999u, sc_sparse_sharp = 0u;
+    m.y_buf = buf_defocus_dense;
+    assert(tf_eval_roi_sharpness(350, 350, 650, 650, &sc_defocus_dense) == 1);
+    m.y_buf = buf_sparse_sharp;
+    assert(tf_eval_roi_sharpness(350, 350, 650, 650, &sc_sparse_sharp) == 1);
+    assert(sc_defocus_dense < 320u);
+    assert(sc_sparse_sharp >= 460u);
+    assert(sc_sparse_sharp > sc_defocus_dense + 200u);
+
+    s_tf_mock = 0;
+    printf("[PASS] test_trapfocus_steepness_texture_invariance (defocus_dense=%u, sparse_sharp=%u)\n",
+           sc_defocus_dense, sc_sparse_sharp);
+}
+
+extern int s1_ui_get_text_input_state(const char **out_title, const char **out_buf,
+                                      uint8_t *out_max, uint8_t *out_row, uint8_t *out_col);
+
+static void test_trapfocus_custom_thresh_and_hud_keepalive(void) {
+    tf_build_test_frames();
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw();
+    TfMockHw m;
+    tf_init_mock(&m);
+    s_tf_mock = &m;
+
+    S1SdkApi api;
+    boot_tools(&api);
+
+    /* 1. Initially 5 built-in presets; Edit/Delete rows are hidden */
+    assert(tf_get_sens_count(0) == 5u);
+    assert((s_tf_subpage_items[TF_SI_EDIT_CUSTOM].flags & S1_UI_FLAG_HIDDEN) != 0u);
+    assert((s_tf_subpage_items[TF_SI_DEL_CUSTOM].flags  & S1_UI_FLAG_HIDDEN) != 0u);
+
+    /* 2. Add Custom Sensitivity via full-screen keyboard (numeric-only, NAME-VAL, NAME_VAL, trailing digits) */
+    s1_ui_open_menu();
+    assert(act_tf_add_custom(0) == 0);
+    const char *t_title = 0, *t_buf = 0;
+    assert(s1_ui_get_text_input_state(&t_title, &t_buf, 0, 0, 0) == 1);
+    assert(t_buf[0] == '\0');
+
+    /* Invalid inputs rejected cleanly */
+    on_tf_add_custom_done(1, "ABC", 0);      assert(s_tf_custom_cnt == 0u);
+    on_tf_add_custom_done(1, "2060-", 0);    assert(s_tf_custom_cnt == 0u);
+    on_tf_add_custom_done(0, "520", 0);      assert(s_tf_custom_cnt == 0u);
+
+    /* Preset #1: numeric-only "520" -> auto C1 520, selected immediately, Edit/Delete become visible! */
+    on_tf_add_custom_done(1, "520", 0);
+    assert(s_tf_custom_cnt == 1u && tf_get_sens_count(0) == 6u);
+    assert(s_tf_sens == 5 && tf_compute_eff_thresh() == 520u);
+    assert((s_tf_subpage_items[TF_SI_EDIT_CUSTOM].flags & S1_UI_FLAG_HIDDEN) == 0u);
+    assert((s_tf_subpage_items[TF_SI_DEL_CUSTOM].flags  & S1_UI_FLAG_HIDDEN) == 0u);
+    char lbl[64];
+    tf_get_sens_label(5u, lbl, sizeof(lbl), 0);
+    assert(strstr(lbl, "520") != 0 && strstr(lbl, "C1") != 0);
+
+    /* Preset #2: named "2060-540" -> "2060 540" */
+    on_tf_add_custom_done(1, "2060-540", 0);
+    assert(s_tf_custom_cnt == 2u && s_tf_sens == 6 && tf_compute_eff_thresh() == 540u);
+    tf_get_sens_label(6u, lbl, sizeof(lbl), 0);
+    assert(strcmp(lbl, "2060 540") == 0);
+
+    /* Preset #3: underscore + upper clamp "50F14_999" -> "50F14 950" */
+    on_tf_add_custom_done(1, "50F14_999", 0);
+    assert(s_tf_custom_cnt == 3u && s_tf_sens == 7 && tf_compute_eff_thresh() == 950u);
+    tf_get_sens_label(7u, lbl, sizeof(lbl), 0);
+    assert(strcmp(lbl, "50F14 950") == 0);
+
+    /* 3. Edit active custom preset #3 in-place -> keyboard pre-fills "50F14-950", update to "50F14-660" */
+    assert(act_tf_edit_custom(0) == 0);
+    assert(s1_ui_get_text_input_state(&t_title, &t_buf, 0, 0, 0) == 1);
+    assert(strcmp(t_buf, "50F14-950") == 0);
+    on_tf_edit_custom_done(1, "50F14-660", 0);
+    assert(tf_compute_eff_thresh() == 660u);
+    tf_get_sens_label(7u, lbl, sizeof(lbl), 0);
+    assert(strcmp(lbl, "50F14 660") == 0);
+
+    /* 4. Cold reboot KV persistence restores all 3 custom presets AND active selection (index 7 = 50F14 660)! */
+    s1_ui_close();
+    boot_tools(&api);
+    assert(s_tf_custom_cnt == 3u && tf_get_sens_count(0) == 8u);
+    assert(s_tf_sens == 7 && tf_compute_eff_thresh() == 660u);
+    assert((s_tf_subpage_items[TF_SI_EDIT_CUSTOM].flags & S1_UI_FLAG_HIDDEN) == 0u);
+
+    /* 5. Switching back to built-in preset hides Edit/Delete; deleting custom preset shifts list cleanly */
+    on_tf_sens_chg(TF_SENS_LOW);
+    assert(tf_compute_eff_thresh() == 580u);
+    assert((s_tf_subpage_items[TF_SI_EDIT_CUSTOM].flags & S1_UI_FLAG_HIDDEN) != 0u);
+    on_tf_sens_chg(6); /* 2060 540 */
+    assert(tf_compute_eff_thresh() == 540u);
+    assert(act_tf_del_custom(0) == 0); /* Deletes 2060 540 -> 50F14 660 shifts into slot 6 */
+    assert(s_tf_custom_cnt == 2u && s_tf_sens == 6 && tf_compute_eff_thresh() == 660u);
+
+    /* Fill up to 16 max presets & verify 17th is safely rejected */
+    while (s_tf_custom_cnt < TF_MAX_CUSTOM_PRESETS)
+        on_tf_add_custom_done(1, "400", 0);
+    assert(s_tf_custom_cnt == TF_MAX_CUSTOM_PRESETS);
+    assert(act_tf_add_custom(0) == -1);
+
+    /* 6. Post-shot HUD keep-alive: static scene after capture blackout STILL re-invalidates HUD! */
+    on_tf_enabled_chg(1);
+    m.y_buf = g_tf_y_blur;
+    m.screen_state = S1_KEY_SCOPE_OTHER;
+    tf_step(&m, 16u);
+    m.screen_state = S1_KEY_SCOPE_LIVEVIEW;
+    tf_step(&m, 16u);
+    uint32_t inv0 = m.hud_invalidates;
+    tf_step(&m, 140u);
+    assert(m.hud_invalidates > inv0);
+    tf_step(&m, 1100u);
+    uint32_t inv1 = m.hud_invalidates;
+    tf_step(&m, 420u);
+    assert(m.hud_invalidates > inv1);
+
+    s_tf_mock = 0;
+    printf("[PASS] test_trapfocus_custom_thresh_and_hud_keepalive (16-slot presets + KV + HUD)\n");
+}
+
 int main(void) {
     test_shutoff_state_machine_and_guards();
     test_merged_float_hotkey();
     test_trapfocus_gates_and_sharpness();
     test_trapfocus_single_burst_intrusion_and_persist();
     test_trapfocus_l5_10bit_3in4();
+    test_trapfocus_steepness_texture_invariance();
+    test_trapfocus_custom_thresh_and_hud_keepalive();
     printf("[ALL TOOLS.S1P HOST TESTS PASSED]\n");
     return 0;
 }
