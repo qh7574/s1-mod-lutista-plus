@@ -28,6 +28,9 @@ static int32_t  g_bis_last_y     = 0;
 static int32_t  g_bis_last_r     = 0;
 static uint32_t g_bis_pos_calls  = 0u;
 static int      g_photo_active   = 0;
+static int      g_in_cdu_lock    = 0;
+static s1_sched_cb_fn g_def_cb   = 0;
+static void    *g_def_ctx        = 0;
 static char     g_last_toast[128];
 
 static uint16_t astro_rd_u16(uint32_t va) {
@@ -60,15 +63,30 @@ static int mock_hook_bl(uint32_t addr, void *rep, S1HookId *out_id, void **next_
 static int mock_hook_remove(S1HookId id) { (void)id; return S1_HOOK_OK; }
 static S1PhotoHandle mock_photo_reg(const S1PhotoEffectSpec *spec) { (void)spec; return 1; }
 static int mock_photo_unreg(S1PhotoHandle h) { (void)h; g_photo_active = 0; return 0; }
-static int mock_photo_set_active(S1PhotoHandle h, int active) { (void)h; g_photo_active = active; return 0; }
+static int mock_photo_set_active(S1PhotoHandle h, int active) {
+    (void)h;
+    /* Guard against s_cdu_lock self-deadlock: NEVER call photo_set_active inside CDU callback! */
+    assert(g_in_cdu_lock == 0);
+    g_photo_active = active;
+    return 0;
+}
 static void mock_toast(const char *msg, uint8_t kind) {
     (void)kind;
     snprintf(g_last_toast, sizeof(g_last_toast), "%s", msg ? msg : "");
 }
 static S1SchedId mock_sched_post(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx) {
     (void)delay_ms;
-    if (cb) cb(ctx);
+    g_def_cb  = cb;
+    g_def_ctx = ctx;
     return 1;
+}
+static void flush_deferred_ui(void) {
+    while (g_def_cb) {
+        s1_sched_cb_fn cb = g_def_cb;
+        void *ctx = g_def_ctx;
+        g_def_cb = 0; g_def_ctx = 0;
+        cb(ctx);
+    }
 }
 
 static const uint8_t *g_host_y_f1 = 0;
@@ -212,7 +230,10 @@ static void test_dual_frame_starfield_cal_and_track(void) {
     p1.w = W; p1.h = H; p1.bake_h = H; p1.phys_h = H;
     p1.y_va = 1u;
     p1.y_stride = W;
+    g_in_cdu_lock = 1;
     astro_on_photo_pass(0, &p1);
+    g_in_cdu_lock = 0;
+    flush_deferred_ui();
     printf("  Shot1 extracted: state=%u nstars=%u\n", (unsigned)s_cal_state, (unsigned)s_shot1_nstars);
     assert(s_cal_state == CAL_WAIT_SHOT2 && s_shot1_nstars >= 12u);
 
@@ -223,7 +244,10 @@ static void test_dual_frame_starfield_cal_and_track(void) {
 
     S1PhotoPass p2 = p1;
     p2.y_va = 2u;
+    g_in_cdu_lock = 1;
     astro_on_photo_pass(0, &p2);
+    g_in_cdu_lock = 0;
+    flush_deferred_ui();
 
     /* Verify solved rigid motion matches ground truth & auto-switched to TRACK! */
     assert(s_cal_state == CAL_READY && s_astro_mode == ASTRO_MODE_TRACK && g_photo_active == 0);

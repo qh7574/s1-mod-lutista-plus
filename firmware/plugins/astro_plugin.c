@@ -111,10 +111,11 @@ static AstroStar         s_shot1_stars[ASTRO_MAX_STARS];
 static AstroStar         s_shot2_stars[ASTRO_MAX_STARS];
 static AstroSolution     s_sol;
 
-/* Thread-safe deferred toast buffer (CDU thread -> uiTSK via s1_sched) */
+/* Thread-safe deferred toast & photo-hook sync (CDU thread -> uiTSK via s1_sched) */
 static char              s_pending_toast[96];
 static uint8_t           s_pending_toast_kind = S1_UI_TOAST_INFO;
-static volatile uint8_t  s_pending_toast_flag = 0u;
+static volatile uint8_t  s_pending_toast_reps = 0u;
+static volatile uint8_t  s_pending_photo_sync = 0u;
 
 static const char *const k_mode_opts[ASTRO_MODE_COUNT] = {
     "关|Off",
@@ -154,22 +155,32 @@ static void astr_s32(char *buf, uint32_t *pos, uint32_t cap, int32_t v) {
     }
 }
 
-static void astro_deferred_toast_cb(void *ctx) {
+static void astro_sync_photo_active(void);
+
+static void astro_deferred_ui_cb(void *ctx) {
     (void)ctx;
-    if (!s_pending_toast_flag) return;
-    s_pending_toast_flag = 0u;
-    if (s_astro_api && s_astro_api->ui_show_toast)
-        s_astro_api->ui_show_toast(s_pending_toast, s_pending_toast_kind);
+    if (s_pending_photo_sync) {
+        s_pending_photo_sync = 0u;
+        astro_sync_photo_active();
+    }
+    if (s_pending_toast_reps > 0u) {
+        s_pending_toast_reps--;
+        if (s_astro_api && s_astro_api->ui_show_toast)
+            s_astro_api->ui_show_toast(s_pending_toast, s_pending_toast_kind);
+        if (s_pending_toast_reps > 0u && s_astro_api && s_astro_api->sched_post_deferred)
+            (void)s_astro_api->sched_post_deferred(900u, astro_deferred_ui_cb, 0);
+    }
 }
 
-static void astro_post_toast_async(const char *msg, uint8_t kind) {
+static void astro_post_toast_async(const char *msg, uint8_t kind, int sync_photo_hook) {
     uint32_t p = 0u;
     s_pending_toast[0] = '\0';
     astr_cat(s_pending_toast, &p, sizeof(s_pending_toast), msg);
     s_pending_toast_kind = kind;
-    s_pending_toast_flag = 1u;
+    s_pending_toast_reps = 3u; /* ~2.8s total visibility across post-shot OSD redraws */
+    if (sync_photo_hook) s_pending_photo_sync = 1u;
     if (s_astro_api && s_astro_api->sched_post_deferred)
-        (void)s_astro_api->sched_post_deferred(80u, astro_deferred_toast_cb, 0);
+        (void)s_astro_api->sched_post_deferred(120u, astro_deferred_ui_cb, 0);
 }
 
 static int32_t astro_max_travel_0p1um(void) {
@@ -355,7 +366,7 @@ static void astro_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         s_shot1_nstars = astro_extract_stars_luma(y_ptr, pass->w, pass->bake_h, pass->y_stride, s_shot1_stars);
         if (s_shot1_nstars < 2u) {
             s_cal_state = CAL_ERR_FEW_STARS;
-            astro_post_toast_async("星点不足(<2颗)，请提高ISO或延长短曝重试|Too few stars (<2), retry", S1_UI_TOAST_WARN);
+            astro_post_toast_async("星点不足(<2颗)，请提高ISO或延长短曝重试|Too few stars (<2), retry", S1_UI_TOAST_WARN, 0);
             s_cal_state = CAL_WAIT_SHOT1; /* Keep waiting for a good Shot 1! */
             return;
         }
@@ -370,32 +381,33 @@ static void astro_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         astr_cat(msg, &p, sizeof(msg), "星)，等10秒拍第2张|Cal 1/2 (");
         astr_u32(msg, &p, sizeof(msg), s_shot1_nstars);
         astr_cat(msg, &p, sizeof(msg), " stars), wait 10s");
-        astro_post_toast_async(msg, S1_UI_TOAST_INFO);
+        astro_post_toast_async(msg, S1_UI_TOAST_INFO, 0);
     } else if (s_cal_state == CAL_WAIT_SHOT2) {
         uint32_t dt_ms = (uint32_t)(mid_ms - s_shot1_mid_ms);
         if (dt_ms < ASTRO_MIN_DT_MS || dt_ms > ASTRO_MAX_DT_MS) {
             s_cal_state = CAL_ERR_DT_RANGE;
-            astro_post_toast_async("两张间隔需在 3~300 秒内，请重拍第2张|Interval must be 3-300s", S1_UI_TOAST_WARN);
+            astro_post_toast_async("两张间隔需在 3~300 秒内，请重拍第2张|Interval must be 3-300s", S1_UI_TOAST_WARN, 0);
             s_cal_state = CAL_WAIT_SHOT2;
             return;
         }
         s_shot2_nstars = astro_extract_stars_luma(y_ptr, pass->w, pass->bake_h, pass->y_stride, s_shot2_stars);
         if (s_shot2_nstars < 2u) {
-            astro_post_toast_async("第2张星点不足(<2颗)，请重拍第2张|Shot 2 too few stars", S1_UI_TOAST_WARN);
+            astro_post_toast_async("第2张星点不足(<2颗)，请重拍第2张|Shot 2 too few stars", S1_UI_TOAST_WARN, 0);
             return;
         }
         if (!astro_solve_rigid_motion(s_shot1_stars, s_shot1_nstars,
                                       s_shot2_stars, s_shot2_nstars, dt_ms, &s_sol)) {
             s_cal_state = CAL_ERR_MATCH_FAIL;
-            astro_post_toast_async("星点匹配失败(请勿碰三脚架并等待>=10s)|Star match failed", S1_UI_TOAST_WARN);
+            astro_post_toast_async("星点匹配失败(请勿碰三脚架并等待>=10s)|Star match failed", S1_UI_TOAST_WARN, 0);
             s_cal_state = CAL_WAIT_SHOT1; /* Restart clean */
             return;
         }
 
-        /* Success! Automatically transition straight into TRACK mode! */
+        /* Success! Automatically transition straight into TRACK mode!
+         * CRITICAL: NEVER call photo_set_active() synchronously here because we are
+         * inside s1_photo's CDU callback holding s_cdu_lock! Defer to uiTSK via s1_sched! */
         s_cal_state  = CAL_READY;
         s_astro_mode = ASTRO_MODE_TRACK;
-        astro_sync_photo_active();
 
         uint32_t rmax_um = (uint32_t)(astro_max_travel_0p1um() / 10);
         uint32_t max_s = (s_sol.speed_0p01um_s > 0u) ? ((rmax_um * 100u) / s_sol.speed_0p01um_s) : 999u;
@@ -411,7 +423,7 @@ static void astro_on_photo_pass(void *ctx, S1PhotoPass *pass) {
         astr_cat(msg, &p, sizeof(msg), "s)|Cal OK ");
         astr_u32(msg, &p, sizeof(msg), s_sol.inliers);
         astr_cat(msg, &p, sizeof(msg), "s -> Track");
-        astro_post_toast_async(msg, S1_UI_TOAST_OK);
+        astro_post_toast_async(msg, S1_UI_TOAST_OK, 1);
     }
 }
 
@@ -626,9 +638,10 @@ static void astro_reset_state(void) {
     s_shot1_mid_ms      = 0u;
     s_shot1_nstars      = 0u;
     s_shot2_nstars      = 0u;
-    s_sol.valid         = 0;
-    s_sol.inliers       = 0u;
-    s_pending_toast_flag = 0u;
+    s_sol.valid          = 0;
+    s_sol.inliers        = 0u;
+    s_pending_toast_reps = 0u;
+    s_pending_photo_sync = 0u;
 }
 
 static void astro_on_deinit(void *ctx, uint32_t reason) {
