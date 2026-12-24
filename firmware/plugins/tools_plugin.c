@@ -4,9 +4,16 @@
  * Submodules:
  *   1. Power-Off Mechanical Shutter Curtain Protection (tools_shutoff.h)
  *      - Mode: Off (default) / Next Power Off (one-shot) / Every Power Off (KV-persisted)
- *      - Read-only Armed Status & HW Safety Check
- *      - Quick Float exposure: shares unified Core hotkey-merge logic (binding same long-press
- *        hotkey as LUT.S1P appends TOOLS float items cleanly to the end of the LUT float!)
+ *      - Read-only HW Safety Check
+ *   2. MF Trap Focus (tools_trapfocus.h)
+ *      - Master toggle (KV-persisted) + dedicated Settings subpage
+ *      - Trigger Mode (Peak / Intrusion), 5-level Sensitivity (full-screen picker),
+ *        and Live View Indicator (stock focus box + right-side sharpness meter)
+ *      - Active only in Live View photo + effective MF + Drive Dial 1..3 (Single / Burst I / II)
+ *   3. Quick Float Exposure:
+ *      - Exposes Shutter Off, Trap Focus master switch, and Focus Meter toggle
+ *      - Shares unified Core hotkey-merge logic (binding same long-press hotkey as LUT.S1P
+ *        appends TOOLS float items cleanly to the end of the LUT float!)
  *
  * 100% Zero-FPU, Zero-ARM-BLX, zero-libc, stack <= 256 B.
  */
@@ -17,8 +24,46 @@
 static const S1SdkApi *s_tools_api = 0;
 
 #include "tools_shutoff.h"
+#include "tools_trapfocus.h"
 
-/* ========================= Menu & Quick Float Descriptors ========================= */
+/* ========================= Menu, Subpage & Quick Float Descriptors ========================= */
+
+static const S1UiItem s_tf_subpage_items[] = {
+    {
+        .label      = "触发模式|Trigger Mode",
+        .type       = S1_UI_ENUM,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 3u,
+        .u.enm      = { &s_tf_mode, k_tf_mode_opts, TF_MODE_COUNT, on_tf_mode_chg },
+    },
+    {
+        .label      = "灵敏度|Sensitivity",
+        .type       = S1_UI_PICKER,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 4u,
+        .u.picker   = { &s_tf_sens, k_tf_sens_opts, TF_SENS_COUNT, 0, 0, 0, on_tf_sens_chg },
+    },
+    {
+        .label      = "实时指示器|Live Indicator",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 5u,
+        .u.toggle   = { &s_tf_hud_en, on_tf_hud_chg },
+    },
+    {
+        .label      = "实时状态|Live Status",
+        .type       = S1_UI_INFO,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.info     = { .refresh_ms = 250u, .fmt_value = tf_fmt_live_diag },
+    },
+};
+
+static const S1UiPage s_tf_settings_page = {
+    .title = "陷阱对焦设置|Trap Focus Settings",
+    .items = s_tf_subpage_items,
+    .count = (uint16_t)(sizeof(s_tf_subpage_items) / sizeof(s_tf_subpage_items[0])),
+};
 
 static const S1UiItem s_tools_menu_items[] = {
     {
@@ -35,6 +80,20 @@ static const S1UiItem s_tools_menu_items[] = {
         .persist_id = 0u,
         .u.info     = { .refresh_ms = 500u, .fmt_value = fmt_shto_health },
     },
+    {
+        .label      = "陷阱对焦|Trap Focus",
+        .type       = S1_UI_TOGGLE,
+        .flags      = S1_UI_FLAG_PERSIST,
+        .persist_id = 2u,
+        .u.toggle   = { &s_tf_enabled, on_tf_enabled_chg },
+    },
+    {
+        .label      = "陷阱对焦设置|Trap Focus Settings",
+        .type       = S1_UI_SUBPAGE,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.subpage  = { .page = &s_tf_settings_page, .fmt_summary = tf_fmt_settings_summary },
+    },
 };
 
 /* Exposed in Live View Quick Float (merges automatically when bound to same hotkey as LUT.S1P!) */
@@ -45,6 +104,20 @@ static const S1UiItem s_tools_float_items[] = {
         .flags      = 0u,
         .persist_id = 0u,
         .u.picker   = { &s_shto_mode, k_shto_mode_opts, SHTO_MODE_COUNT, 0, 0, 0, on_shto_mode_chg },
+    },
+    {
+        .label      = "陷阱对焦|Trap Focus",
+        .type       = S1_UI_TOGGLE,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.toggle   = { &s_tf_enabled, on_tf_enabled_chg },
+    },
+    {
+        .label      = "焦点指示器|Focus Meter",
+        .type       = S1_UI_TOGGLE,
+        .flags      = 0u,
+        .persist_id = 0u,
+        .u.toggle   = { &s_tf_hud_en, on_tf_hud_chg },
     },
 };
 
@@ -60,16 +133,18 @@ static const S1UiPluginDesc s_tools_ui_desc = {
 
 static void tools_on_deinit(void *ctx, uint32_t reason) {
     (void)ctx;
+    tf_on_deinit(reason);
     shto_on_deinit(reason);
 }
 
 __attribute__((section(".text.plugin_init"), used))
 int plugin_init(const S1SdkApi *api) {
-    if (!api || api->abi_major != 2u || api->struct_size < sizeof(S1SdkApi))
+    if (!api || api->abi_major != 2u || api->abi_minor < 4u || api->struct_size < sizeof(S1SdkApi))
         return -1;
     s_tools_api = api;
 
     shto_reset_defaults();
+    tf_reset_defaults();
     if (!api->ui_register_plugin || api->ui_register_plugin(&s_tools_ui_desc) < 0)
         return -2;
 
@@ -78,6 +153,7 @@ int plugin_init(const S1SdkApi *api) {
 
     shto_init();
     shto_boot_sync_from_kv();
+    tf_init();
 
     if (api->log_str) api->log_str("TOOLS_PLUGIN_OK");
     return 0;

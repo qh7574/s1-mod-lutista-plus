@@ -180,7 +180,7 @@ static void reset_hw(void) {
 static void boot_tools(S1SdkApi *api) {
     memset(api, 0, sizeof(*api));
     api->abi_major          = 2u;
-    api->abi_minor          = 3u;
+    api->abi_minor          = 4u;
     api->struct_size        = (uint32_t)sizeof(*api);
     api->hook_bl            = mock_hook_bl;
     api->hook_remove        = mock_hook_remove;
@@ -188,6 +188,12 @@ static void boot_tools(S1SdkApi *api) {
     api->ui_show_toast      = s1_ui_show_toast;
     api->ui_invalidate      = s1_ui_invalidate;
     api->deinit_register    = s1_deinit_register;
+    api->sched_add_timer    = s1_sched_add_timer;
+    api->sched_del_timer    = s1_sched_del_timer;
+    api->key_get_screen_state = s1_key_get_screen_state;
+    api->key_set_virtual    = s1_key_set_virtual;
+    api->key_is_phys_held   = s1_key_is_phys_held;
+    api->ui_register_lv_hud = s1_ui_register_lv_hud;
 
     (void)s1_sched_init();
     s1_kv_host_set_io(kv_rd, kv_wr);
@@ -288,8 +294,8 @@ static void test_merged_float_hotkey(void) {
         .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
     };
     static const S1UiPluginDesc tools_desc_flt = {
-        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 2u,
-        .float_items = s_tools_float_items, .float_count = 1u,
+        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 4u,
+        .float_items = s_tools_float_items, .float_count = 3u,
         .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
     };
     s1_ui_set_loading_owner(0, "LUT.S1P");
@@ -297,7 +303,7 @@ static void test_merged_float_hotkey(void) {
     s1_ui_set_loading_owner(1, "TOOLS.S1P");
     assert(s1_ui_register_plugin(&tools_desc_flt) == 1);
 
-    /* Simulate long-press on EXPOSE (b0=0x02000000, held 600ms) -> opens ONE merged float with LUT[0] then TOOLS[0]! */
+    /* Simulate long-press on EXPOSE (b0=0x02000000, held 600ms) -> opens ONE merged float with LUT[0] then TOOLS[0..2]! */
     uint32_t pkt[22];
     memset(pkt, 0, sizeof(pkt));
     pkt[0] = 0x02000000u; pkt[1] = 0x02000000u;
@@ -308,9 +314,11 @@ static void test_merged_float_hotkey(void) {
     assert(st->mode == S1_UI_MODE_FLOAT);
     const S1UiItem *items[8];
     uint16_t cnt = s1_ui_get_active_items(items, 8u);
-    assert(cnt == 2u);
+    assert(cnt == 4u);
     assert(items[0] == &lut_flt[0]);
     assert(items[1] == &s_tools_float_items[0]);
+    assert(items[2] == &s_tools_float_items[1]);
+    assert(items[3] == &s_tools_float_items[2]);
     assert(st->active_float_idx == 0u); /* Hovering item 0 -> LUT */
 
     /* Release EXPOSE then press RIGHT (b0=0x00000002) -> moves to item 1, active_float_idx switches to TOOLS (1)! */
@@ -324,9 +332,328 @@ static void test_merged_float_hotkey(void) {
     printf("[PASS] test_merged_float_hotkey\n");
 }
 
+/* ========================= Trap Focus Comprehensive Host Tests ========================= */
+#define TF_TEST_W 320u
+#define TF_TEST_H 240u
+static uint8_t g_tf_y_blur[TF_TEST_W * TF_TEST_H];
+static uint8_t g_tf_y_mid[TF_TEST_W * TF_TEST_H];
+static uint8_t g_tf_y_sharp[TF_TEST_W * TF_TEST_H];
+static uint8_t g_tf_y_dark_noisy[TF_TEST_W * TF_TEST_H];
+
+static void tf_build_test_frames(void) {
+    /* 1. Out-of-focus smooth gradient (low sharpness) */
+    for (uint32_t y = 0u; y < TF_TEST_H; ++y)
+        for (uint32_t x = 0u; x < TF_TEST_W; ++x)
+            g_tf_y_blur[y * TF_TEST_W + x] = (uint8_t)(80u + (x * 40u) / TF_TEST_W);
+
+    /* 2. Soft/moderate background texture (for Intrusion mode baseline test) */
+    for (uint32_t y = 0u; y < TF_TEST_H; ++y)
+        for (uint32_t x = 0u; x < TF_TEST_W; ++x)
+            g_tf_y_mid[y * TF_TEST_W + x] = (uint8_t)(100u + (((x / 8u) ^ (y / 8u)) & 1u ? 32u : 0u));
+
+    /* 3. Crisp in-focus high-contrast bars inside focus box */
+    for (uint32_t y = 0u; y < TF_TEST_H; ++y)
+        for (uint32_t x = 0u; x < TF_TEST_W; ++x)
+            g_tf_y_sharp[y * TF_TEST_W + x] = (((x / 4u) ^ (y / 4u)) & 1u) ? 235u : 20u;
+
+    /* 4. Dark high-ISO speckle noise (single-pixel +-10 jitter on flat dark background -> MUST NOT trigger!) */
+    uint32_t seed = 0x12345678u;
+    for (uint32_t i = 0u; i < TF_TEST_W * TF_TEST_H; ++i) {
+        seed = seed * 1664525u + 1013904223u;
+        int32_t n = (int32_t)((seed >> 24) % 21u) - 10;
+        int32_t v = 24 + n;
+        if (v < 0) v = 0;
+        g_tf_y_dark_noisy[i] = (uint8_t)v;
+    }
+}
+
+static void tf_init_mock(TfMockHw *m) {
+    memset(m, 0, sizeof(*m));
+    m->now_ms        = 1000u;
+    m->screen_state  = S1_KEY_SCOPE_LIVEVIEW;
+    m->raw_drive     = 2u; /* Single (verified 0x004AB642: raw=2, log=0) */
+    m->logical_drive = 0u;
+    m->focus_mode    = 3u; /* Official 0x02906DC8+5 (0x0059B844): 3=MF, 4=AF-S, 5=AF-C, 6=AF-F */
+    m->mf_offcenter  = 1u; /* 0x02904D67: 0=centered (160,120), 1=off-center */
+    m->box_sel       = 0u;
+    m->box_mf[0]     = 160u; m->box_mf[1]    = 120u; /* cx=160, cy=120, w=64, h=48 -> 400..600 permille */
+    m->box_mf[2]     = 64u;  m->box_mf[3]    = 48u;
+    m->box_1area[0]  = 160u; m->box_1area[1] = 120u;
+    m->box_1area[2]  = 64u;  m->box_1area[3] = 48u;
+    m->box320[0]     = 160u; m->box320[1]    = 120u;
+    m->box320[2]     = 64u;  m->box320[3]    = 48u;
+    m->y_buf         = g_tf_y_blur;
+    m->y_stride      = TF_TEST_W;
+    m->frame_w       = TF_TEST_W;
+    m->frame_h       = TF_TEST_H;
+}
+
+static void tf_step(TfMockHw *m, uint32_t dt_ms) {
+    m->now_ms += dt_ms;
+    tf_tick(0);
+}
+
+static void test_trapfocus_gates_and_sharpness(void) {
+    tf_build_test_frames();
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw();
+    TfMockHw m;
+    tf_init_mock(&m);
+    s_tf_mock = &m;
+
+    S1SdkApi api;
+    boot_tools(&api);
+
+    /* Verify sharpness ranking: blur < dark_noisy < sharp */
+    uint16_t sc_blur = 0u, sc_noise = 0u, sc_sharp = 0u;
+    m.y_buf = g_tf_y_blur;       assert(tf_eval_roi_sharpness(400, 400, 600, 600, &sc_blur) == 1);
+    m.y_buf = g_tf_y_dark_noisy; assert(tf_eval_roi_sharpness(400, 400, 600, 600, &sc_noise) == 1);
+    m.y_buf = g_tf_y_sharp;      assert(tf_eval_roi_sharpness(400, 400, 600, 600, &sc_sharp) == 1);
+    assert(sc_blur < 50u);
+    assert(sc_noise < 150u);
+    assert(sc_sharp >= 750u);
+
+    /* Master switch OFF -> gates fail */
+    assert(s_tf_enabled == 0);
+    assert(tf_gates_ready(0) == 0);
+
+    /* Enable Trap Focus -> check ALL safety gates */
+    on_tf_enabled_chg(1);
+    TfDriveKind drv = TF_DRIVE_BLOCKED;
+    assert(tf_gates_ready(&drv) == 1 && drv == TF_DRIVE_SINGLE);
+
+    /* Drive Dial (verified 0x004AB642): Single(2/0), Burst I(0/1), Burst II(7/11) allowed;
+     * 6K(5/9, 6/10), PostFocus(3/3), Self(4/5), Interval(1/2) blocked! */
+    m.raw_drive = 0u; m.logical_drive = 1u;  assert(tf_gates_ready(&drv) == 1 && drv == TF_DRIVE_BURST);
+    m.raw_drive = 7u; m.logical_drive = 11u; assert(tf_gates_ready(&drv) == 1 && drv == TF_DRIVE_BURST);
+    m.raw_drive = 5u; m.logical_drive = 9u;  assert(tf_gates_ready(&drv) == 0);
+    m.raw_drive = 6u; m.logical_drive = 10u; assert(tf_gates_ready(&drv) == 0);
+    m.raw_drive = 3u; m.logical_drive = 3u;  assert(tf_gates_ready(&drv) == 0);
+    m.raw_drive = 4u; m.logical_drive = 5u;  assert(tf_gates_ready(&drv) == 0);
+    m.raw_drive = 1u; m.logical_drive = 2u;  assert(tf_gates_ready(&drv) == 0);
+    m.raw_drive = 2u; m.logical_drive = 0u;
+
+    /* Official effective MF detection (0x0059B844 -> 0x02906DC8+5: 3 == MF, 4=AFS, 5=AFC, 6=AFF): */
+    m.focus_mode = 4u; assert(tf_gates_ready(0) == 0); /* AF-S */
+    m.focus_mode = 5u; assert(tf_gates_ready(0) == 0); /* AF-C */
+    m.focus_mode = 6u; assert(tf_gates_ready(0) == 0); /* AF-F */
+    m.focus_mode = 3u; assert(tf_gates_ready(0) == 1); /* Effective MF */
+
+    /* Video / REC / Bulb / MF Assist / Playback all blocked */
+    m.rec_mode = 39u;     assert(tf_gates_ready(0) == 0); m.rec_mode = 0u;
+    m.rec_busy = 1u;      assert(tf_gates_ready(0) == 0); m.rec_busy = 0u;
+    m.bulb_b = 1u; m.bulb_a = 0u; assert(tf_gates_ready(0) == 0); m.bulb_b = 0u;
+    m.mf_assist_a = 1u;   assert(tf_gates_ready(0) == 0); m.mf_assist_a = 0u;
+    m.screen_state = S1_KEY_SCOPE_PLAYBACK; assert(tf_gates_ready(0) == 0);
+    m.screen_state = S1_KEY_SCOPE_LIVEVIEW;
+
+    /* Focus box sync tracks +0xEEA..+0xEF0 (MF box cx,cy,w,h in 320x240 -> permille) including move, resize, & recenter! */
+    m.y_buf = g_tf_y_blur;
+    tf_step(&m, 16u);
+    S1UiLvHudBox hud;
+    assert(s1_ui_query_lv_hud(&hud) == 1);
+    assert(hud.x1_permille == 400 && hud.y1_permille == 400 && hud.x2_permille == 600 && hud.y2_permille == 600);
+    assert(hud.state == S1_LV_HUD_ST_IDLE);
+
+    /* Move & shrink MF focus box to upper-left (cx=80, cy=60, w=32, h=24 -> x=200..300, y=200..300) */
+    m.box_mf[0] = 80u; m.box_mf[1] = 60u; m.box_mf[2] = 32u; m.box_mf[3] = 24u;
+    tf_step(&m, 16u);
+    assert(s1_ui_query_lv_hud(&hud) == 1);
+    assert(hud.x1_permille == 200 && hud.y1_permille == 200 && hud.x2_permille == 300 && hud.y2_permille == 300);
+
+    /* Joystick center-click recenter (0x02904D67 == 0) immediately snaps back to center keeping live resized w/h! */
+    m.mf_offcenter = 0u;
+    tf_step(&m, 16u);
+    assert(s1_ui_query_lv_hud(&hud) == 1);
+    assert(hud.x1_permille == 450 && hud.y1_permille == 450 && hud.x2_permille == 550 && hud.y2_permille == 550);
+    m.mf_offcenter = 1u;
+
+    /* Switch to AF-S -> HUD immediately disappears! */
+    m.focus_mode = 4u;
+    tf_step(&m, 16u);
+    assert(s1_ui_query_lv_hud(&hud) == 0);
+    m.focus_mode = 3u;
+
+    printf("[PASS] test_trapfocus_gates_and_sharpness\n");
+}
+
+static void test_trapfocus_single_burst_intrusion_and_persist(void) {
+    tf_build_test_frames();
+    g_kv_a_len = 0u; g_kv_b_len = 0u;
+    reset_hw();
+    TfMockHw m;
+    tf_init_mock(&m);
+    s_tf_mock = &m;
+
+    S1SdkApi api;
+    boot_tools(&api);
+    on_tf_enabled_chg(1);
+
+    /* 1. Single Shot: half-press -> 50ms settle -> blur stays armed -> sharp (2 frames) fires 65ms pulse -> latches! */
+    m.raw_drive = 2u; m.logical_drive = 0u;
+    m.y_buf = g_tf_y_blur;
+    tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_IDLE);
+
+    m.phys_half = 1u;
+    tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_SETTLE && m.virt_full == 0u);
+    tf_step(&m, 50u); assert(s_tf.fsm == TF_FSM_ARMED  && m.virt_full == 0u);
+
+    /* Subject enters focus */
+    m.y_buf = g_tf_y_sharp;
+    tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_ARMED && m.virt_full == 0u); /* 1st hit */
+    tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_FIRING_SINGLE && m.virt_full == 1u && m.virt_full_rises == 1u); /* 2nd hit -> FIRE! */
+
+    /* After 65ms pulse finishes -> releases virtual full & stays LATCHED while half-press still held! */
+    tf_step(&m, 70u); assert(s_tf.fsm == TF_FSM_LATCHED && m.virt_full == 0u);
+    tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_LATCHED && m.virt_full_rises == 1u); /* Must NOT re-fire! */
+
+    /* Releasing half-press disarms cleanly back to IDLE */
+    m.phys_half = 0u;
+    tf_step(&m, 16u); assert(s_tf.fsm == TF_FSM_IDLE && m.virt_full == 0u);
+
+    /* 2. Burst I/II: holds virtual SHUTTER_FULL continuously while in-focus, stops below 80% hysteresis, re-fires on next subject! */
+    m.raw_drive = 0u; m.logical_drive = 1u;
+    m.y_buf = g_tf_y_blur;
+    m.phys_half = 1u;
+    tf_step(&m, 16u); tf_step(&m, 55u); assert(s_tf.fsm == TF_FSM_ARMED);
+    m.y_buf = g_tf_y_sharp;
+    tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_FIRING_BURST && m.virt_full == 1u && m.virt_full_rises == 2u);
+    tf_step(&m, 100u); assert(s_tf.fsm == TF_FSM_FIRING_BURST && m.virt_full == 1u); /* Keeps bursting! */
+
+    /* Subject leaves focus -> 2 frames below hysteresis -> stops burst, remains ARMED */
+    m.y_buf = g_tf_y_blur;
+    tf_step(&m, 16u); tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_ARMED && m.virt_full == 0u);
+
+    /* Second subject enters while still holding half-press -> bursts again! */
+    m.y_buf = g_tf_y_sharp;
+    tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_FIRING_BURST && m.virt_full == 1u && m.virt_full_rises == 3u);
+
+    /* Releasing half-press mid-burst IMMEDIATELY releases virtual full shutter! */
+    m.phys_half = 0u;
+    tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_IDLE && m.virt_full == 0u);
+
+    /* 3. Intrusion Mode: textured background sampled as baseline does NOT misfire; crisp intruder DOES fire! */
+    on_tf_mode_chg(TF_MODE_INTRUSION);
+    on_tf_sens_chg(TF_SENS_HIGH); /* thresh=310, jump=105 */
+    m.raw_drive = 2u; m.logical_drive = 0u;
+    m.y_buf = g_tf_y_mid;
+    m.phys_half = 1u;
+    tf_step(&m, 16u); tf_step(&m, 20u); tf_step(&m, 35u);
+    assert(s_tf.fsm == TF_FSM_ARMED && s_tf.base_valid == 1u);
+    /* Staying on mid background must NOT fire because score < base + jump */
+    tf_step(&m, 16u); tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_ARMED && m.virt_full == 0u);
+    /* Crisp subject enters -> jumps above base + jump -> FIRES! */
+    m.y_buf = g_tf_y_sharp;
+    tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(s_tf.fsm == TF_FSM_FIRING_SINGLE && m.virt_full == 1u && m.virt_full_rises == 4u);
+    m.phys_half = 0u; tf_step(&m, 16u);
+
+    /* 4. Manual physical full-press immediately cancels virtual hold & yields to user */
+    m.raw_drive = 7u; m.logical_drive = 11u;
+    m.phys_half = 1u; m.y_buf = g_tf_y_blur;
+    tf_step(&m, 16u); tf_step(&m, 55u);
+    m.y_buf = g_tf_y_sharp;
+    tf_step(&m, 16u); tf_step(&m, 16u);
+    assert(m.virt_full == 1u);
+    m.phys_full = 1u;
+    tf_step(&m, 16u);
+    assert(m.virt_full == 0u);
+    m.phys_full = 0u; m.phys_half = 0u; tf_step(&m, 16u);
+
+    /* 5. KV Persistence of master switch, mode, sensitivity, and indicator across cold reboot! */
+    s1_ui_open_menu();
+    on_tf_enabled_chg(1);
+    on_tf_mode_chg(TF_MODE_INTRUSION);
+    on_tf_sens_chg(TF_SENS_VERY_HIGH);
+    on_tf_hud_chg(0);
+    s1_ui_close(); /* Recursively flushes main + Trap Focus subpage KV items! */
+
+    boot_tools(&api);
+    assert(s_tf_enabled == 1);
+    assert(s_tf_mode == TF_MODE_INTRUSION);
+    assert(s_tf_sens == TF_SENS_VERY_HIGH);
+    assert(s_tf_hud_en == 0);
+
+    /* 6. Deinit clears virtual shutter & unregisters HUD */
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(s_tf.fsm == TF_FSM_OFF && m.virt_full == 0u);
+    S1UiLvHudBox hud;
+    assert(s1_ui_query_lv_hud(&hud) == 0);
+    s_tf_mock = 0;
+
+    printf("[PASS] test_trapfocus_single_burst_intrusion_and_persist\n");
+}
+
+static void test_trapfocus_l5_10bit_3in4(void) {
+    /* Verify ISP L5 10-bit 3-pixels-in-4-bytes (48px/64B) unpacking across all 4 bit layouts (M0..M3):
+     *   - Smooth defocused gradient must score < 40 (vs ~900 if read as raw 8-bit bytes!)
+     *   - Crisp high-contrast pattern must score >= 500 */
+    enum { W = 192, H = 128, ST = 256 }; /* 192 * 4 / 3 = 256 bytes/row */
+    static uint8_t buf_blur[H * ST];
+    static uint8_t buf_sharp[H * ST];
+
+    TfMockHw m;
+    tf_init_mock(&m);
+    m.frame_w = W; m.frame_h = H; m.y_stride = ST; m.y_tiled = 3u;
+    s_tf_mock = &m;
+
+    for (uint32_t mode = 0u; mode < 4u; ++mode) {
+        for (uint32_t y = 0u; y < H; ++y) {
+            for (uint32_t wi = 0u; wi < W / 3u; ++wi) {
+                uint32_t x0 = wi * 3u;
+                /* Realistic 10-bit smooth gradient (60..220 in 8-bit, non-zero LSBs like real sensor!) */
+                uint32_t b0 = ((60u + ((x0 + 0u) * 160u) / W) << 2) | ((x0 + 1u) & 3u);
+                uint32_t b1 = ((60u + ((x0 + 1u) * 160u) / W) << 2) | ((x0 + 2u) & 3u);
+                uint32_t b2 = ((60u + ((x0 + 2u) * 160u) / W) << 2) | ((x0 + 3u) & 3u);
+                /* Sharp high-contrast vertical stripes (in-focus) */
+                uint32_t s0 = ((((x0 + 0u) / 2u) & 1u) ? 220u : 25u) << 2 | 1u;
+                uint32_t s1 = ((((x0 + 1u) / 2u) & 1u) ? 220u : 25u) << 2 | 2u;
+                uint32_t s2 = ((((x0 + 2u) / 2u) & 1u) ? 220u : 25u) << 2 | 3u;
+
+                uint32_t wb = ((mode & 1u) == 0u)
+                    ? ((b0 & 0x3FFu) | ((b1 & 0x3FFu) << 10) | ((b2 & 0x3FFu) << 20))
+                    : (((b0 & 0x3FFu) << 2) | ((b1 & 0x3FFu) << 12) | ((b2 & 0x3FFu) << 22));
+                uint32_t ws = ((mode & 1u) == 0u)
+                    ? ((s0 & 0x3FFu) | ((s1 & 0x3FFu) << 10) | ((s2 & 0x3FFu) << 20))
+                    : (((s0 & 0x3FFu) << 2) | ((s1 & 0x3FFu) << 12) | ((s2 & 0x3FFu) << 22));
+                if (mode >= 2u) { wb = tf_bswap32(wb); ws = tf_bswap32(ws); }
+
+                uint8_t *pb = buf_blur  + y * ST + wi * 4u;
+                uint8_t *ps = buf_sharp + y * ST + wi * 4u;
+                pb[0] = (uint8_t)(wb); pb[1] = (uint8_t)(wb >> 8);
+                pb[2] = (uint8_t)(wb >> 16); pb[3] = (uint8_t)(wb >> 24);
+                ps[0] = (uint8_t)(ws); ps[1] = (uint8_t)(ws >> 8);
+                ps[2] = (uint8_t)(ws >> 16); ps[3] = (uint8_t)(ws >> 24);
+            }
+        }
+        uint16_t sc_blur = 999u, sc_sharp = 0u;
+        m.y_buf = buf_blur;
+        assert(tf_eval_roi_sharpness(350, 350, 650, 650, &sc_blur) == 1);
+        assert(s_tf.last_y_pack == mode);
+        assert(sc_blur < 40u);
+
+        m.y_buf = buf_sharp;
+        assert(tf_eval_roi_sharpness(350, 350, 650, 650, &sc_sharp) == 1);
+        assert(s_tf.last_y_pack == mode);
+        assert(sc_sharp >= 500u);
+    }
+    s_tf_mock = 0;
+    printf("[PASS] test_trapfocus_l5_10bit_3in4 (M0..M3)\n");
+}
+
 int main(void) {
     test_shutoff_state_machine_and_guards();
     test_merged_float_hotkey();
+    test_trapfocus_gates_and_sharpness();
+    test_trapfocus_single_burst_intrusion_and_persist();
+    test_trapfocus_l5_10bit_3in4();
     printf("[ALL TOOLS.S1P HOST TESTS PASSED]\n");
     return 0;
 }

@@ -21,7 +21,7 @@
 #include "s1_sched_abi.h"
 
 #define S1_SDK_ABI_MAJOR        2u
-#define S1_SDK_ABI_MINOR        3u
+#define S1_SDK_ABI_MINOR        4u
 
 #define S1_CORE_STATE_MAGIC     0x53433153u /* "S1CS" */
 #define S1_PLUGIN_HDR_MAGIC     0x4C503153u /* "S1PL" */
@@ -220,6 +220,11 @@ typedef struct S1SdkApi {
     S1SchedId     (*sched_add_timer)(uint32_t period_ms, s1_sched_cb_fn cb, void *ctx);
     int           (*sched_del_timer)(S1SchedId id);
     int           (*sched_post_deferred)(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx);
+
+    /* --- v2.4 Virtual Key Injection & Live View HUD Overlay (strictly tail-appended) --- */
+    int           (*key_set_virtual)(uint16_t key_id, int pressed);
+    int           (*key_is_phys_held)(uint16_t key_id);
+    int           (*ui_register_lv_hud)(s1_ui_lv_hud_cb_fn cb, void *ctx);
 } S1SdkApi;
 
 typedef int (*s1_plugin_init_fn)(const S1SdkApi *api);

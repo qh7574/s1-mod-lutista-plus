@@ -69,6 +69,8 @@ static S1UiPluginRec    s_plugins[S1_UI_MAX_PLUGINS];
 static S1UiNavFrame     s_nav[S1_UI_NAV_DEPTH];
 static S1UiToast        s_toast;
 static S1UiProgressState s_prog;
+static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
+static void              *s_lv_hud_ctx = 0;
 static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
 static uint16_t         s_core_cursor = 0u;
@@ -1551,6 +1553,8 @@ int s1_ui_init(void) {
     s_prog.total = 0u;
     s_prog.title[0] = '\0';
     s_prog.detail[0] = '\0';
+    s_lv_hud_cb = 0;
+    s_lv_hud_ctx = 0;
     s_core_cursor = 0u;
 
     for (uint32_t i = 0u; i < S1_UI_MAX_PLUGINS; ++i) s_plugins[i].in_use = 0u;
@@ -1820,4 +1824,20 @@ int s1_ui_is_confirming(const S1UiItem *it) {
 const char *s1_ui_get_subpage_title(void) {
     if (s_ui.nav_depth == 0u) return 0;
     return s_nav[s_ui.nav_depth - 1u].page->title;
+}
+
+int s1_ui_register_lv_hud(s1_ui_lv_hud_cb_fn cb, void *ctx) {
+    s_lv_hud_cb  = cb;
+    s_lv_hud_ctx = cb ? ctx : 0;
+    return 0;
+}
+
+int s1_ui_query_lv_hud(S1UiLvHudBox *out) {
+    if (!s_lv_hud_cb) return 0;
+    S1UiLvHudBox tmp;
+    S1UiLvHudBox *dst = out ? out : &tmp;
+    volatile uint8_t *p = (volatile uint8_t *)dst;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(S1UiLvHudBox); ++i) p[i] = 0u;
+    s_lv_hud_cb(dst, s_lv_hud_ctx);
+    return dst->visible ? 1 : 0;
 }

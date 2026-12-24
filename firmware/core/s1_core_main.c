@@ -371,7 +371,12 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.sched_del_timer      = s1_sched_del_timer;
     g_sdk_api.sched_post_deferred  = s1_sched_post_deferred;
 
-    core_log_str("LUTISTA_CORE_2_3");
+    /* v2.4 Virtual Key Injection & Live View HUD Overlay extensions */
+    g_sdk_api.key_set_virtual      = s1_key_set_virtual;
+    g_sdk_api.key_is_phys_held     = s1_key_is_phys_held;
+    g_sdk_api.ui_register_lv_hud   = s1_ui_register_lv_hud;
+
+    core_log_str("LUTISTA_CORE_2_4");
 
     char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
     core_load_plugins_from_list(drv);
