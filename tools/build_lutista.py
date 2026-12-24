@@ -160,6 +160,25 @@ def run_tools_host_tests() -> None:
     print(out.strip())
 
 
+def run_astro_host_tests() -> None:
+    bin_path = BUILD_DIR / "test_astro_plugin_host"
+    cmd = [
+        "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
+        f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{PLUG_DIR}",
+        str(CORE_DIR / "s1_hook.c"),
+        str(CORE_DIR / "s1_kv.c"),
+        str(CORE_DIR / "s1_key.c"),
+        str(CORE_DIR / "s1_ui_mgr.c"),
+        str(CORE_DIR / "s1_sched.c"),
+        str(TEST_DIR / "test_astro_plugin_host.c"),
+        "-lm",
+        "-o", str(bin_path),
+    ]
+    run(cmd)
+    out = run([str(bin_path)])
+    print(out.strip())
+
+
 def audit_elf_and_stack(
     elf_path: Path, su_files: list[Path], max_stack: int = 1024, allow_neon: bool = False
 ) -> None:
@@ -273,6 +292,7 @@ def main() -> None:
     run_lut_host_tests()
     run_unlock_host_tests()
     run_tools_host_tests()
+    run_astro_host_tests()
 
     build_blob(
         name="S1_DK",
@@ -336,9 +356,21 @@ def main() -> None:
     )
 
     build_blob(
+        name="ASTRO",
+        sources=[PLUG_DIR / "astro_plugin.c"],
+        base_va=S1_PLUGIN_ARENA_VA + 3 * S1_PLUGIN_SLOT_SIZE,
+        max_size=S1_PLUGIN_SLOT_SIZE,
+        entry_section=".text.plugin_init",
+        entry_sym="plugin_init",
+        hdr_magic=S1_PLUGIN_HDR_MAGIC,
+        abi_minor=3,
+        out_file=SD_OUT / "ASTRO.S1P",
+    )
+
+    build_blob(
         name="BACKUP",
         sources=[PLUG_DIR / "backup_plugin.c"],
-        base_va=S1_PLUGIN_ARENA_VA + 3 * S1_PLUGIN_SLOT_SIZE,
+        base_va=S1_PLUGIN_ARENA_VA + 4 * S1_PLUGIN_SLOT_SIZE,
         max_size=S1_PLUGIN_SLOT_SIZE,
         entry_section=".text.plugin_init",
         entry_sym="plugin_init",
@@ -352,6 +384,7 @@ def main() -> None:
         b"LUT.S1P\r\n"
         b"UNLOCK.S1P\r\n"
         b"TOOLS.S1P\r\n"
+        b"ASTRO.S1P\r\n"
         b"BACKUP.S1P\r\n"
     )
 
@@ -359,7 +392,7 @@ def main() -> None:
     run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(SD_OUT / "LUT")])
 
     sums = []
-    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P", "BACKUP.S1P"]:
+    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P", "ASTRO.S1P", "BACKUP.S1P"]:
         h = hashlib.sha256((SD_OUT / fn).read_bytes()).hexdigest()
         sums.append(f"{h}  {fn}")
     (SD_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")

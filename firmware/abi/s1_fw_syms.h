@@ -328,6 +328,15 @@
 #define S1_FW_MSHUT_EMERG_LEAF     0x002D8DD6u /* void(void): lockout-independent timer4/motor5/IRQ/PI/rail OFF */
 #define S1_FW_MSHUT_MG_HW          0x002D8E0Eu /* void(u32 ch, u32 en): lockout-independent MG HW (2,0=all OFF) */
 
+/* --- IBIS (BIS) 3-Axis Closed-Loop Sensor Positioning (03_program.bin 100% verified!) --- */
+#define S1_SITE_BIS_TICK_BL        0x002F04C4u /* %4==0: BL 0x002F303E inside periodic BIS task 0x002F0418 */
+#define S1_VA_BIS_STATE_BASE       0x0283F660u /* BIS runtime state struct */
+#define S1_VA_BIS_EXP_FLAGS_U16    0x0283F68Cu /* +0x2C: bit 0 == 1 while still exposure is active (0x002F1518) */
+#define S1_VA_BIS_DSP_CTX_BASE     0x026CE9D0u /* BIS DSP handle (+0x58 = ptr to live DSP target RAM) */
+#define S1_VA_BIS_DSP_RAM_PTR      0x026CEA28u /* *(u32*)0x026CEA28 -> dsp_ram (+0x30=mode, +0x4A/4C/4E=Hall targets) */
+#define S1_FW_BIS_SET_MODE         0x004C5B82u /* void(u32 mode): 1=Hall target hold, 3=Gyro stabilization */
+#define S1_FW_BIS_SET_POS_0P1UM    0x004C5B98u /* void(s32 x_0p1um, s32 y_0p1um, s32 roll_mdeg): closed-loop 3-axis target */
+
 /* --- Native Official Panasonic FDL Vector Font Engine (05_postboot1.bin) --- */
 #define S1_FDL_ENGINE_PTR_VA       0x04795260u /* FDL engine handle */
 #define S1_FDL_CTX8_PTR_VA         0x04795264u /* Mode-0 / alt FDL ctx */

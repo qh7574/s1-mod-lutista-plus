@@ -1,0 +1,283 @@
+/* Host-side End-to-End Synthetic Starfield Test Suite for ASTRO.S1P (Route B Dual-Frame Auto-Cal + 3-Axis IBIS Tracking). */
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "s1_sdk_abi.h"
+#include "s1_fw_syms.h"
+#include "s1_hook.h"
+
+/* Include ASTRO.S1P directly in S1_HOST_TEST mode */
+#include "astro_plugin.c"
+
+extern void s1_kv_host_set_io(
+    int (*rd)(const char *path, uint8_t *buf, uint32_t max_len, uint32_t *out_len),
+    int (*wr)(const char *path, const uint8_t *buf, uint32_t len));
+extern int  s1_ui_init(void);
+extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
+
+/* ========================= Mock Hardware State ========================= */
+static uint32_t g_now_ms         = 1000u;
+static uint16_t g_bis_exp_flags  = 0u;
+static uint32_t g_bis_dsp_mode   = 3u;
+static int32_t  g_bis_last_x     = 0;
+static int32_t  g_bis_last_y     = 0;
+static int32_t  g_bis_last_r     = 0;
+static uint32_t g_bis_pos_calls  = 0u;
+static int      g_photo_active   = 0;
+static char     g_last_toast[128];
+
+static uint16_t astro_rd_u16(uint32_t va) {
+    if (va == S1_SITE_BIS_TICK_BL)          return 0xF000u;
+    if (va == S1_SITE_BIS_TICK_BL + 2u)     return 0xF800u;
+    if (va == S1_FW_BIS_SET_MODE)           return ASTRO_FP_SET_MODE_HW0;
+    if (va == S1_FW_BIS_SET_MODE + 2u)      return ASTRO_FP_SET_MODE_HW1;
+    if (va == S1_FW_BIS_SET_POS_0P1UM)      return ASTRO_FP_SET_POS_HW0;
+    if (va == S1_FW_BIS_SET_POS_0P1UM + 2u) return ASTRO_FP_SET_POS_HW1;
+    if (va == S1_VA_BIS_EXP_FLAGS_U16)      return g_bis_exp_flags;
+    return 0u;
+}
+static uint32_t astro_rd_u32(uint32_t va) {
+    if (va == S1_VA_BIS_DSP_RAM_PTR) return 0x20000000u;
+    if (va == 0x20000030u)           return g_bis_dsp_mode;
+    return 0u;
+}
+static uint32_t astro_now_ms(void) { return g_now_ms; }
+static void astro_call_set_mode(uint32_t m) { g_bis_dsp_mode = m; }
+static void astro_call_set_pos(int32_t x, int32_t y, int32_t r) {
+    g_bis_last_x = x; g_bis_last_y = y; g_bis_last_r = r; g_bis_pos_calls++;
+}
+
+static int mock_hook_bl(uint32_t addr, void *rep, S1HookId *out_id, void **next_slot) {
+    (void)addr; (void)rep;
+    if (out_id) *out_id = 1;
+    if (next_slot) *next_slot = 0;
+    return S1_HOOK_OK;
+}
+static int mock_hook_remove(S1HookId id) { (void)id; return S1_HOOK_OK; }
+static S1PhotoHandle mock_photo_reg(const S1PhotoEffectSpec *spec) { (void)spec; return 1; }
+static int mock_photo_unreg(S1PhotoHandle h) { (void)h; g_photo_active = 0; return 0; }
+static int mock_photo_set_active(S1PhotoHandle h, int active) { (void)h; g_photo_active = active; return 0; }
+static void mock_toast(const char *msg, uint8_t kind) {
+    (void)kind;
+    snprintf(g_last_toast, sizeof(g_last_toast), "%s", msg ? msg : "");
+}
+static S1SchedId mock_sched_post(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx) {
+    (void)delay_ms;
+    if (cb) cb(ctx);
+    return 1;
+}
+
+static const uint8_t *g_host_y_f1 = 0;
+static const uint8_t *g_host_y_f2 = 0;
+static const uint8_t *astro_host_map_y(uint32_t y_va) {
+    if (y_va == 1u) return g_host_y_f1;
+    if (y_va == 2u) return g_host_y_f2;
+    return 0;
+}
+static int kv_rd_empty(const char *p, uint8_t *b, uint32_t m, uint32_t *o) { (void)p;(void)b;(void)m;(void)o; return -1; }
+static int kv_wr_noop(const char *p, const uint8_t *b, uint32_t l) { (void)p;(void)b;(void)l; return 0; }
+
+/* Render a realistic synthetic night sky luma frame (Gaussian PSF stars + hot pixels + stationary foreground blobs) */
+static void render_gaussian_star(uint8_t *img, uint32_t w, uint32_t h, double cx, double cy, double amp, double sigma) {
+    int x0 = (int)floor(cx - 4.0 * sigma);
+    int x1 = (int)ceil (cx + 4.0 * sigma);
+    int y0 = (int)floor(cy - 4.0 * sigma);
+    int y1 = (int)ceil (cy + 4.0 * sigma);
+    for (int y = y0; y <= y1; ++y) {
+        if (y < 0 || y >= (int)h) continue;
+        for (int x = x0; x <= x1; ++x) {
+            if (x < 0 || x >= (int)w) continue;
+            double dx = (double)x - cx;
+            double dy = (double)y - cy;
+            double val = amp * exp(-(dx * dx + dy * dy) / (2.0 * sigma * sigma));
+            int nv = (int)img[y * (int)w + x] + (int)llround(val);
+            if (nv > 255) nv = 255;
+            img[y * (int)w + x] = (uint8_t)nv;
+        }
+    }
+}
+
+static void add_noise_and_artifacts(uint8_t *img, uint32_t w, uint32_t h, uint32_t seed) {
+    uint32_t s = seed;
+    for (uint32_t i = 0u; i < w * h; ++i) {
+        s = s * 1664525u + 1013904223u;
+        img[i] = (uint8_t)(12u + ((s >> 24) % 5u)); /* sky background 12..16 */
+    }
+    /* 15 bright single-pixel hot pixels (stationary!) */
+    for (int k = 0; k < 15; ++k) {
+        uint32_t hx = 300u + (uint32_t)(k * 97);
+        uint32_t hy = 200u + (uint32_t)((k * 61) % 850);
+        img[hy * w + hx] = 252u;
+    }
+    /* 3 stationary ground streetlights / extended blobs (radius ~14 px!) */
+    for (int b = 0; b < 3; ++b) {
+        int bx = 420 + b * 480;
+        int by = 1040;
+        for (int dy = -14; dy <= 14; ++dy) {
+            for (int dx = -14; dx <= 14; ++dx) {
+                if (dx * dx + dy * dy <= 14 * 14)
+                    img[(by + dy) * (int)w + (bx + dx)] = 235u;
+            }
+        }
+    }
+}
+
+static void test_dual_frame_starfield_cal_and_track(void) {
+    const uint32_t W = 1920u, H = 1280u;
+    uint8_t *f1 = (uint8_t *)malloc(W * H);
+    uint8_t *f2 = (uint8_t *)malloc(W * H);
+    assert(f1 && f2);
+
+    /* 12 synthetic stars distributed across central 70% of sensor (in 6000x4000 centered coords) */
+    const double stars_6k[12][3] = {
+        { -1800, -1100, 210 }, { -1200,  -400, 165 }, {  -600, -1250, 190 },
+        {   400,  -950, 225 }, {  1500, -1050, 180 }, {  1950,  -200, 155 },
+        { -1700,   750, 200 }, {  -850,   980, 170 }, {   150,   350, 230 },
+        {   900,  1100, 185 }, {  1650,   820, 215 }, {  -200,  -300, 140 },
+    };
+
+    /* Ground-truth rigid star motion over dt = 15.0 seconds:
+     *   Center drift: du = +14.70 px (right), dv = -8.30 px (up) in 6000x4000 coords
+     *   Field rotation: +0.062 deg CW (+62 mdeg CW -> +4.133 mdeg/s, realistic polar rotation!) */
+    const double dt_s = 15.0;
+    const double gt_du_6k = +14.70;
+    const double gt_dv_6k = -8.30;
+    const double gt_dth_cw_deg = +0.062;
+    const double gt_dth_rad = gt_dth_cw_deg * 3.141592653589793 / 180.0;
+
+    add_noise_and_artifacts(f1, W, H, 1001u);
+    add_noise_and_artifacts(f2, W, H, 2002u);
+
+    for (int i = 0; i < 12; ++i) {
+        double u1_6k = stars_6k[i][0];
+        double v1_6k = stars_6k[i][1];
+        double amp   = stars_6k[i][2];
+        /* CW rotation in (u right, v down): u' = u*cos - v*sin, v' = u*sin + v*cos */
+        double u2_6k = u1_6k * cos(gt_dth_rad) - v1_6k * sin(gt_dth_rad) + gt_du_6k;
+        double v2_6k = u1_6k * sin(gt_dth_rad) + v1_6k * cos(gt_dth_rad) + gt_dv_6k;
+
+        double sx1 = (u1_6k + 3000.0) * (double)W / 6000.0;
+        double sy1 = (v1_6k + 2000.0) * (double)H / 4000.0;
+        double sx2 = (u2_6k + 3000.0) * (double)W / 6000.0;
+        double sy2 = (v2_6k + 2000.0) * (double)H / 4000.0;
+
+        render_gaussian_star(f1, W, H, sx1, sy1, amp, 1.15);
+        render_gaussian_star(f2, W, H, sx2, sy2, amp, 1.15);
+    }
+
+    /* Boot ASTRO.S1P */
+    S1SdkApi api;
+    memset(&api, 0, sizeof(api));
+    api.abi_major           = 2u;
+    api.abi_minor           = 3u;
+    api.struct_size         = (uint32_t)sizeof(api);
+    api.hook_bl             = mock_hook_bl;
+    api.hook_remove         = mock_hook_remove;
+    api.ui_register_plugin  = s1_ui_register_plugin;
+    api.ui_show_toast       = mock_toast;
+    api.deinit_register     = s1_deinit_register;
+    api.photo_register      = mock_photo_reg;
+    api.photo_unregister    = mock_photo_unreg;
+    api.photo_set_active    = mock_photo_set_active;
+    api.sched_post_deferred = mock_sched_post;
+
+    (void)s1_sched_init();
+    s1_kv_host_set_io(kv_rd_empty, kv_wr_noop);
+    s1_kv_init(0u);
+    (void)s1_key_init();
+    (void)s1_ui_init();
+    s1_ui_set_loading_owner(3, "ASTRO.S1P");
+    assert(plugin_init(&api) == 0);
+    assert(s_fp_ok == 1u && g_photo_active == 0);
+
+    /* Select Auto-Cal mode -> photo hook activates! */
+    on_astro_mode_chg(ASTRO_MODE_AUTO_CAL);
+    assert(s_astro_mode == ASTRO_MODE_AUTO_CAL && s_cal_state == CAL_WAIT_SHOT1 && g_photo_active == 1);
+
+    /* Simulate Shot 1: 2s exposure [9000..11000 ms] -> exact midpoint = 10000 ms */
+    g_now_ms = 9000u; g_bis_exp_flags = 1u; hook_bis_tick();
+    assert(g_bis_dsp_mode == 1u && g_bis_last_x == 0 && g_bis_last_y == 0); /* Locked still during cal! */
+    g_now_ms = 11000u; g_bis_exp_flags = 0u; hook_bis_tick();
+    assert(s_last_exp_mid_ms == 10000u);
+
+    g_host_y_f1 = f1;
+    g_host_y_f2 = f2;
+
+    S1PhotoPass p1;
+    memset(&p1, 0, sizeof(p1));
+    p1.w = W; p1.h = H; p1.bake_h = H; p1.phys_h = H;
+    p1.y_va = 1u;
+    p1.y_stride = W;
+    astro_on_photo_pass(0, &p1);
+    printf("  Shot1 extracted: state=%u nstars=%u\n", (unsigned)s_cal_state, (unsigned)s_shot1_nstars);
+    assert(s_cal_state == CAL_WAIT_SHOT2 && s_shot1_nstars >= 12u);
+
+    /* Simulate Shot 2: 2s exposure [24000..26000 ms] -> exact midpoint = 25000 ms (dt = 15000 ms) */
+    g_now_ms = 24000u; g_bis_exp_flags = 1u; hook_bis_tick();
+    g_now_ms = 26000u; g_bis_exp_flags = 0u; hook_bis_tick();
+    assert(s_last_exp_mid_ms == 25000u);
+
+    S1PhotoPass p2 = p1;
+    p2.y_va = 2u;
+    astro_on_photo_pass(0, &p2);
+
+    /* Verify solved rigid motion matches ground truth & auto-switched to TRACK! */
+    assert(s_cal_state == CAL_READY && s_astro_mode == ASTRO_MODE_TRACK && g_photo_active == 0);
+    assert(s_sol.valid == 1 && s_sol.inliers == 12u && s_sol.roll_valid == 1u);
+
+    /* Expected IBIS rates:
+     *   vx = -(14.70 * 59.4) / 15.0 * 1000 = -58,212 (0.1 um / 1000s) -> -5.821 um/s
+     *   vy = +(-8.30 * 59.4) / 15.0 * 1000 = -32,868 (0.1 um / 1000s) -> -3.287 um/s
+     *   vr = +(+62.0)        / 15.0 * 1000 = +4,133  (mdeg / 1000s)   -> +4.133 mdeg/s */
+    double exp_vx = -(gt_du_6k * 59.4) / dt_s * 1000.0;
+    double exp_vy = +(gt_dv_6k * 59.4) / dt_s * 1000.0;
+    double exp_vr = +(gt_dth_cw_deg * 1000.0) / dt_s * 1000.0;
+
+    printf("  Solved: inliers=%u vx=%d (exp %.0f) vy=%d (exp %.0f) vr=%d (exp %.0f)\n",
+           s_sol.inliers, s_sol.vx_0p1um_per_1000s, exp_vx,
+           s_sol.vy_0p1um_per_1000s, exp_vy, s_sol.vr_mdeg_per_1000s, exp_vr);
+
+    assert(fabs((double)s_sol.vx_0p1um_per_1000s - exp_vx) < fabs(exp_vx) * 0.015);
+    assert(fabs((double)s_sol.vy_0p1um_per_1000s - exp_vy) < fabs(exp_vy) * 0.015);
+    assert(fabs((double)s_sol.vr_mdeg_per_1000s  - exp_vr) < fabs(exp_vr) * 0.05);
+
+    /* Simulate 60-second tracked long exposure! */
+    g_bis_dsp_mode = 3u;
+    g_now_ms = 50000u; g_bis_exp_flags = 1u; hook_bis_tick();
+    assert(s_tracking_this_exp == 1u && g_bis_dsp_mode == 1u && g_bis_last_x == 0);
+
+    /* At t = 60s: tx ~ -3493 (-349.3 um), ty ~ -1972 (-197.2 um), tr ~ +248 mdeg */
+    g_now_ms = 110000u; hook_bis_tick();
+    assert(g_bis_last_x < -3400 && g_bis_last_x > -3580);
+    assert(g_bis_last_y < -1920 && g_bis_last_y > -2030);
+    assert(g_bis_last_r > 230 && g_bis_last_r < 265);
+    assert(s_hit_limit == 0u);
+
+    /* At t = 200s: exceeds 800 um radius -> smoothly clamped to R=8000 (800 um)! */
+    g_now_ms = 250000u; hook_bis_tick();
+    assert(s_hit_limit == 1u);
+    int64_t r2 = (int64_t)g_bis_last_x * g_bis_last_x + (int64_t)g_bis_last_y * g_bis_last_y;
+    assert(r2 <= 8001LL * 8001LL);
+
+    /* Exposure ends -> returns smoothly to (0,0,0) and restores saved mode 3 */
+    g_bis_exp_flags = 0u; hook_bis_tick();
+    assert(s_tracking_this_exp == 0u && g_bis_last_x == 0 && g_bis_last_y == 0 && g_bis_last_r == 0 && g_bis_dsp_mode == 3u);
+
+    /* Clean deinit */
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(s_astro_mode == ASTRO_MODE_OFF && s_photo_h == S1_PHOTO_INVALID_HANDLE);
+
+    free(f1);
+    free(f2);
+    printf("[PASS] test_dual_frame_starfield_cal_and_track\n");
+}
+
+int main(void) {
+    test_dual_frame_starfield_cal_and_track();
+    printf("[ALL ASTRO.S1P HOST TESTS PASSED]\n");
+    return 0;
+}
