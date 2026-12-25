@@ -205,3 +205,16 @@ s1-mod-lutista-plus/
 ## 许可证（License）
 
 本仓库采用 **GNU General Public License v2.0 or later（GPL-2.0-or-later）** 许可协议（与底层底座 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 保持完全一致），详见根目录 [LICENSE](LICENSE)。
+
+---
+
+## 赞助支持
+
+如果我的项目对你有帮助，可以考虑一点小小的鼓励✨
+
+<table>
+  <tr>
+    <td align="center"><img src="assets/sponsor_alipay.png" alt="支付宝收款码" width="220"/></td>
+    <td align="center"><img src="assets/sponsor_wechat.png" alt="微信收款码" width="220"/></td>
+  </tr>
+</table>
