@@ -113,6 +113,15 @@ static uint8_t          s_txt_max  = 15u;
 static uint8_t          s_txt_row  = 1u;
 static uint8_t          s_txt_col  = 0u;
 static char             s_txt_title[64];
+
+/* Remote text-input interceptor (when triggered from Web UI, capture without popping camera keyboard) */
+static uint8_t          s_rtxt_capture = 0u;
+static uint8_t          s_rtxt_pending = 0u;
+static uint8_t          s_rtxt_max     = 15u;
+static char             s_rtxt_title[64];
+static char             s_rtxt_init[S1_TXT_CAP];
+static s1_ui_text_cb_fn s_rtxt_cb      = 0;
+static void            *s_rtxt_ctx     = 0;
 static char             s_txt_buf[S1_TXT_CAP];
 static s1_ui_text_cb_fn s_txt_cb   = 0;
 static void            *s_txt_ctx  = 0;
@@ -1774,8 +1783,22 @@ void s1_ui_close(void) {
 
 int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
                           s1_ui_text_cb_fn on_done, void *ctx) {
-    if (s_ui.mode != S1_UI_MODE_MENU || !on_done) return -1;
+    if (!on_done) return -1;
     if (max_len == 0u || max_len >= S1_TXT_CAP) max_len = 15u;
+    if (s_rtxt_capture) {
+        /* Triggered remotely from Web/App: capture callback & prompt metadata instead of opening camera keyboard */
+        s_rtxt_max = max_len;
+        ui_str_copy(s_rtxt_title, sizeof(s_rtxt_title), title ? title : "输入英文名|Enter Name");
+        ui_str_copy(s_rtxt_init,  sizeof(s_rtxt_init),  initial ? initial : "");
+        uint32_t rlen = 0u;
+        while (s_rtxt_init[rlen]) rlen++;
+        if (rlen > (uint32_t)s_rtxt_max) s_rtxt_init[s_rtxt_max] = '\0';
+        s_rtxt_cb      = on_done;
+        s_rtxt_ctx     = ctx;
+        s_rtxt_pending = 1u;
+        return 0;
+    }
+    if (s_ui.mode != S1_UI_MODE_MENU) return -1;
     s_txt_max = max_len;
     s_txt_row = 1u;
     s_txt_col = 0u;
@@ -2077,8 +2100,14 @@ int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
         ui_remote_persist(rec, target, nv);
         if (target->u.num.on_change) target->u.num.on_change(nv);
     } else if (target->type == S1_UI_ACTION && target->u.action.on_trigger) {
+        s_rtxt_pending = 0u;
+        s_rtxt_cb      = 0;
+        s_rtxt_ctx     = 0;
+        s_rtxt_capture = 1u;
         int rc = target->u.action.on_trigger(target->u.action.ctx);
+        s_rtxt_capture = 0u;
         s1_ui_invalidate();
+        if (s_rtxt_pending) return 1;
         return rc;
     } else {
         return -7;
@@ -2086,4 +2115,46 @@ int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
 
     s1_ui_invalidate();
     return 0;
+}
+
+uint32_t s1_ui_remote_text_query(char *buf, uint32_t cap) {
+    if (!buf || cap < 32u || !s_rtxt_pending) return 0u;
+    UiJsonWr w = { buf, 0u, cap };
+    uj_puts(&w, "{\"ok\":1,\"input\":{\"title\":");
+    uj_str(&w, s_rtxt_title, 1);
+    uj_puts(&w, ",\"initial\":");
+    uj_str(&w, s_rtxt_init, 0);
+    uj_puts(&w, ",\"max\":");
+    uj_i32(&w, (int32_t)s_rtxt_max);
+    uj_puts(&w, "}}");
+    buf[w.pos] = '\0';
+    return w.pos;
+}
+
+int s1_ui_remote_text_submit(int ok, const char *text) {
+    if (!s_rtxt_pending || !s_rtxt_cb) return -1;
+    s1_ui_text_cb_fn cb = s_rtxt_cb;
+    void *cctx          = s_rtxt_ctx;
+    uint8_t max_len     = s_rtxt_max;
+    s_rtxt_pending      = 0u;
+    s_rtxt_cb           = 0;
+    s_rtxt_ctx          = 0;
+
+    char clean[S1_TXT_CAP];
+    uint32_t p = 0u;
+    if (ok && text) {
+        while (text[p] && p < (uint32_t)max_len && p + 1u < S1_TXT_CAP) {
+            uint8_t ch = (uint8_t)text[p];
+            clean[p] = (ch >= 32u && ch <= 126u) ? (char)ch : '_';
+            p++;
+        }
+    }
+    clean[p] = '\0';
+
+    /* Wrap callback with capture=1 so chained 2-step inputs (e.g. name -> threshold) work seamlessly! */
+    s_rtxt_capture = 1u;
+    cb(ok ? 1 : 0, clean, cctx);
+    s_rtxt_capture = 0u;
+    s1_ui_invalidate();
+    return s_rtxt_pending ? 1 : 0;
 }

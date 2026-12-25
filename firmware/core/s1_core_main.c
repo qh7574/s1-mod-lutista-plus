@@ -377,8 +377,10 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.ui_register_lv_hud   = s1_ui_register_lv_hud;
 
     /* v2.5 Remote UI Tree Reflection extensions */
-    g_sdk_api.ui_export_tree_json  = s1_ui_export_tree_json;
-    g_sdk_api.ui_remote_invoke     = s1_ui_remote_invoke;
+    g_sdk_api.ui_export_tree_json   = s1_ui_export_tree_json;
+    g_sdk_api.ui_remote_invoke      = s1_ui_remote_invoke;
+    g_sdk_api.ui_remote_text_query  = s1_ui_remote_text_query;
+    g_sdk_api.ui_remote_text_submit = s1_ui_remote_text_submit;
 
     core_log_str("LUTISTA_CORE_2_5");
 

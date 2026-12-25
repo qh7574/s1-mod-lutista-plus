@@ -515,7 +515,22 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
     } else if (cmd == S1_BR_CMD_UI_SET) {
         if (g_api->abi_minor >= 5u && g_api->ui_remote_invoke) {
             int rc = g_api->ui_remote_invoke(ctrl->arg0, path, (int32_t)ctrl->arg1);
-            st = (rc == 0) ? S1_BR_OK : S1_BR_ERR_INVAL;
+            if (rc == 1 && g_api->ui_remote_text_query) {
+                out_len = g_api->ui_remote_text_query((char *)(uintptr_t)data_buf, data_cap - 4u);
+                st = S1_BR_OK;
+            } else {
+                st = (rc >= 0) ? S1_BR_OK : S1_BR_ERR_INVAL;
+            }
+        }
+    } else if (cmd == S1_BR_CMD_UI_TEXT) {
+        if (g_api->abi_minor >= 5u && g_api->ui_remote_text_submit) {
+            int rc = g_api->ui_remote_text_submit((int)ctrl->arg0, path);
+            if (rc == 1 && g_api->ui_remote_text_query) {
+                out_len = g_api->ui_remote_text_query((char *)(uintptr_t)data_buf, data_cap - 4u);
+                st = S1_BR_OK;
+            } else {
+                st = (rc >= 0) ? S1_BR_OK : S1_BR_ERR_INVAL;
+            }
         }
     } else if (cmd == S1_BR_CMD_WIFI_SAVE) {
         copy_from_vol(g_ap_ssid,  sizeof(g_ap_ssid),  ctrl->ap_ssid);

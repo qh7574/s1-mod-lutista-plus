@@ -11,6 +11,7 @@ Enforces:
 """
 from __future__ import annotations
 
+import gzip
 import hashlib
 from pathlib import Path
 import re
@@ -310,8 +311,82 @@ SECTIONS {
     print(f"[OK] Built s1_kstub.bin: {len(blob):6d} B (base=0xc0498900, cave=1776 B)")
 
 
+def _make_bars_png(size: int) -> bytes:
+    """Generate a crisp RGBA PNG of Lutista+'s 3 vertical color bars on deep #0B0D11 dark rounded tile."""
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    # Rounded dark background (#0B0D11, rx = 22% of size) + 3 vertical bars centered with generous padding
+    s = size / 64.0
+    r = size * 0.22
+    y0, y1 = int(round(14 * s)), int(round(50 * s))
+    bars = [
+        (int(round(14 * s)), int(round(23 * s)), (0xFF, 0x4D, 0x4F)),  # #FF4D4F
+        (int(round(27.5 * s)), int(round(36.5 * s)), (0x2D, 0xD4, 0xBF)),  # #2DD4BF
+        (int(round(41 * s)), int(round(50 * s)), (0x3B, 0x82, 0xF6)),  # #3B82F6
+    ]
+    bg = (0x0B, 0x0D, 0x11)
+    r2_in = (r - 0.8) ** 2
+    r2_out = (r + 0.8) ** 2
+    raw = bytearray()
+    for y in range(size):
+        raw.append(0)  # PNG filter type 0
+        dy = (r - y - 0.5) if y < r else ((y + 0.5 - (size - r)) if y >= size - r else 0.0)
+        in_bar_y = (y0 <= y < y1)
+        for x in range(size):
+            dx = (r - x - 0.5) if x < r else ((x + 0.5 - (size - r)) if x >= size - r else 0.0)
+            alpha = 255
+            if dx > 0.0 and dy > 0.0:
+                d2 = dx * dx + dy * dy
+                if d2 >= r2_out:
+                    alpha = 0
+                elif d2 > r2_in:
+                    alpha = int(max(0.0, min(255.0, (r + 0.8 - (d2 ** 0.5)) / 1.6 * 255.0)))
+            if alpha == 0:
+                raw.extend((0, 0, 0, 0))
+            else:
+                rgb = bg
+                if in_bar_y:
+                    for bx0, bx1, col in bars:
+                        if bx0 <= x < bx1:
+                            rgb = col
+                            break
+                raw.extend((rgb[0], rgb[1], rgb[2], alpha))
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(raw), 9))
+        + chunk(b"IEND", b"")
+    )
+
+
+def _c_u8_array(name: str, data: bytes) -> str:
+    rows = []
+    for i in range(0, len(data), 16):
+        rows.append("    " + ", ".join(f"0x{b:02x}u" for b in data[i:i+16]))
+    return f"static const uint8_t {name}[{len(data)}] = {{\n" + ",\n".join(rows) + "\n};\n"
+
+
 def build_linux_web_elf(out_file: Path) -> None:
-    """Compile zero-dependency static ARMv7 Linux ELF companion daemon -> S1_WEB.ELF."""
+    """Compress firmware/linux/web/index.html + PNG icons -> build/s1_web_ui_gz.h and compile S1_WEB.ELF."""
+    html_raw = (LINUX_DIR / "web/index.html").read_bytes()
+    html_gz = gzip.compress(html_raw, compresslevel=9, mtime=0)
+    png192 = _make_bars_png(192)
+    png512 = _make_bars_png(512)
+    (BUILD_DIR / "s1_web_ui_gz.h").write_text(
+        "/* Auto-generated gzipped Web UI & PWA PNG icons */\n"
+        "#ifndef S1_WEB_UI_GZ_H\n#define S1_WEB_UI_GZ_H\n#include <stdint.h>\n"
+        + _c_u8_array("k_index_html_gz", html_gz)
+        + _c_u8_array("k_icon_192_png", png192)
+        + _c_u8_array("k_icon_512_png", png512)
+        + "#endif\n",
+        encoding="utf-8",
+    )
+    print(f"[OK] Packed Web UI     : {len(html_raw):6d} B -> {len(html_gz):5d} B gzip (+PNG {len(png192)+len(png512)} B)")
+
     ld_path = BUILD_DIR / "s1_web.ld"
     obj_path = BUILD_DIR / "s1_web.o"
     elf_path = BUILD_DIR / "s1_web.elf"
@@ -338,7 +413,7 @@ SECTIONS {
         "-ffreestanding", "-fno-builtin", "-fno-common", "-fno-stack-protector",
         "-fno-pic", "-fno-pie", "-Wall", "-Wextra", "-Werror",
     ]
-    run([GCC, *cflags, f"-I{ABI_DIR}", "-c", str(LINUX_DIR / "s1_web.c"), "-o", str(obj_path)])
+    run([GCC, *cflags, f"-I{ABI_DIR}", f"-I{BUILD_DIR}", "-c", str(LINUX_DIR / "s1_web.c"), "-o", str(obj_path)])
     run([GCC, *cflags, "-nostdlib", "-static", "-Wl,--build-id=none", f"-T{ld_path}", str(obj_path), "-o", str(elf_path)])
     out_file.write_bytes(elf_path.read_bytes())
     sz = out_file.stat().st_size

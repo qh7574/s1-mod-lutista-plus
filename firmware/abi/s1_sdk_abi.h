@@ -229,6 +229,8 @@ typedef struct S1SdkApi {
     /* --- v2.5 Remote UI Tree Reflection (strictly tail-appended) --- */
     uint32_t      (*ui_export_tree_json)(char *buf, uint32_t cap);
     int           (*ui_remote_invoke)(uint32_t plugin_idx, const char *path, int32_t val);
+    uint32_t      (*ui_remote_text_query)(char *buf, uint32_t cap);
+    int           (*ui_remote_text_submit)(int ok, const char *text);
 } S1SdkApi;
 
 typedef int (*s1_plugin_init_fn)(const S1SdkApi *api);

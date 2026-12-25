@@ -13,6 +13,7 @@
  */
 #include <stdint.h>
 #include "s1_linux_bridge_abi.h"
+#include "s1_web_ui_gz.h"
 
 /* ---------- ARM EABI Linux syscall numbers ---------- */
 #define __NR_exit        1
@@ -256,7 +257,8 @@ static int bridge_rpc(uint32_t cmd, const char *path, uint32_t arg0, uint32_t ar
         if (g_ctrl->ack_seq == seq_n) return g_ctrl->status;
         sc0(__NR_sched_yield);
     }
-    for (uint32_t wait_ms = 0u; wait_ms < 5000u; ++wait_ms) {
+    uint32_t max_wait = (cmd == S1_BR_CMD_UI_SET) ? 30000u : 5000u;
+    for (uint32_t wait_ms = 0u; wait_ms < max_wait; ++wait_ms) {
         __asm__ volatile("dmb sy" ::: "memory");
         if (g_ctrl->ack_seq == seq_n) return g_ctrl->status;
         sleep_ms(1u);
@@ -442,8 +444,9 @@ static int send_all(int fd, const void *buf, uint32_t len) {
     return 0;
 }
 
-static void send_http_resp(int fd, const char *status_line, const char *ctype, const void *body, uint32_t body_len) {
-    char hdr[512];
+static void send_http_resp_ex(int fd, const char *status_line, const char *ctype,
+                              const char *extra_hdr, const void *body, uint32_t body_len) {
+    char hdr[640];
     StrBuf b = { hdr, 0u, sizeof(hdr) };
     sb_puts(&b, "HTTP/1.1 "); sb_puts(&b, status_line); sb_puts(&b, "\r\n");
     sb_puts(&b, "Content-Type: "); sb_puts(&b, ctype); sb_puts(&b, "\r\n");
@@ -451,172 +454,271 @@ static void send_http_resp(int fd, const char *status_line, const char *ctype, c
     sb_puts(&b, "Access-Control-Allow-Origin: *\r\n");
     sb_puts(&b, "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n");
     sb_puts(&b, "Access-Control-Allow-Headers: Content-Type, Range\r\n");
-    sb_puts(&b, "Cache-Control: no-cache\r\n");
+    if (extra_hdr && extra_hdr[0]) sb_puts(&b, extra_hdr);
+    else sb_puts(&b, "Cache-Control: no-cache\r\n");
     sb_puts(&b, "Connection: close\r\n\r\n");
     send_all(fd, hdr, b.len);
     if (body && body_len > 0u) send_all(fd, body, body_len);
 }
 
-/* ---------- Built-in Offline 4-Tab Mobile Companion Web UI ---------- */
-static const char k_index_html[] =
-"<!doctype html><html><head><meta charset=utf-8>"
-"<meta name=viewport content='width=device-width,initial-scale=1,maximum-scale=1'>"
-"<title>Lutista+ Remote</title><style>"
-"*{box-sizing:border-box}body{margin:0;padding:12px 12px 72px;font-family:-apple-system,sans-serif;background:#0e0f12;color:#eee}"
-"h1{font-size:17px;margin:0 0 10px;color:#f5b041;display:flex;justify-content:space-between;align-items:center}"
-".card{background:#191b20;border:1px solid #262932;border-radius:12px;padding:12px;margin-bottom:10px}"
-".row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}"
-".item{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:9px 0;border-bottom:1px solid #252830}"
-".item:last-child{border-bottom:none}"
-"button,select,input[type=text],input[type=password]{background:#262933;color:#fff;border:1px solid #3a3f4d;border-radius:8px;padding:7px 11px;font-size:14px}"
-"button.pri{background:#d48806;border-color:#d48806;color:#000;font-weight:700}"
-"button.del{background:#7f1d1d;border-color:#991b1b;color:#fff}"
-"button.sm{padding:5px 9px;font-size:12px}"
-".pills{display:flex;gap:6px;overflow-x:auto;padding-bottom:6px;margin-bottom:8px}"
-".pill{white-space:nowrap;padding:6px 12px;border-radius:16px;background:#23262f;color:#bbb;border:none;font-size:13px}"
-".pill.on{background:#f5b041;color:#000;font-weight:700}"
-".nav{position:fixed;left:0;right:0;bottom:0;height:58px;background:#14161b;border-top:1px solid #262932;display:flex}"
-".nav button{flex:1;background:none;border:none;color:#888;font-size:13px;border-radius:0}"
-".nav button.on{color:#f5b041;font-weight:700}"
-".sub{margin-left:10px;padding-left:10px;border-left:2px solid #333}"
-".muted{color:#8e94a4;font-size:12px}.dir{color:#f5b041;font-weight:600;cursor:pointer}"
-"input[type=range]{flex:1;accent-color:#f5b041}"
-"pre{background:#000;color:#8f8;padding:8px;border-radius:8px;overflow:auto;max-height:260px;font-size:11px;white-space:pre-wrap}"
-".modal{position:fixed;inset:0;background:rgba(0,0,0,.88);display:none;flex-direction:column;align-items:center;justify-content:center;padding:12px;z-index:9}"
-".modal img,.modal video{max-width:100%;max-height:78vh;border-radius:8px}"
-".bar{width:100%;height:6px;background:#262933;border-radius:3px;overflow:hidden;display:none;margin-top:6px}"
-".bar div{height:100%;background:#f5b041;width:0}"
-"</style></head><body>"
-"<h1><span>Lumix S1 · Lutista+</span><button class='pri sm' onclick=kvFlush()>保存配置</button></h1>"
-"<div id=tab0></div><div id=tab1 style=display:none></div>"
-"<div id=tab2 style=display:none></div><div id=tab3 style=display:none></div>"
-"<div class=nav>"
-"<button id=n0 class=on onclick=swTab(0)>控制</button>"
-"<button id=n1 onclick=swTab(1)>LUT</button>"
-"<button id=n2 onclick=swTab(2)>文件</button>"
-"<button id=n3 onclick=swTab(3)>系统</button>"
-"</div>"
-"<div id=mod class=modal onclick='this.style.display=\"none\";this.innerHTML=\"\"'></div>"
-"<script>"
-"let CUR_TAB=0,PLUG_IDX=0,TREE=[],CWD='A:\\\\',DRV='A';"
-"function swTab(n){CUR_TAB=n;for(let i=0;i<4;i++){document.getElementById('tab'+i).style.display=i==n?'':'none';document.getElementById('n'+i).className=i==n?'on':'';}"
-"if(n==0)loadTree();if(n==1)loadLuts();if(n==2)ls();if(n==3)loadSys();}"
-"async function kvFlush(){let r=await fetch('/api/kv/flush',{method:'POST'});alert(r.ok?'配置已写入卡':'保存失败');}"
-"function fmtSz(b){return b>1048576?(b/1048576).toFixed(1)+' MB':b>1024?(b/1024).toFixed(1)+' KB':b+' B';}"
-"function to83(name,used){let p=name.lastIndexOf('.');let ext=(p>0?name.slice(p+1):'').toUpperCase().replace(/[^A-Z0-9]/g,'').slice(0,3);"
-"let base=(p>0?name.slice(0,p):name).toUpperCase().replace(/[^A-Z0-9_]/g,'').slice(0,8);"
-"if(base.length<1)base='FILE';let cand=ext?base+'.'+ext:base;let n=1;"
-"while(used.has(cand)){let s=String(n++);cand=base.slice(0,8-s.length)+s+(ext?'.'+ext:'');}return cand;}"
-/* --- Tab 0: Controls --- */
-"async function loadTree(){let r=await fetch('/api/ui/tree');TREE=await r.json();renderCtrl();}"
-"async function uiSet(pidx,path,v){await fetch(`/api/ui/set?p=${pidx}&path=${encodeURIComponent(path)}&v=${v}`,{method:'POST'});setTimeout(loadTree,120);}"
-"function renderItems(el,pidx,items){items.forEach(it=>{"
-"if(it.t==4){let d=document.createElement('div');d.className='card';d.innerHTML=`<div class=row><b>${it.l}</b><span class=muted>${it.sum||''}</span></div>`;"
-"let s=document.createElement('div');s.className='sub';renderItems(s,pidx,it.items||[]);d.append(s);el.append(d);return;}"
-"let r=document.createElement('div');r.className='item';"
-"let lb=document.createElement('span');lb.textContent=it.l;r.append(lb);"
-"if(it.t==0){let b=document.createElement('button');b.className=it.v?'pri sm':'sm';b.textContent=it.v?'开启':'关闭';b.onclick=()=>uiSet(pidx,it.p,it.v?0:1);r.append(b);}"
-"else if(it.t==1||it.t==6){let s=document.createElement('select');(it.opts||[]).forEach((o,i)=>{let op=document.createElement('option');op.value=i;op.textContent=o;if(i==it.v)op.selected=true;s.append(op);});"
-"s.onchange=()=>uiSet(pidx,it.p,s.value);r.append(s);}"
-"else if(it.t==2){let w=document.createElement('div');w.style.cssText='display:flex;align-items:center;gap:6px;width:52%';"
-"let sl=document.createElement('input');sl.type='range';sl.min=it.min;sl.max=it.max;sl.step=it.step||1;sl.value=it.v;"
-"let vl=document.createElement('span');vl.className='muted';vl.textContent=it.v+(it.u||'');"
-"sl.oninput=()=>vl.textContent=sl.value+(it.u||'');sl.onchange=()=>uiSet(pidx,it.p,sl.value);w.append(sl,vl);r.append(w);}"
-"else if(it.t==3){let b=document.createElement('button');b.className='sm';b.textContent=it.btn||'执行';b.onclick=()=>uiSet(pidx,it.p,0);r.append(b);}"
-"else if(it.t==5){let s=document.createElement('span');s.className='muted';s.textContent=it.txt||'';r.append(s);}"
-"el.append(r);});}"
-"function renderCtrl(){let el=document.getElementById('tab0');el.innerHTML='';"
-"if(!Array.isArray(TREE)||!TREE.length){el.innerHTML='<div class=card>等待插件树...</div>';return;}"
-"let ps=document.createElement('div');ps.className='pills';"
-"TREE.forEach((p,i)=>{let b=document.createElement('button');b.className='pill'+(i==PLUG_IDX?' on':'');b.textContent=p.title;b.onclick=()=>{PLUG_IDX=i;renderCtrl();};ps.append(b);});"
-"el.append(ps);let c=document.createElement('div');c.className='card';renderItems(c,TREE[PLUG_IDX].idx,TREE[PLUG_IDX].items||[]);el.append(c);}"
-/* --- Tab 1: LUT Manager (Auto 8.3 + LIST.TXT) --- */
-"async function loadLuts(){let el=document.getElementById('tab1');"
-"el.innerHTML=`<div class=card><div class=row><b>上传 .cube / .s1l (自动 8.3 命名 + 更新 LIST.TXT)</b></div>"
-"<div class=row><input type=file id=lf multiple accept='.cube,.s1l,.cub' style='flex:1'><button class=pri onclick=upLuts()>上传</button></div>"
-"<div class=bar id=lbar><div></div></div></div><div class=card id=llist>加载中...</div>`;"
-"let txt='';try{let r=await fetch(`/api/file?path=${encodeURIComponent(DRV+':\\\\LUT\\\\LIST.TXT')}`);if(r.ok)txt=await r.text();}catch(e){}"
-"let lines=txt.split(/\\r?\\n/).map(s=>s.trim()).filter(s=>s&&!s.startsWith('#'));"
-"let box=document.getElementById('llist');box.innerHTML='<div class=row><b>LIST.TXT 列表 ('+lines.length+')</b></div>';"
-"lines.forEach((ln,i)=>{let d=document.createElement('div');d.className='item';"
-"d.innerHTML=`<span>${ln}</span>`;let rm=document.createElement('button');rm.className='del sm';rm.textContent='删除';"
-"rm.onclick=async()=>{let fn=ln.split('|')[0].trim();await fetch(`/api/file?path=${encodeURIComponent(DRV+':\\\\LUT\\\\'+fn)}`,{method:'DELETE'});"
-"lines.splice(i,1);await fetch(`/api/file?path=${encodeURIComponent(DRV+':\\\\LUT\\\\LIST.TXT')}`,{method:'POST',body:lines.join('\\r\\n')+'\\r\\n'});loadLuts();};"
-"d.append(rm);box.append(d);});}"
-"async function upLuts(){let inp=document.getElementById('lf');if(!inp.files.length)return;"
-"await fetch(`/api/mkdir?path=${encodeURIComponent(DRV+':\\\\LUT')}`,{method:'POST'});"
-"let txt='';try{let r=await fetch(`/api/file?path=${encodeURIComponent(DRV+':\\\\LUT\\\\LIST.TXT')}`);if(r.ok)txt=await r.text();}catch(e){}"
-"let lines=txt.split(/\\r?\\n/).map(s=>s.trim()).filter(s=>s&&!s.startsWith('#'));"
-"let used=new Set(lines.map(l=>l.split('|')[0].trim().toUpperCase()));"
-"let bar=document.getElementById('lbar');bar.style.display='block';"
-"for(let i=0;i<inp.files.length;i++){let f=inp.files[i];let n83=to83(f.name,used);used.add(n83);"
-"bar.firstChild.style.width=((i+1)*100/inp.files.length)+'%';"
-"let r=await fetch(`/api/file?path=${encodeURIComponent(DRV+':\\\\LUT\\\\'+n83)}`,{method:'POST',body:f});"
-"if(r.ok)lines.push(n83);}"
-"await fetch(`/api/file?path=${encodeURIComponent(DRV+':\\\\LUT\\\\LIST.TXT')}`,{method:'POST',body:lines.join('\\r\\n')+'\\r\\n'});"
-"bar.style.display='none';alert('LUT 上传并写入 LIST.TXT 完成！请在相机 LUT 页点击重新扫描或直接切换');loadLuts();}"
-/* --- Tab 2: Files --- */
-"function go(p){CWD=p;ls();}"
-"function up(){let p=CWD.replace(/\\\\+$/,'');let i=p.lastIndexOf('\\\\');CWD=(i>1)?p.slice(0,i+1):p.slice(0,2)+'\\\\';ls();}"
-"function prev(fp,isVid){let m=document.getElementById('mod');let u='/api/file?path='+encodeURIComponent(fp);"
-"m.innerHTML=isVid?`<video src='${u}' controls autoplay playsinline onclick='event.stopPropagation()'></video>`:`<img src='${u}'>`;"
-"m.style.display='flex';}"
-"async function ls(){let el=document.getElementById('tab2');"
-"el.innerHTML=`<div class=card><div class=row>"
-"<button class=sm onclick=\"go('A:\\\\')\">CFexpress A:</button>"
-"<button class=sm onclick=\"go('B:\\\\')\">SD B:</button>"
-"<button class=sm onclick=\"go('A:\\\\DCIM')\">A:\\DCIM</button>"
-"<button class=sm onclick=\"go('B:\\\\DCIM')\">B:\\DCIM</button>"
-"<button class=sm onclick=up()>上级</button><button class=sm onclick=ls()>刷新</button></div>"
-"<div class=row><b id=cwd>${CWD}</b></div>"
-"<div class=row><input type=file id=ff style='flex:1'><button class='pri sm' onclick=upFile()>上传</button></div>"
-"</div><div class=card id=flist>加载中...</div>`;"
-"let box=document.getElementById('flist');"
-"try{let r=await fetch('/api/ls?path='+encodeURIComponent(CWD));let arr=await r.json();"
-"if(!Array.isArray(arr)){box.textContent=JSON.stringify(arr);return;}"
-"box.innerHTML='';arr.forEach(x=>{let d=document.createElement('div');d.className='item';"
-"let fp=CWD.endsWith('\\\\')?CWD+x.name:CWD+'\\\\'+x.name;"
-"let n=document.createElement('span');n.className=x.dir?'dir':'';n.style.wordBreak='break-all';n.textContent=(x.dir?'📁 ':'')+x.name;"
-"if(x.dir)n.onclick=()=>go(fp);let right=document.createElement('div');right.style.cssText='display:flex;gap:5px;align-items:center';"
-"if(!x.dir){let s=document.createElement('span');s.className='muted';s.textContent=fmtSz(x.size);right.append(s);"
-"let lo=x.name.toLowerCase();"
-"if(lo.endsWith('.jpg')||lo.endsWith('.jpeg')){let pv=document.createElement('button');pv.className='sm';pv.textContent='看图';pv.onclick=()=>prev(fp,0);right.append(pv);}"
-"if(lo.endsWith('.mov')||lo.endsWith('.mp4')){let pv=document.createElement('button');pv.className='sm';pv.textContent='播放';pv.onclick=()=>prev(fp,1);right.append(pv);}"
-"let dl=document.createElement('button');dl.className='pri sm';dl.textContent='下载';dl.onclick=()=>location.href='/api/file?dl=1&path='+encodeURIComponent(fp);"
-"let rm=document.createElement('button');rm.className='del sm';rm.textContent='删';rm.onclick=async()=>{if(!confirm('删除 '+x.name+'?'))return;await fetch('/api/file?path='+encodeURIComponent(fp),{method:'DELETE'});ls();};"
-"right.append(dl,rm);}d.append(n,right);box.append(d);});}catch(e){box.textContent='Error: '+e;}}"
-"async function upFile(){let inp=document.getElementById('ff');if(!inp.files.length)return;let f=inp.files[0];"
-"let nm=to83(f.name,new Set());if(nm!==f.name.toUpperCase()){let c=prompt('exFAT/FAT32 需 8.3 短文件名，确认保存为：',nm);if(!c)return;nm=c;}"
-"let fp=CWD.endsWith('\\\\')?CWD+nm:CWD+'\\\\'+nm;"
-"let r=await fetch('/api/file?path='+encodeURIComponent(fp),{method:'POST',body:f});alert(await r.text());ls();}"
-/* --- Tab 3: System & Wi-Fi --- */
-"async function loadSys(){let r=await fetch('/api/wifi/config');let w=await r.json();let s=await (await fetch('/api/status')).json();"
-"DRV=s.drive||'A';let el=document.getElementById('tab3');"
-"el.innerHTML=`<div class=card><b>运行状态</b><div class=muted style='margin-top:6px'>IP: ${w.ip||'-'}:8080 | 模式: ${w.wifi_state==3?'外部 5G/STA':w.wifi_state==2?'相机 AP':'关闭'} | 缓冲: ${s.fast_kb||256}KB ${s.fast_ram?'Normal-NC':'Fallback'} | PID: ${s.linux_pid}</div>"
-"<div class=row style='margin-top:8px'><button class=sm onclick=runBench()>测纯 Wi-Fi 速率 (16MB)</button><span id=bres class=muted></span></div></div>"
-"<div class=card><b>相机热点 (AP 模式)</b>"
-"<div class=row style='margin-top:8px'><input id=as type=text value='${w.ap_ssid}' placeholder='AP SSID' style='flex:1'><input id=ap type=text value='${w.ap_pass}' placeholder='密码(>=8位)' style='flex:1'></div>"
-"<b>外部热点 (支持 5G Wi-Fi / 手机热点)</b>"
-"<div class=row style='margin-top:8px'><input id=ss type=text value='${w.sta_ssid}' placeholder='手机热点名' style='flex:1'><input id=sp type=password value='${w.sta_pass}' placeholder='密码' style='flex:1'></div>"
-"<div class=row><button class=pri onclick=saveWifi()>保存 Wi-Fi 配置</button>"
-"<button onclick=\"wifiAct('sta')\">切到 5G 外部热点</button>"
-"<button onclick=\"wifiAct('ap')\">切到相机热点</button>"
-"<button class=del onclick=\"wifiAct('stop')\">关闭 Wi-Fi</button></div></div>"
-"<div class=card><div class=row><b>Linux dmesg</b><button class=sm onclick=loadLog()>刷新</button></div><pre id=dlog>(点击刷新)</pre></div>`;}"
-"async function saveWifi(){let q=`ap_ssid=${encodeURIComponent(as.value)}&ap_pass=${encodeURIComponent(ap.value)}&sta_ssid=${encodeURIComponent(ss.value)}&sta_pass=${encodeURIComponent(sp.value)}`;"
-"let r=await fetch('/api/wifi/config?'+q,{method:'POST'});alert(r.ok?'Wi-Fi 配置已保存到相机！':'保存失败');}"
-"async function wifiAct(m){await fetch('/api/wifi/action?mode='+m,{method:'POST'});alert('已下发切换指令，请查看相机屏幕新 IP');}"
-"async function runBench(){let el=document.getElementById('bres');el.textContent='测速中...';let t0=performance.now();"
-"let r=await fetch('/api/bench');let b=await r.arrayBuffer();let dt=(performance.now()-t0)/1000;"
-"el.textContent=(b.byteLength/1048576/dt).toFixed(2)+' MB/s ('+dt.toFixed(2)+'s)';}"
-"async function loadLog(){let r=await fetch('/api/dmesg');document.getElementById('dlog').textContent=await r.text();}"
-"fetch('/api/status').then(r=>r.json()).then(s=>{if(s.drive)DRV=s.drive;CWD=DRV+':\\\\';});loadTree();"
-"</script></body></html>";
+static void send_http_resp(int fd, const char *status_line, const char *ctype, const void *body, uint32_t body_len) {
+    send_http_resp_ex(fd, status_line, ctype, 0, body, body_len);
+}
 
-/* ---------- Request & 512 KiB streaming buffers ---------- */
+/* ---------- PWA Manifest, Service Worker & Transparent 3-Bar Brand Icon ---------- */
+static const char k_icon_svg[] =
+"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">"
+"<rect x=\"8\" y=\"8\" width=\"12\" height=\"48\" rx=\"3\" fill=\"#FF4D4F\"/>"
+"<rect x=\"26\" y=\"8\" width=\"12\" height=\"48\" rx=\"3\" fill=\"#2DD4BF\"/>"
+"<rect x=\"44\" y=\"8\" width=\"12\" height=\"48\" rx=\"3\" fill=\"#3B82F6\"/>"
+"</svg>";
+
+static const char k_manifest_json[] =
+"{\"id\":\"/\",\"name\":\"Lutista+ DC-S1 Remote\",\"short_name\":\"Lutista+\","
+"\"description\":\"Lumix DC-S1 Wireless Control & Gallery\","
+"\"start_url\":\"/\",\"scope\":\"/\",\"display\":\"standalone\",\"orientation\":\"any\","
+"\"background_color\":\"#0B0D11\",\"theme_color\":\"#0B0D11\","
+"\"icons\":["
+"{\"src\":\"/icon-192.png?v=2\",\"sizes\":\"192x192\",\"type\":\"image/png\",\"purpose\":\"any\"},"
+"{\"src\":\"/icon-512.png?v=2\",\"sizes\":\"512x512\",\"type\":\"image/png\",\"purpose\":\"any\"}"
+"]}";
+
+static const char k_sw_js[] =
+"self.addEventListener('install',e=>{self.skipWaiting();});\n"
+"self.addEventListener('activate',e=>{e.waitUntil(self.clients.claim());});\n"
+"self.addEventListener('fetch',e=>{if(e.request.method==='GET')e.respondWith(fetch(e.request));});\n";
+
+/* ---------- Request, ZIP & 512 KiB streaming buffers ---------- */
 static char    s_req_buf[8192];
 static uint8_t s_io_buf[S1_FAST_BUF_MAX_SIZE]; /* 512 KiB streaming chunk */
 static char    s_kmsg_buf[16384];
+
+#define S1_ZIP_MAX_FILES 128u
+typedef struct ZipEntry {
+    uint32_t lfh_off;
+    uint32_t crc;
+    uint32_t size;
+    uint16_t nlen;
+    char     name[48];
+    char     path[96];
+} ZipEntry;
+static char     s_zip_body[16384];
+static ZipEntry s_zip_cd[S1_ZIP_MAX_FILES];
+static uint32_t s_crc_tab[256];
+static int      s_crc_ready = 0;
+
+static void crc32_init_once(void) {
+    if (s_crc_ready) return;
+    for (uint32_t i = 0u; i < 256u; ++i) {
+        uint32_t c = i;
+        for (uint32_t b = 0u; b < 8u; ++b) c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
+        s_crc_tab[i] = c;
+    }
+    s_crc_ready = 1;
+}
+static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len) {
+    for (uint32_t i = 0u; i < len; ++i) crc = s_crc_tab[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
+    return crc;
+}
+static void wr_u16_le(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu); p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+static void wr_u32_le(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);         p[1] = (uint8_t)((v >> 8) & 0xFFu);
+    p[2] = (uint8_t)((v >> 16) & 0xFFu); p[3] = (uint8_t)((v >> 24) & 0xFFu);
+}
+static int send_chunk(int fd, const void *buf, uint32_t len) {
+    if (len == 0u) return send_all(fd, "0\r\n\r\n", 5u);
+    static const char k_hex[] = "0123456789abcdef";
+    char hdr[16];
+    uint32_t n = 0u, v = len;
+    char rev[10];
+    while (v > 0u) { rev[n++] = k_hex[v & 0xFu]; v >>= 4; }
+    uint32_t h = 0u;
+    while (n > 0u) hdr[h++] = rev[--n];
+    hdr[h++] = '\r'; hdr[h++] = '\n';
+    if (send_all(fd, hdr, h) != 0) return -1;
+    if (send_all(fd, buf, len) != 0) return -1;
+    return send_all(fd, "\r\n", 2u);
+}
+
+static void handle_zip_post(int cfd, uint32_t hdr_len, uint32_t hdr_end, uint32_t content_len) {
+    uint32_t already = (hdr_len > hdr_end) ? (hdr_len - hdr_end) : 0u;
+    uint32_t want = content_len;
+    if (want == 0u) want = already;
+    if (want >= sizeof(s_zip_body)) want = (uint32_t)sizeof(s_zip_body) - 1u;
+
+    uint32_t blen = 0u;
+    if (already > 0u) {
+        uint32_t take = (already > want) ? want : already;
+        for (uint32_t k = 0u; k < take; ++k) s_zip_body[blen++] = s_req_buf[hdr_end + k];
+    }
+    while (blen < want) {
+        long n = sc4(__NR_recv, cfd, (long)(s_zip_body + blen), (long)(want - blen), 0);
+        if (n <= 0) break;
+        blen += (uint32_t)n;
+    }
+    s_zip_body[blen] = '\0';
+
+    /* Accept form body "paths=..." (URL-encoded) or raw newline-separated paths */
+    const char *src = s_zip_body;
+    uint32_t src_len = blen;
+    if (sstarts(src, "paths=")) { src += 6; src_len -= 6u; }
+    /* Decode in-place into s_kmsg_buf (16 KiB) */
+    url_decode(s_kmsg_buf, sizeof(s_kmsg_buf), src, src_len);
+
+    uint32_t req_cnt = 0u;
+    const char *p = s_kmsg_buf;
+    while (*p && req_cnt < S1_ZIP_MAX_FILES) {
+        while (*p == '\r' || *p == '\n' || *p == ' ' || *p == '\t') p++;
+        if (!*p) break;
+        uint32_t len = 0u;
+        char *dst = s_zip_cd[req_cnt].path;
+        while (*p && *p != '\r' && *p != '\n') {
+            if (len + 1u < sizeof(s_zip_cd[req_cnt].path)) dst[len++] = *p;
+            p++;
+        }
+        dst[len] = '\0';
+        if (len >= 3u) req_cnt++;
+    }
+    if (req_cnt == 0u) {
+        send_http_resp(cfd, "400 Bad Request", "text/plain", "no files selected", 17u);
+        return;
+    }
+
+    crc32_init_once();
+    static const char k_zhdr[] =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/zip\r\n"
+        "Content-Disposition: attachment; filename=\"LUTISTA_BATCH.zip\"\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n";
+    if (send_all(cfd, k_zhdr, sizeof(k_zhdr) - 1u) != 0) return;
+
+    uint32_t max_blk = (g_data_cap <= sizeof(s_io_buf)) ? g_data_cap : (uint32_t)sizeof(s_io_buf);
+    uint32_t zip_off = 0u, cd_cnt = 0u;
+    int net_err = 0;
+
+    for (uint32_t idx = 0u; idx < req_cnt && !net_err; ++idx) {
+        const char *fp = s_zip_cd[idx].path;
+        int rc = bridge_rpc(S1_BR_CMD_READ_FILE, fp, 0u, max_blk, 0u);
+        if (rc != S1_BR_OK) continue;
+        uint32_t total = g_ctrl->arg1;
+        uint32_t got   = g_ctrl->data_len;
+        if (got > max_blk) got = max_blk;
+        if (got > total)   got = total;
+
+        /* Stay safely under 32-bit ZIP 4 GiB offset ceiling */
+        if ((uint64_t)zip_off + 128ull + (uint64_t)total >= 0xF8000000ull) break;
+
+        /* Extract basename */
+        const char *base = fp;
+        for (const char *q = fp; *q; ++q) if (*q == '\\' || *q == '/') base = q + 1;
+        uint16_t nlen = 0u;
+        ZipEntry *ent = &s_zip_cd[cd_cnt];
+        while (base[nlen] && nlen + 1u < sizeof(ent->name)) { ent->name[nlen] = base[nlen]; nlen++; }
+        ent->name[nlen] = '\0';
+        ent->nlen    = nlen;
+        ent->lfh_off = zip_off;
+
+        /* 1. Local File Header (30 + nlen bytes, STORE method=0, bit 3 Data Descriptor) */
+        uint8_t lfh[80];
+        wr_u32_le(lfh + 0,  0x04034B50u);
+        wr_u16_le(lfh + 4,  20u);
+        wr_u16_le(lfh + 6,  0x0008u);
+        wr_u16_le(lfh + 8,  0u);
+        wr_u16_le(lfh + 10, 0x0000u);
+        wr_u16_le(lfh + 12, 0x5A21u);
+        wr_u32_le(lfh + 14, 0u);
+        wr_u32_le(lfh + 18, 0u);
+        wr_u32_le(lfh + 22, 0u);
+        wr_u16_le(lfh + 26, nlen);
+        wr_u16_le(lfh + 28, 0u);
+        for (uint16_t k = 0u; k < nlen; ++k) lfh[30u + k] = (uint8_t)ent->name[k];
+        if (send_chunk(cfd, lfh, 30u + nlen) != 0) { net_err = 1; break; }
+        zip_off += 30u + nlen;
+
+        /* 2. Stream file data in 512 KiB chunks while computing IEEE CRC-32 */
+        uint32_t crc = 0xFFFFFFFFu, sent = 0u;
+        if (got > 0u) {
+            burst_copy_fast(s_io_buf, (const void *)g_data, got);
+            crc = crc32_update(crc, s_io_buf, got);
+            if (send_chunk(cfd, s_io_buf, got) != 0) { net_err = 1; break; }
+            sent = got;
+        }
+        while (sent < total) {
+            uint32_t req = total - sent;
+            if (req > max_blk) req = max_blk;
+            rc = bridge_rpc(S1_BR_CMD_READ_FILE, fp, sent, req, 0u);
+            if (rc != S1_BR_OK) { net_err = 1; break; }
+            got = g_ctrl->data_len;
+            if (got == 0u) { net_err = 1; break; }
+            if (got > req) got = req;
+            burst_copy_fast(s_io_buf, (const void *)g_data, got);
+            crc = crc32_update(crc, s_io_buf, got);
+            if (send_chunk(cfd, s_io_buf, got) != 0) { net_err = 1; break; }
+            sent += got;
+        }
+        if (net_err) break;
+        crc ^= 0xFFFFFFFFu;
+        ent->crc  = crc;
+        ent->size = sent;
+        zip_off  += sent;
+
+        /* 3. 16-byte Data Descriptor */
+        uint8_t dd[16];
+        wr_u32_le(dd + 0,  0x08074B50u);
+        wr_u32_le(dd + 4,  crc);
+        wr_u32_le(dd + 8,  sent);
+        wr_u32_le(dd + 12, sent);
+        if (send_chunk(cfd, dd, 16u) != 0) { net_err = 1; break; }
+        zip_off += 16u;
+        cd_cnt++;
+    }
+    if (net_err) return;
+
+    /* 4. Central Directory Records */
+    uint32_t cd_off = zip_off, cd_size = 0u;
+    for (uint32_t k = 0u; k < cd_cnt; ++k) {
+        const ZipEntry *ent = &s_zip_cd[k];
+        uint8_t cd[96];
+        wr_u32_le(cd + 0,  0x02014B50u);
+        wr_u16_le(cd + 4,  20u);
+        wr_u16_le(cd + 6,  20u);
+        wr_u16_le(cd + 8,  0x0008u);
+        wr_u16_le(cd + 10, 0u);
+        wr_u16_le(cd + 12, 0x0000u);
+        wr_u16_le(cd + 14, 0x5A21u);
+        wr_u32_le(cd + 16, ent->crc);
+        wr_u32_le(cd + 20, ent->size);
+        wr_u32_le(cd + 24, ent->size);
+        wr_u16_le(cd + 28, ent->nlen);
+        wr_u16_le(cd + 30, 0u);
+        wr_u16_le(cd + 32, 0u);
+        wr_u16_le(cd + 34, 0u);
+        wr_u16_le(cd + 36, 0u);
+        wr_u32_le(cd + 38, 0u);
+        wr_u32_le(cd + 42, ent->lfh_off);
+        for (uint16_t j = 0u; j < ent->nlen; ++j) cd[46u + j] = (uint8_t)ent->name[j];
+        if (send_chunk(cfd, cd, 46u + ent->nlen) != 0) return;
+        cd_size += 46u + ent->nlen;
+    }
+
+    /* 5. End of Central Directory (22 bytes) + terminal 0-length chunk */
+    uint8_t eocd[22];
+    wr_u32_le(eocd + 0,  0x06054B50u);
+    wr_u16_le(eocd + 4,  0u);
+    wr_u16_le(eocd + 6,  0u);
+    wr_u16_le(eocd + 8,  (uint16_t)cd_cnt);
+    wr_u16_le(eocd + 10, (uint16_t)cd_cnt);
+    wr_u32_le(eocd + 12, cd_size);
+    wr_u32_le(eocd + 16, cd_off);
+    wr_u16_le(eocd + 20, 0u);
+    if (send_chunk(cfd, eocd, 22u) != 0) return;
+    (void)send_chunk(cfd, 0, 0u);
+}
 
 static int extract_query_param(const char *query, const char *key, char *out, uint32_t cap) {
     uint32_t klen = slen(key);
@@ -641,6 +743,65 @@ static const char *mime_for_path(const char *path) {
     if (sends_ci(path, ".mp4")) return "video/mp4";
     if (sends_ci(path, ".txt") || sends_ci(path, ".lst") || sends_ci(path, ".cube")) return "text/plain; charset=utf-8";
     return "application/octet-stream";
+}
+
+/* Walk JPEG markers from `soi` (`FF D8`), skipping APPn/DQT/DHT/SOF segment lengths
+ * cleanly so nested EXIF thumbnails inside APP1 never falsely trigger EOI.
+ * Returns byte offset immediately after the matching EOI (`FF D9`), or 0 if incomplete. */
+static uint32_t find_jpeg_end(const uint8_t *buf, uint32_t len, uint32_t soi) {
+    if (soi + 4u > len || buf[soi] != 0xFFu || buf[soi + 1u] != 0xD8u) return 0u;
+    uint32_t q = soi + 2u;
+    int saw_sof = 0;
+    while (q + 2u <= len) {
+        if (buf[q] != 0xFFu) return 0u;
+        while (q < len && buf[q] == 0xFFu) q++;
+        if (q >= len) return 0u;
+        uint8_t mk = buf[q++];
+        if (mk == 0xD9u) return saw_sof ? q : 0u;
+        if (mk == 0x00u || mk == 0x01u || (mk >= 0xD0u && mk <= 0xD8u)) continue;
+        if (q + 2u > len) return 0u;
+        uint32_t seg = ((uint32_t)buf[q] << 8) | (uint32_t)buf[q + 1u];
+        if (seg < 2u || q + seg > len) return 0u;
+        if ((mk >= 0xC0u && mk <= 0xC3u) || (mk >= 0xC5u && mk <= 0xC7u) ||
+            (mk >= 0xC9u && mk <= 0xCBu)) saw_sof = 1;
+        q += seg;
+        if (mk == 0xDAu) {
+            /* Entropy-coded scan: look for FF D9, ignoring FF 00 stuffing & RST0..7 */
+            while (q + 1u < len) {
+                if (buf[q] == 0xFFu) {
+                    uint8_t n = buf[q + 1u];
+                    if (n == 0xD9u) return saw_sof ? (q + 2u) : 0u;
+                    if (n == 0x00u || (n >= 0xD0u && n <= 0xD7u) || n == 0xFFu) {
+                        q += (n == 0xFFu) ? 1u : 2u;
+                        continue;
+                    }
+                    break; /* another marker (e.g. progressive next scan) */
+                }
+                q++;
+            }
+        }
+    }
+    return 0u;
+}
+
+static int find_embedded_jpeg(const uint8_t *buf, uint32_t len, int prefer_largest,
+                              uint32_t *out_soi, uint32_t *out_eoi) {
+    uint32_t best_s = 0u, best_e = 0u, best_sz = 0u;
+    for (uint32_t p = 16u; p + 4u < len; ++p) {
+        if (buf[p] == 0xFFu && buf[p + 1u] == 0xD8u && buf[p + 2u] == 0xFFu) {
+            uint8_t m4 = buf[p + 3u];
+            if (m4 >= 0xC0u && m4 <= 0xFEu && m4 != 0xD9u) {
+                uint32_t e = find_jpeg_end(buf, len, p);
+                if (e > p + 512u) {
+                    uint32_t sz = e - p;
+                    if (!prefer_largest) { *out_soi = p; *out_eoi = e; return 1; }
+                    if (sz > best_sz) { best_s = p; best_e = e; best_sz = sz; }
+                }
+            }
+        }
+    }
+    if (best_sz > 512u) { *out_soi = best_s; *out_eoi = best_e; return 1; }
+    return 0;
 }
 
 static void handle_client(int cfd) {
@@ -704,9 +865,90 @@ static void handle_client(int cfd) {
 
     if (seq(method, "OPTIONS")) { send_http_resp(cfd, "204 No Content", "text/plain", 0, 0u); return; }
 
-    /* GET / */
+    /* GET / -> gzipped offline modern Web UI */
     if (seq(method, "GET") && seq(target, "/")) {
-        send_http_resp(cfd, "200 OK", "text/html; charset=utf-8", k_index_html, slen(k_index_html));
+        send_http_resp_ex(cfd, "200 OK", "text/html; charset=utf-8",
+                          "Content-Encoding: gzip\r\nCache-Control: no-cache\r\n",
+                          k_index_html_gz, (uint32_t)sizeof(k_index_html_gz));
+        return;
+    }
+
+    /* GET /manifest.webmanifest, /sw.js, /icon.svg, /icon-192.png, /icon-512.png (PWA install) */
+    if (seq(method, "GET") && seq(target, "/manifest.webmanifest")) {
+        send_http_resp_ex(cfd, "200 OK", "application/manifest+json",
+                          "Cache-Control: no-cache\r\n",
+                          k_manifest_json, (uint32_t)(sizeof(k_manifest_json) - 1u));
+        return;
+    }
+    if (seq(method, "GET") && seq(target, "/sw.js")) {
+        send_http_resp_ex(cfd, "200 OK", "application/javascript; charset=utf-8",
+                          "Service-Worker-Allowed: /\r\nCache-Control: no-cache\r\n",
+                          k_sw_js, (uint32_t)(sizeof(k_sw_js) - 1u));
+        return;
+    }
+    if (seq(method, "GET") && (seq(target, "/icon.svg") || seq(target, "/favicon.ico"))) {
+        send_http_resp_ex(cfd, "200 OK", "image/svg+xml",
+                          "Cache-Control: public, max-age=86400\r\n",
+                          k_icon_svg, (uint32_t)(sizeof(k_icon_svg) - 1u));
+        return;
+    }
+    if (seq(method, "GET") && seq(target, "/icon-192.png")) {
+        send_http_resp_ex(cfd, "200 OK", "image/png",
+                          "Cache-Control: public, max-age=86400\r\n",
+                          k_icon_192_png, (uint32_t)sizeof(k_icon_192_png));
+        return;
+    }
+    if (seq(method, "GET") && seq(target, "/icon-512.png")) {
+        send_http_resp_ex(cfd, "200 OK", "image/png",
+                          "Cache-Control: public, max-age=86400\r\n",
+                          k_icon_512_png, (uint32_t)sizeof(k_icon_512_png));
+        return;
+    }
+
+    /* GET /api/thumb?path=...[&hd=1] -> Fast embedded EXIF/RW2 JPEG thumbnail extractor */
+    if (seq(method, "GET") && seq(target, "/api/thumb")) {
+        char fpath[128], hd_s[8];
+        if (!extract_query_param(query, "path", fpath, sizeof(fpath)) || !fpath[0]) {
+            send_http_resp(cfd, "400 Bad Request", "text/plain", "missing path", 12u);
+            return;
+        }
+        int want_hd = extract_query_param(query, "hd", hd_s, sizeof(hd_s)) && hd_s[0] == '1';
+        int is_rw2  = sends_ci(fpath, ".rw2");
+        uint32_t max_cap = g_data_cap;
+        if (max_cap > sizeof(s_io_buf)) max_cap = sizeof(s_io_buf);
+
+        /* Pass 1: 128 KiB covers Lumix S1 50+ KiB MakerNote + EXIF thumbnail in one read;
+         * Pass 2: expand to full 512 KiB for both .JPG (large EXIF/MPF) and .RW2 (JpgFromRaw). */
+        uint32_t probe_len = (want_hd && is_rw2) ? max_cap : 131072u;
+        if (probe_len > max_cap) probe_len = max_cap;
+
+        uint32_t soi = 0u, eoi = 0u, got = 0u;
+        for (int pass = 0; pass < 2; ++pass) {
+            int rc = bridge_rpc(S1_BR_CMD_READ_FILE, fpath, 0u, probe_len, 0u);
+            if (rc != S1_BR_OK || g_ctrl->data_len < 64u) break;
+            got = g_ctrl->data_len;
+            if (got > sizeof(s_io_buf)) got = sizeof(s_io_buf);
+            burst_copy_fast(s_io_buf, (const void *)g_data, got);
+            if (find_embedded_jpeg(s_io_buf, got, want_hd, &soi, &eoi)) break;
+            if (probe_len >= max_cap || got < probe_len) break;
+            probe_len = max_cap;
+        }
+        if (eoi > soi + 512u) {
+            send_http_resp_ex(cfd, "200 OK", "image/jpeg",
+                              "Cache-Control: public, max-age=86400\r\n",
+                              s_io_buf + soi, eoi - soi);
+            return;
+        }
+        /* Small standalone JPG without EXIF thumb: serve directly if <= probe_len */
+        if ((sends_ci(fpath, ".jpg") || sends_ci(fpath, ".jpeg")) &&
+            got > 0u && g_ctrl->arg1 > 0u && g_ctrl->arg1 <= got &&
+            s_io_buf[0] == 0xFFu && s_io_buf[1] == 0xD8u) {
+            send_http_resp_ex(cfd, "200 OK", "image/jpeg",
+                              "Cache-Control: public, max-age=86400\r\n",
+                              s_io_buf, got);
+            return;
+        }
+        send_http_resp(cfd, "404 Not Found", "text/plain", "no thumb", 8u);
         return;
     }
 
@@ -769,8 +1011,38 @@ static void handle_client(int cfd) {
         }
         int32_t val = extract_query_param(query, "v", vs, sizeof(vs)) ? parse_i32(vs) : 0;
         int rc = bridge_rpc(S1_BR_CMD_UI_SET, ipath, parse_u32(ps), (uint32_t)val, 0u);
-        if (rc == S1_BR_OK) send_http_resp(cfd, "200 OK", "application/json", "{\"ok\":1}", 8u);
-        else send_http_resp(cfd, "400 Bad Request", "application/json", "{\"ok\":0}", 8u);
+        if (rc == S1_BR_OK) {
+            uint32_t dlen = g_ctrl->data_len;
+            if (dlen > 0u && dlen < sizeof(s_io_buf)) {
+                for (uint32_t k = 0u; k < dlen; ++k) s_io_buf[k] = g_data[k];
+                send_http_resp(cfd, "200 OK", "application/json; charset=utf-8", s_io_buf, dlen);
+            } else {
+                send_http_resp(cfd, "200 OK", "application/json", "{\"ok\":1}", 8u);
+            }
+        } else {
+            send_http_resp(cfd, "400 Bad Request", "application/json", "{\"ok\":0}", 8u);
+        }
+        return;
+    }
+
+    /* POST /api/ui/text?ok=1&text=... (submit remote text input dialog to RTOS) */
+    if (seq(method, "POST") && seq(target, "/api/ui/text")) {
+        char oks[8], txt[64];
+        int ok = extract_query_param(query, "ok", oks, sizeof(oks)) && oks[0] == '1';
+        txt[0] = '\0';
+        (void)extract_query_param(query, "text", txt, sizeof(txt));
+        int rc = bridge_rpc(S1_BR_CMD_UI_TEXT, txt, (uint32_t)ok, 0u, 0u);
+        if (rc == S1_BR_OK) {
+            uint32_t dlen = g_ctrl->data_len;
+            if (dlen > 0u && dlen < sizeof(s_io_buf)) {
+                for (uint32_t k = 0u; k < dlen; ++k) s_io_buf[k] = g_data[k];
+                send_http_resp(cfd, "200 OK", "application/json; charset=utf-8", s_io_buf, dlen);
+            } else {
+                send_http_resp(cfd, "200 OK", "application/json", "{\"ok\":1}", 8u);
+            }
+        } else {
+            send_http_resp(cfd, "400 Bad Request", "application/json", "{\"ok\":0}", 8u);
+        }
         return;
     }
 
@@ -954,6 +1226,12 @@ static void handle_client(int cfd) {
         } else {
             send_http_resp(cfd, "500 Internal Server Error", "text/plain", "upload failed (check 8.3 name)", 30u);
         }
+        return;
+    }
+
+    /* POST /api/zip -> Streaming zero-compression STORE-mode batch ZIP download */
+    if (seq(method, "POST") && seq(target, "/api/zip")) {
+        handle_zip_post(cfd, hdr_len, hdr_end, content_len);
         return;
     }
 

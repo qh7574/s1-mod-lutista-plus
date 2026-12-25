@@ -961,6 +961,23 @@ static void test_v24_virtual_shutter_and_lv_hud(void) {
     printf("[PASS] test_v24_virtual_shutter_and_lv_hud\n");
 }
 
+static char g_rtxt_step1[32], g_rtxt_step2[32];
+static void mock_rtxt_step2_cb(int ok, const char *txt, void *ctx) {
+    (void)ctx;
+    if (ok && txt) strncpy(g_rtxt_step2, txt, sizeof(g_rtxt_step2) - 1u);
+}
+static void mock_rtxt_step1_cb(int ok, const char *txt, void *ctx) {
+    (void)ctx;
+    if (ok && txt) {
+        strncpy(g_rtxt_step1, txt, sizeof(g_rtxt_step1) - 1u);
+        (void)s1_ui_open_text_input("步2阈值|Step2", "500", 8u, mock_rtxt_step2_cb, 0);
+    }
+}
+static int mock_rtxt_action(void *ctx) {
+    (void)ctx;
+    return s1_ui_open_text_input("重命名预设|Rename", "CINE1", 15u, mock_rtxt_step1_cb, 0);
+}
+
 static void test_v25_remote_ui_reflection(void) {
     s1_kv_init(0u);
     assert(s1_key_init() == 0);
@@ -968,6 +985,15 @@ static void test_v25_remote_ui_reflection(void) {
     g_lut_en = 1; g_lut_preset = 0; g_lut_str = 50;
     s1_ui_set_loading_owner(0, "LUT.S1P");
     assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+
+    static const S1UiItem rtxt_items[] = {
+        { .label = "重命名|Rename", .type = S1_UI_ACTION, .u.action = { .btn_text = "改名", .on_trigger = mock_rtxt_action } }
+    };
+    static const S1UiPluginDesc rtxt_desc = {
+        .tab_title = "RTXT", .main_items = rtxt_items, .main_count = 1u
+    };
+    s1_ui_set_loading_owner(1, "RTXT.S1P");
+    assert(s1_ui_register_plugin(&rtxt_desc) == 1);
 
     char jbuf[4096];
     uint32_t jlen = s1_ui_export_tree_json(jbuf, sizeof(jbuf));
@@ -980,6 +1006,18 @@ static void test_v25_remote_ui_reflection(void) {
     assert(s1_ui_remote_invoke(0u, "2", 95) == 0 && g_lut_str == 95);
     assert(s1_ui_remote_invoke(0u, "2", 999) == 0 && g_lut_str == 100);
     assert(s1_ui_remote_invoke(99u, "0", 1) < 0);
+
+    /* Remote 2-step chained text input works even while camera menu is CLOSED! */
+    g_rtxt_step1[0] = '\0'; g_rtxt_step2[0] = '\0';
+    assert(s1_ui_remote_invoke(1u, "0", 0) == 1);
+    assert(s1_ui_remote_text_query(jbuf, sizeof(jbuf)) > 10u);
+    assert(strstr(jbuf, "\"initial\":\"CINE1\"") != 0);
+    assert(s1_ui_remote_text_submit(1, "FILM_01") == 1);
+    assert(strcmp(g_rtxt_step1, "FILM_01") == 0);
+    assert(s1_ui_remote_text_query(jbuf, sizeof(jbuf)) > 10u);
+    assert(strstr(jbuf, "\"initial\":\"500\"") != 0);
+    assert(s1_ui_remote_text_submit(1, "620") == 0);
+    assert(strcmp(g_rtxt_step2, "620") == 0);
     printf("[PASS] test_v25_remote_ui_reflection\n");
 }
 
