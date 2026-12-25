@@ -965,13 +965,20 @@ static const S1UiItem G_REMOTE_ITEMS[5] = {
       .u.action = { "导出|LOG", act_export_dmesg, 0 } },
 };
 
+static const S1UiItem G_REMOTE_FLOAT[2] = {
+    { .type = S1_UI_TOGGLE, .label = "相机热点 (AP)|CAMERA AP",
+      .u.toggle = { &g_ap_on, on_ap_toggle } },
+    { .type = S1_UI_TOGGLE, .label = "外部 5G 热点|EXT 5G WIFI",
+      .u.toggle = { &g_sta_on, on_sta_toggle } },
+};
+
 static const S1UiPluginDesc G_REMOTE_DESC = {
     .tab_title        = "REMOTE",
     .main_items       = G_REMOTE_ITEMS,
     .main_count       = 5u,
-    .float_items      = 0,
-    .float_count      = 0u,
-    .default_hotkey   = S1_KEY_NONE,
+    .float_items      = G_REMOTE_FLOAT,
+    .float_count      = 2u,
+    .default_hotkey   = S1_UI_HOTKEY_EXPOSE,
     .default_float_en = 0u,
 };
 
