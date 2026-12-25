@@ -28,9 +28,12 @@
 #define K_ARM_IOREMAP           0xC0016188u
 #define K_ARM_IOUNMAP           0xC0016144u
 #define K_V7_COHERENT_RANGE     0xC00182E0u
+#define K_V7_DMA_FLUSH_RANGE    0xC0018408u
+#define K_ALLOC_PAGES_EXACT     0xC0084BE4u
 #define K_PRINTK                0xC037505Cu
 #define K_MSLEEP                0xC005BCD4u
 
+#define K_GFP_KERNEL            0x000000D0u
 #define K_O_WRONLY_CREAT_TRUNC  0x00000241 /* O_WRONLY|O_CREAT|O_TRUNC */
 #define K_MODE_0755             0x000001ED /* 0755 */
 #define K_UMH_WAIT_EXEC         1
@@ -53,6 +56,8 @@ typedef int   (*k_kernel_write_fn)(void *filp, const char *buf, uint32_t count, 
 typedef int   (*k_umh_fn)(const char *path, char **argv, char **envp, int wait);
 typedef int   (*k_printk_fn)(const char *fmt, ...);
 typedef void  (*k_msleep_fn)(unsigned int msecs);
+typedef void *(*k_alloc_exact_fn)(uint32_t size, uint32_t gfp);
+typedef void  (*k_dma_flush_fn)(uint32_t start, uint32_t end);
 
 static void s1_kworker(k_work_struct *w);
 
@@ -89,6 +94,25 @@ static void s1_kworker(k_work_struct *w) {
     hdr->kworker_hits++;
     hdr->launch_state = 1u;
 
+    /* Allocate one persistent 512 KiB (or 256 KiB fallback) Normal RAM buffer inside
+     * 0x82000000..0x83FFFFFF so /dev/mem O_SYNC maps it as Normal-Non-Cacheable (AttrIndx=1)
+     * instead of Strongly-Ordered Device memory (AttrIndx=0) -> 10x faster streaming! */
+    if (hdr->fast_buf_pa == 0u) {
+        k_alloc_exact_fn fn_alloc = (k_alloc_exact_fn)K_ALLOC_PAGES_EXACT;
+        uint32_t fsz = S1_FAST_BUF_MAX_SIZE;
+        void *fva = fn_alloc(fsz, K_GFP_KERNEL);
+        if (!fva) {
+            fsz = S1_BRIDGE_DATA_SIZE;
+            fva = fn_alloc(fsz, K_GFP_KERNEL);
+        }
+        if (fva && (uintptr_t)fva >= 0xC0000000u && (uintptr_t)fva + fsz <= 0xC2000000u) {
+            ((k_dma_flush_fn)K_V7_DMA_FLUSH_RANGE)((uint32_t)(uintptr_t)fva, (uint32_t)(uintptr_t)fva + fsz);
+            hdr->fast_buf_pa   = (uint32_t)(uintptr_t)fva - 0xC0000000u + 0x82000000u;
+            hdr->fast_buf_size = fsz;
+            fn_printk("[s1_web] fast_buf pa=0x%x sz=%u\n", hdr->fast_buf_pa, fsz);
+        }
+    }
+
     uint32_t magic = hdr->magic;
     uint32_t sz    = hdr->elf_size;
     if (magic != S1_ELF_STAGE_MAGIC || sz == 0u || sz > S1_ELF_STAGE_MAX_SIZE) {
@@ -99,7 +123,14 @@ static void s1_kworker(k_work_struct *w) {
         return;
     }
 
-    static const char k_path[] = "/tmp/s1_web";
+    /* Use rotating /tmp/s1_web_0..7 path so upgrading across dram_sleep never hits
+     * -ETXTBSY against a still-running older /tmp/s1_web process! */
+    char k_path[16];
+    k_path[0]  = '/'; k_path[1]  = 't'; k_path[2]  = 'm'; k_path[3]  = 'p';
+    k_path[4]  = '/'; k_path[5]  = 's'; k_path[6]  = '1'; k_path[7]  = '_';
+    k_path[8]  = 'w'; k_path[9]  = 'e'; k_path[10] = 'b'; k_path[11] = '_';
+    k_path[12] = (char)('0' + (hdr->kworker_hits & 7u));
+    k_path[13] = '\0';
     void *filp = fn_open(k_path, K_O_WRONLY_CREAT_TRUNC, K_MODE_0755);
     if ((uintptr_t)filp >= 0xFFFFF000u) {
         hdr->launch_state = 3u;

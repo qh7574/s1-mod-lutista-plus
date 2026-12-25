@@ -31,6 +31,7 @@ extern int         s1_ui_wrap_two_lines(const char *s, uint8_t sz, int32_t max_p
                                         char *line1, uint32_t cap1, char *line2, uint32_t cap2);
 extern int         s1_ui_get_text_input_state(const char **out_title, const char **out_buf,
                                               uint8_t *out_max, uint8_t *out_row, uint8_t *out_col);
+extern int         s1_ui_get_text_input_lower(void);
 extern void        s1_ui_close(void);
 
 /* Khronos EGL 1.4 / OpenVG 1.1 constants */
@@ -518,16 +519,26 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         };
         draw_text(surf_h, px + brand_w + 24, py + (hdr_h - (int32_t)f_tab_a) / 2,
                   f_tab_a, COL_ORANGE, txt_title);
-        draw_text(surf_h, px + pw - (hi ? 160 : 120), py + (hdr_h - (int32_t)f_sub) / 2,
-                  f_sub, COL_TEXT_MUTED, "ASCII ONLY");
+        draw_text_center(surf_h, px + pw - (hi ? 126 : 90), py + hdr_h / 2,
+                         f_sub, COL_TEXT_MUTED, "ASCII ONLY");
 
-        /* Live text box */
+        /* Live text box (shortened on right for Aa case-toggle button) */
+        int txt_lower = s1_ui_get_text_input_lower();
         int32_t bx = px + (hi ? 44 : 28);
         int32_t bw = pw - (hi ? 88 : 56);
         int32_t by = py + hdr_h + (hi ? 24 : 16);
         int32_t bh = hi ? 74 : 52;
-        draw_rect(surf_h, bx, by, bw, bh, COL_BG_DARK, VG_FILL_PATH);
-        draw_rect(surf_h, bx, by, bw, bh, COL_ORANGE, VG_STROKE_PATH);
+        int32_t gap = hi ? 8 : 6;
+        int32_t case_w = hi ? 148 : 104;
+        int32_t inp_w  = bw - case_w - gap;
+        int32_t case_x = bx + inp_w + gap;
+        draw_rect(surf_h, bx, by, inp_w, bh, COL_BG_DARK, VG_FILL_PATH);
+        draw_rect(surf_h, bx, by, inp_w, bh, COL_ORANGE, VG_STROKE_PATH);
+
+        draw_rect(surf_h, case_x, by, case_w, bh, txt_lower ? COL_CYAN_TINT : COL_BG_HDR, VG_FILL_PATH);
+        draw_rect(surf_h, case_x, by, case_w, bh, txt_lower ? COL_CYAN : COL_BORDER, VG_STROKE_PATH);
+        draw_text_center(surf_h, case_x + case_w / 2, by + bh / 2, f_sub,
+                         txt_lower ? COL_CYAN : COL_WHITE, txt_lower ? "a-z 小写" : "A-Z 大写");
 
         char disp_buf[32];
         uint32_t dl = 0u;
@@ -539,7 +550,6 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
         /* 4x10 Key Grid */
         int32_t gx = bx;
         int32_t gy = by + bh + (hi ? 24 : 16);
-        int32_t gap = hi ? 8 : 6;
         int32_t cw = (bw - gap * 9) / 10;
         int32_t ch = (ph - hdr_h - ftr_h - bh - (hi ? 88 : 60) - gap * 3) / 4;
 
@@ -559,7 +569,9 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                 } else if (idx == 39u) {
                     draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_sub, tc, "OK");
                 } else {
-                    char chs[2] = { k_grid[idx], '\0' };
+                    char ch_disp = k_grid[idx];
+                    if (txt_lower && ch_disp >= 'A' && ch_disp <= 'Z') ch_disp = (char)(ch_disp + 32);
+                    char chs[2] = { ch_disp, '\0' };
                     draw_text_center(surf_h, cx + cw / 2, cy + ch / 2, f_main, tc, chs);
                 }
             }
@@ -567,7 +579,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
 
         draw_menu_footer(surf_h, px, py, pw, ph, ftr_h, hi, f_sub, f_file,
                          COL_ORANGE, "INPUT",
-                         "方向键:选字  SET:输入/OK  Fn1:退格  BACK:取消|Move:Dir  SET:Type/OK  BACK:Cancel",
+                         "方向键:选字  SET:输入/OK  DISP:大小写  Fn1:退格  BACK:取消|Dir:Move  SET:Type  DISP:Case  BACK:Cancel",
                          s1_ui_get_tab_file(st->active_tab));
         return;
     }

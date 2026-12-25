@@ -961,6 +961,28 @@ static void test_v24_virtual_shutter_and_lv_hud(void) {
     printf("[PASS] test_v24_virtual_shutter_and_lv_hud\n");
 }
 
+static void test_v25_remote_ui_reflection(void) {
+    s1_kv_init(0u);
+    assert(s1_key_init() == 0);
+    assert(s1_ui_init() == 0);
+    g_lut_en = 1; g_lut_preset = 0; g_lut_str = 50;
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+
+    char jbuf[4096];
+    uint32_t jlen = s1_ui_export_tree_json(jbuf, sizeof(jbuf));
+    assert(jlen > 20u && jbuf[0] == '[' && jbuf[jlen - 1u] == ']');
+    assert(strstr(jbuf, "\"title\":\"LUT\"") != 0);
+    assert(strstr(jbuf, "\"p\":\"0\"") != 0);
+
+    assert(s1_ui_remote_invoke(0u, "0", 0) == 0 && g_lut_en == 0);
+    assert(s1_ui_remote_invoke(0u, "1", 2) == 0 && g_lut_preset == 2);
+    assert(s1_ui_remote_invoke(0u, "2", 95) == 0 && g_lut_str == 95);
+    assert(s1_ui_remote_invoke(0u, "2", 999) == 0 && g_lut_str == 100);
+    assert(s1_ui_remote_invoke(99u, "0", 1) < 0);
+    printf("[PASS] test_v25_remote_ui_reflection\n");
+}
+
 int main(void) {
     test_hook_engine();
     test_kv_ab_pingpong();
@@ -972,6 +994,7 @@ int main(void) {
     test_v23_sched_deinit_and_pb3_hooks();
     test_nested_subpage_persist();
     test_v24_virtual_shutter_and_lv_hud();
+    test_v25_remote_ui_reflection();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }

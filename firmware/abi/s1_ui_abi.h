@@ -203,4 +203,8 @@ int  s1_ui_get_progress(S1UiProgressState *out);
 int  s1_ui_register_lv_hud(s1_ui_lv_hud_cb_fn cb, void *ctx);
 int  s1_ui_query_lv_hud(S1UiLvHudBox *out);
 
+/* v2.5 Remote UI Tree Reflection (for REMOTE.S1P / Companion Web & App) */
+uint32_t s1_ui_export_tree_json(char *buf, uint32_t cap);
+int      s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val);
+
 #endif /* S1_UI_ABI_H */

@@ -376,7 +376,7 @@ def main() -> None:
         entry_section=".text.s1_core_main",
         entry_sym="s1_core_main",
         hdr_magic=S1_DK_HDR_MAGIC,
-        abi_minor=3,
+        abi_minor=5,
         out_file=SD_OUT / "S1_DK.BIN",
     )
 
@@ -433,15 +433,15 @@ def main() -> None:
     build_linux_web_elf(SD_OUT / "S1_WEB.ELF")
 
     build_blob(
-        name="LINUX",
-        sources=[PLUG_DIR / "linux_plugin.c"],
+        name="REMOTE",
+        sources=[PLUG_DIR / "remote_plugin.c"],
         base_va=S1_PLUGIN_ARENA_VA + 4 * S1_PLUGIN_SLOT_SIZE,
         max_size=S1_PLUGIN_SLOT_SIZE,
         entry_section=".text.plugin_init",
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
-        abi_minor=3,
-        out_file=SD_OUT / "LINUX.S1P",
+        abi_minor=5,
+        out_file=SD_OUT / "REMOTE.S1P",
     )
 
     (SD_OUT / "S1_PLUG.LST").write_bytes(
@@ -450,14 +450,14 @@ def main() -> None:
         b"UNLOCK.S1P\r\n"
         b"TOOLS.S1P\r\n"
         b"BACKUP.S1P\r\n"
-        b"LINUX.S1P\r\n"
+        b"REMOTE.S1P\r\n"
     )
 
     # Generate sample LUTs under out/sd_card/LUT/ for immediate QEMU & first-boot testing
     run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(SD_OUT / "LUT")])
 
     sums = []
-    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P", "BACKUP.S1P", "LINUX.S1P", "S1_WEB.ELF"]:
+    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P", "BACKUP.S1P", "REMOTE.S1P", "S1_WEB.ELF"]:
         h = hashlib.sha256((SD_OUT / fn).read_bytes()).hexdigest()
         sums.append(f"{h}  {fn}")
     (SD_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")

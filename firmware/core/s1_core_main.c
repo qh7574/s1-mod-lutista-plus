@@ -376,7 +376,11 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.key_is_phys_held     = s1_key_is_phys_held;
     g_sdk_api.ui_register_lv_hud   = s1_ui_register_lv_hud;
 
-    core_log_str("LUTISTA_CORE_2_4");
+    /* v2.5 Remote UI Tree Reflection extensions */
+    g_sdk_api.ui_export_tree_json  = s1_ui_export_tree_json;
+    g_sdk_api.ui_remote_invoke     = s1_ui_remote_invoke;
+
+    core_log_str("LUTISTA_CORE_2_5");
 
     char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
     core_load_plugins_from_list(drv);
