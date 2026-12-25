@@ -21,7 +21,7 @@
 #include "s1_sched_abi.h"
 
 #define S1_SDK_ABI_MAJOR        2u
-#define S1_SDK_ABI_MINOR        4u
+#define S1_SDK_ABI_MINOR        5u
 
 #define S1_CORE_STATE_MAGIC     0x53433153u /* "S1CS" */
 #define S1_PLUGIN_HDR_MAGIC     0x4C503153u /* "S1PL" */
@@ -225,6 +225,12 @@ typedef struct S1SdkApi {
     int           (*key_set_virtual)(uint16_t key_id, int pressed);
     int           (*key_is_phys_held)(uint16_t key_id);
     int           (*ui_register_lv_hud)(s1_ui_lv_hud_cb_fn cb, void *ctx);
+
+    /* --- v2.5 Remote UI Tree Reflection (strictly tail-appended) --- */
+    uint32_t      (*ui_export_tree_json)(char *buf, uint32_t cap);
+    int           (*ui_remote_invoke)(uint32_t plugin_idx, const char *path, int32_t val);
+    uint32_t      (*ui_remote_text_query)(char *buf, uint32_t cap);
+    int           (*ui_remote_text_submit)(int ok, const char *text);
 } S1SdkApi;
 
 typedef int (*s1_plugin_init_fn)(const S1SdkApi *api);

@@ -108,10 +108,20 @@ static const char k_txt_grid[40] = {
 };
 
 static uint8_t          s_txt_open = 0u;
+static uint8_t          s_txt_lower = 0u;
 static uint8_t          s_txt_max  = 15u;
 static uint8_t          s_txt_row  = 1u;
 static uint8_t          s_txt_col  = 0u;
 static char             s_txt_title[64];
+
+/* Remote text-input interceptor (when triggered from Web UI, capture without popping camera keyboard) */
+static uint8_t          s_rtxt_capture = 0u;
+static uint8_t          s_rtxt_pending = 0u;
+static uint8_t          s_rtxt_max     = 15u;
+static char             s_rtxt_title[64];
+static char             s_rtxt_init[S1_TXT_CAP];
+static s1_ui_text_cb_fn s_rtxt_cb      = 0;
+static void            *s_rtxt_ctx     = 0;
 static char             s_txt_buf[S1_TXT_CAP];
 static s1_ui_text_cb_fn s_txt_cb   = 0;
 static void            *s_txt_ctx  = 0;
@@ -402,6 +412,24 @@ int s1_ui_wrap_two_lines(const char *s, uint8_t sz, int32_t max_px,
     if (line1 && cap1) line1[0] = '\0';
     if (line2 && cap2) line2[0] = '\0';
     if (!s || !s[0] || !line1 || cap1 < 4u || !line2 || cap2 < 4u) return 0;
+
+    /* Honor explicit '\n' hard line break (e.g. "已连接 AP模式\n192.168.54.1:8080") */
+    for (uint32_t nl = 0u; s[nl]; ++nl) {
+        if (s[nl] == '\n') {
+            char tmp1[128];
+            uint32_t c1 = (nl < sizeof(tmp1) - 1u) ? nl : (uint32_t)(sizeof(tmp1) - 1u);
+            for (uint32_t i = 0u; i < c1; ++i) tmp1[i] = s[i];
+            tmp1[c1] = '\0';
+            ui_fit_utf8_line(tmp1, sz, max_px, line1, cap1);
+            const char *rest = s + nl + 1u;
+            while (*rest == '\n') rest++;
+            if (*rest) {
+                ui_fit_utf8_line(rest, sz, max_px, line2, cap2);
+                return line2[0] ? 2 : 1;
+            }
+            return 1;
+        }
+    }
 
     int32_t tot_px = 0;
     uint32_t tot_len = 0u;
@@ -921,6 +949,9 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
             while (s_txt_buf[len]) len++;
             if (len > 0u) s_txt_buf[len - 1u] = '\0';
             s_ui.dirty = 1u;
+        } else if (k == S1_KEY_ID_DISP || k == S1_KEY_ID_FN2) {
+            s_txt_lower ^= 1u;
+            s_ui.dirty = 1u;
         } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
             uint32_t idx = (uint32_t)s_txt_row * S1_TXT_COLS + (uint32_t)s_txt_col;
             uint32_t len = 0u;
@@ -935,7 +966,9 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
                 s_txt_ctx = 0;
                 if (cb) cb(1, s_txt_buf, cctx);
             } else if (idx < 38u && len < (uint32_t)s_txt_max && len + 1u < S1_TXT_CAP) {
-                s_txt_buf[len] = k_txt_grid[idx];
+                char ch = k_txt_grid[idx];
+                if (s_txt_lower && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+                s_txt_buf[len] = ch;
                 s_txt_buf[len + 1u] = '\0';
             }
             s_ui.dirty = 1u;
@@ -1364,11 +1397,16 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
                 int32_t bw  = vp_w - (hi ? 88 : 56);
                 int32_t by  = hdr_h + (hi ? 24 : 16);
                 int32_t bh  = hi ? 74 : 52;
-                int32_t gy  = by + bh + (hi ? 24 : 16);
                 int32_t gap = hi ? 8 : 6;
+                int32_t case_w = hi ? 148 : 104;
+                int32_t case_x = bx + bw - case_w;
+                int32_t gy  = by + bh + (hi ? 24 : 16);
                 int32_t cw  = (bw - gap * 9) / 10;
                 int32_t ch  = (vp_h - hdr_h - ftr_h - bh - (hi ? 88 : 60) - gap * 3) / 4;
-                if (vx >= bx && vy >= gy && cw > 0 && ch > 0) {
+                if (vx >= case_x && vx < bx + bw && vy >= by && vy < by + bh) {
+                    s_txt_lower ^= 1u;
+                    s_ui.dirty = 1u;
+                } else if (vx >= bx && vy >= gy && cw > 0 && ch > 0) {
                     int32_t c = (vx - bx) / (cw + gap);
                     int32_t r = (vy - gy) / (ch + gap);
                     if (c >= 0 && c < (int32_t)S1_TXT_COLS && r >= 0 && r < (int32_t)S1_TXT_ROWS) {
@@ -1385,7 +1423,9 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
                             s_txt_open = 0u; s_txt_cb = 0; s_txt_ctx = 0;
                             if (cb) cb(1, s_txt_buf, cctx);
                         } else if (idx < 38u && len < (uint32_t)s_txt_max && len + 1u < S1_TXT_CAP) {
-                            s_txt_buf[len] = k_txt_grid[idx];
+                            char ch_c = k_txt_grid[idx];
+                            if (s_txt_lower && ch_c >= 'A' && ch_c <= 'Z') ch_c = (char)(ch_c + 32);
+                            s_txt_buf[len] = ch_c;
                             s_txt_buf[len + 1u] = '\0';
                         }
                         s_ui.dirty = 1u;
@@ -1761,8 +1801,22 @@ void s1_ui_close(void) {
 
 int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
                           s1_ui_text_cb_fn on_done, void *ctx) {
-    if (s_ui.mode != S1_UI_MODE_MENU || !on_done) return -1;
+    if (!on_done) return -1;
     if (max_len == 0u || max_len >= S1_TXT_CAP) max_len = 15u;
+    if (s_rtxt_capture) {
+        /* Triggered remotely from Web/App: capture callback & prompt metadata instead of opening camera keyboard */
+        s_rtxt_max = max_len;
+        ui_str_copy(s_rtxt_title, sizeof(s_rtxt_title), title ? title : "输入英文名|Enter Name");
+        ui_str_copy(s_rtxt_init,  sizeof(s_rtxt_init),  initial ? initial : "");
+        uint32_t rlen = 0u;
+        while (s_rtxt_init[rlen]) rlen++;
+        if (rlen > (uint32_t)s_rtxt_max) s_rtxt_init[s_rtxt_max] = '\0';
+        s_rtxt_cb      = on_done;
+        s_rtxt_ctx     = ctx;
+        s_rtxt_pending = 1u;
+        return 0;
+    }
+    if (s_ui.mode != S1_UI_MODE_MENU) return -1;
     s_txt_max = max_len;
     s_txt_row = 1u;
     s_txt_col = 0u;
@@ -1773,11 +1827,16 @@ int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_le
     if (len > (uint32_t)s_txt_max) s_txt_buf[s_txt_max] = '\0';
     s_txt_cb   = on_done;
     s_txt_ctx  = ctx;
+    s_txt_lower = 0u;
     s_txt_open = 1u;
     s_picker_item = 0;
     s_confirm_item = 0;
     s1_ui_invalidate();
     return 0;
+}
+
+int s1_ui_get_text_input_lower(void) {
+    return (int)s_txt_lower;
 }
 
 int s1_ui_get_text_input_state(const char **out_title, const char **out_buf,
@@ -1840,4 +1899,280 @@ int s1_ui_query_lv_hud(S1UiLvHudBox *out) {
     for (uint32_t i = 0u; i < (uint32_t)sizeof(S1UiLvHudBox); ++i) p[i] = 0u;
     s_lv_hud_cb(dst, s_lv_hud_ctx);
     return dst->visible ? 1 : 0;
+}
+
+/* ---------- v2.5 Remote UI Tree Reflection (for REMOTE.S1P / Companion Web & App) ---------- */
+typedef struct UiJsonWr {
+    char    *buf;
+    uint32_t pos;
+    uint32_t cap;
+} UiJsonWr;
+
+static void uj_putc(UiJsonWr *w, char c) {
+    if (w->pos + 1u < w->cap) w->buf[w->pos++] = c;
+}
+
+static void uj_puts(UiJsonWr *w, const char *s) {
+    if (!s) return;
+    while (*s) uj_putc(w, *s++);
+}
+
+static void uj_i32(UiJsonWr *w, int32_t v) {
+    if (v < 0) {
+        uj_putc(w, '-');
+        uint32_t uv = (uint32_t)(-(v + 1)) + 1u;
+        w->pos = ui_append_u32(w->buf, w->pos, w->cap, uv);
+    } else {
+        w->pos = ui_append_u32(w->buf, w->pos, w->cap, (uint32_t)v);
+    }
+}
+
+/* Emit JSON-escaped string; when strip_pipe != 0, keep only the Chinese/primary half before '|' */
+static void uj_str(UiJsonWr *w, const char *s, int strip_pipe) {
+    uj_putc(w, '"');
+    if (s) {
+        while (*s) {
+            char c = *s++;
+            if (strip_pipe && c == '|') break;
+            if (c == '"' || c == '\\') { uj_putc(w, '\\'); uj_putc(w, c); }
+            else if (c == '\n') uj_puts(w, "\\n");
+            else if (c == '\r') {}
+            else if ((uint8_t)c >= 32u) uj_putc(w, c);
+        }
+    }
+    uj_putc(w, '"');
+}
+
+static void uj_emit_items(UiJsonWr *w, const S1UiItem *items, uint16_t count,
+                          const char *pfx, uint8_t depth) {
+    uj_putc(w, '[');
+    uint32_t emitted = 0u;
+    for (uint16_t i = 0u; i < count; ++i) {
+        const S1UiItem *it = &items[i];
+        if (it->flags & S1_UI_FLAG_HIDDEN) continue;
+        if (w->pos + 128u >= w->cap) break;
+
+        char ipath[24];
+        uint32_t pp = 0u;
+        if (pfx && pfx[0]) {
+            pp = ui_append_str(ipath, pp, sizeof(ipath), pfx);
+            if (pp + 1u < sizeof(ipath)) { ipath[pp++] = '.'; ipath[pp] = '\0'; }
+        }
+        pp = ui_append_u32(ipath, pp, sizeof(ipath), i);
+        (void)pp;
+
+        if (emitted > 0u) uj_putc(w, ',');
+        emitted++;
+        uj_puts(w, "{\"p\":"); uj_str(w, ipath, 0);
+        uj_puts(w, ",\"t\":"); uj_i32(w, (int32_t)it->type);
+        uj_puts(w, ",\"l\":"); uj_str(w, it->label, 1);
+        if (it->flags & S1_UI_FLAG_DISABLED) uj_puts(w, ",\"dis\":1");
+
+        if (it->type == S1_UI_TOGGLE && it->u.toggle.val) {
+            uj_puts(w, ",\"v\":"); uj_i32(w, *it->u.toggle.val ? 1 : 0);
+        } else if (it->type == S1_UI_ENUM && it->u.enm.val) {
+            uj_puts(w, ",\"v\":"); uj_i32(w, *it->u.enm.val);
+            uj_puts(w, ",\"opts\":[");
+            for (uint16_t k = 0u; k < it->u.enm.count && k < 64u; ++k) {
+                if (k > 0u) uj_putc(w, ',');
+                uj_str(w, it->u.enm.opts ? it->u.enm.opts[k] : "", 1);
+            }
+            uj_putc(w, ']');
+        } else if (it->type == S1_UI_PICKER && it->u.picker.val) {
+            uint16_t cnt = it->u.picker.get_count ? it->u.picker.get_count(it->u.picker.ctx)
+                                                  : it->u.picker.count;
+            uj_puts(w, ",\"v\":"); uj_i32(w, *it->u.picker.val);
+            uj_puts(w, ",\"opts\":[");
+            for (uint16_t k = 0u; k < cnt && k < 64u; ++k) {
+                if (w->pos + 64u >= w->cap) break;
+                if (k > 0u) uj_putc(w, ',');
+                if (it->u.picker.get_label) {
+                    char lb[48];
+                    lb[0] = '\0';
+                    it->u.picker.get_label(k, lb, sizeof(lb), it->u.picker.ctx);
+                    uj_str(w, lb, 1);
+                } else {
+                    uj_str(w, it->u.picker.opts ? it->u.picker.opts[k] : "", 1);
+                }
+            }
+            uj_putc(w, ']');
+        } else if (it->type == S1_UI_INT && it->u.num.val) {
+            uj_puts(w, ",\"v\":");    uj_i32(w, *it->u.num.val);
+            uj_puts(w, ",\"min\":");  uj_i32(w, it->u.num.min);
+            uj_puts(w, ",\"max\":");  uj_i32(w, it->u.num.max);
+            uj_puts(w, ",\"step\":"); uj_i32(w, it->u.num.step > 0 ? it->u.num.step : 1);
+            uj_puts(w, ",\"dec\":");  uj_i32(w, (int32_t)it->u.num.dec_places);
+            if (it->u.num.unit) { uj_puts(w, ",\"u\":"); uj_str(w, it->u.num.unit, 0); }
+        } else if (it->type == S1_UI_ACTION) {
+            uj_puts(w, ",\"btn\":"); uj_str(w, it->u.action.btn_text ? it->u.action.btn_text : "执行", 1);
+        } else if (it->type == S1_UI_INFO) {
+            char iv[64];
+            iv[0] = '\0';
+            if (it->u.info.fmt_value) it->u.info.fmt_value(iv, sizeof(iv));
+            uj_puts(w, ",\"txt\":"); uj_str(w, iv, 1);
+        } else if (it->type == S1_UI_SUBPAGE && it->u.subpage.page) {
+            if (it->u.subpage.fmt_summary) {
+                char sm[48];
+                sm[0] = '\0';
+                it->u.subpage.fmt_summary(sm, sizeof(sm));
+                uj_puts(w, ",\"sum\":"); uj_str(w, sm, 1);
+            }
+            if (depth < 2u) {
+                uj_puts(w, ",\"items\":");
+                uj_emit_items(w, it->u.subpage.page->items, it->u.subpage.page->count, ipath, (uint8_t)(depth + 1u));
+            }
+        }
+        uj_putc(w, '}');
+    }
+    uj_putc(w, ']');
+}
+
+uint32_t s1_ui_export_tree_json(char *buf, uint32_t cap) {
+    if (!buf || cap < 16u) return 0u;
+    UiJsonWr w = { buf, 0u, cap };
+    uj_putc(&w, '[');
+    uint32_t emitted = 0u;
+    for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
+        const S1UiPluginRec *rec = &s_plugins[i];
+        if (!rec->in_use || !rec->desc) continue;
+        if (w.pos + 128u >= w.cap) break;
+        if (emitted > 0u) uj_putc(&w, ',');
+        emitted++;
+        uj_puts(&w, "{\"idx\":"); uj_i32(&w, (int32_t)i);
+        uj_puts(&w, ",\"title\":"); uj_str(&w, rec->desc->tab_title, 1);
+        uj_puts(&w, ",\"file\":");  uj_str(&w, rec->file_name, 0);
+        uj_puts(&w, ",\"items\":");
+        uj_emit_items(&w, rec->desc->main_items, rec->desc->main_count, "", 0u);
+        uj_putc(&w, '}');
+    }
+    uj_putc(&w, ']');
+    buf[w.pos] = '\0';
+    return w.pos;
+}
+
+static void ui_remote_persist(const S1UiPluginRec *rec, const S1UiItem *it, int32_t v) {
+    if (!rec || !it || !(it->flags & S1_UI_FLAG_PERSIST) || it->persist_id == 0u) return;
+    if (rec->kv == S1_KV_INVALID_HANDLE) return;
+    char key[16];
+    make_persist_key(it->persist_id, key);
+    (void)s1_kv_set_i32(rec->kv, key, v);
+}
+
+int s1_ui_remote_invoke(uint32_t plugin_idx, const char *path, int32_t val) {
+    if (plugin_idx >= s_ui.plugin_count || !path || !path[0]) return -1;
+    const S1UiPluginRec *rec = &s_plugins[plugin_idx];
+    if (!rec->in_use || !rec->desc) return -1;
+
+    const S1UiItem *items = rec->desc->main_items;
+    uint16_t count = rec->desc->main_count;
+    const S1UiItem *target = 0;
+
+    const char *p = path;
+    for (uint8_t depth = 0u; depth < 4u; ++depth) {
+        if (*p < '0' || *p > '9') return -2;
+        uint32_t idx = 0u;
+        while (*p >= '0' && *p <= '9') {
+            idx = idx * 10u + (uint32_t)(*p - '0');
+            p++;
+        }
+        if (idx >= count || !items) return -3;
+        target = &items[idx];
+        if (*p == '\0') break;
+        if (*p != '.') return -2;
+        p++;
+        if (target->type != S1_UI_SUBPAGE || !target->u.subpage.page) return -4;
+        items = target->u.subpage.page->items;
+        count = target->u.subpage.page->count;
+    }
+
+    if (!target || (target->flags & S1_UI_FLAG_DISABLED)) return -5;
+
+    if (target->type == S1_UI_TOGGLE && target->u.toggle.val) {
+        int32_t nv = val ? 1 : 0;
+        *target->u.toggle.val = nv;
+        ui_remote_persist(rec, target, nv);
+        if (target->u.toggle.on_change) target->u.toggle.on_change(nv);
+    } else if (target->type == S1_UI_ENUM && target->u.enm.val && target->u.enm.count > 0u) {
+        int32_t nv = val;
+        if (nv < 0) nv = 0;
+        if (nv >= (int32_t)target->u.enm.count) nv = (int32_t)target->u.enm.count - 1;
+        *target->u.enm.val = nv;
+        ui_remote_persist(rec, target, nv);
+        if (target->u.enm.on_change) target->u.enm.on_change(nv);
+    } else if (target->type == S1_UI_PICKER && target->u.picker.val) {
+        uint16_t cnt = target->u.picker.get_count
+            ? target->u.picker.get_count(target->u.picker.ctx)
+            : target->u.picker.count;
+        if (cnt == 0u) return -6;
+        int32_t nv = val;
+        if (nv < 0) nv = 0;
+        if (nv >= (int32_t)cnt) nv = (int32_t)cnt - 1;
+        *target->u.picker.val = nv;
+        ui_remote_persist(rec, target, nv);
+        if (target->u.picker.on_change) target->u.picker.on_change(nv);
+    } else if (target->type == S1_UI_INT && target->u.num.val) {
+        int32_t nv = val;
+        if (nv < target->u.num.min) nv = target->u.num.min;
+        if (nv > target->u.num.max) nv = target->u.num.max;
+        *target->u.num.val = nv;
+        ui_remote_persist(rec, target, nv);
+        if (target->u.num.on_change) target->u.num.on_change(nv);
+    } else if (target->type == S1_UI_ACTION && target->u.action.on_trigger) {
+        s_rtxt_pending = 0u;
+        s_rtxt_cb      = 0;
+        s_rtxt_ctx     = 0;
+        s_rtxt_capture = 1u;
+        int rc = target->u.action.on_trigger(target->u.action.ctx);
+        s_rtxt_capture = 0u;
+        s1_ui_invalidate();
+        if (s_rtxt_pending) return 1;
+        return rc;
+    } else {
+        return -7;
+    }
+
+    s1_ui_invalidate();
+    return 0;
+}
+
+uint32_t s1_ui_remote_text_query(char *buf, uint32_t cap) {
+    if (!buf || cap < 32u || !s_rtxt_pending) return 0u;
+    UiJsonWr w = { buf, 0u, cap };
+    uj_puts(&w, "{\"ok\":1,\"input\":{\"title\":");
+    uj_str(&w, s_rtxt_title, 1);
+    uj_puts(&w, ",\"initial\":");
+    uj_str(&w, s_rtxt_init, 0);
+    uj_puts(&w, ",\"max\":");
+    uj_i32(&w, (int32_t)s_rtxt_max);
+    uj_puts(&w, "}}");
+    buf[w.pos] = '\0';
+    return w.pos;
+}
+
+int s1_ui_remote_text_submit(int ok, const char *text) {
+    if (!s_rtxt_pending || !s_rtxt_cb) return -1;
+    s1_ui_text_cb_fn cb = s_rtxt_cb;
+    void *cctx          = s_rtxt_ctx;
+    uint8_t max_len     = s_rtxt_max;
+    s_rtxt_pending      = 0u;
+    s_rtxt_cb           = 0;
+    s_rtxt_ctx          = 0;
+
+    char clean[S1_TXT_CAP];
+    uint32_t p = 0u;
+    if (ok && text) {
+        while (text[p] && p < (uint32_t)max_len && p + 1u < S1_TXT_CAP) {
+            uint8_t ch = (uint8_t)text[p];
+            clean[p] = (ch >= 32u && ch <= 126u) ? (char)ch : '_';
+            p++;
+        }
+    }
+    clean[p] = '\0';
+
+    /* Wrap callback with capture=1 so chained 2-step inputs (e.g. name -> threshold) work seamlessly! */
+    s_rtxt_capture = 1u;
+    cb(ok ? 1 : 0, clean, cctx);
+    s_rtxt_capture = 0u;
+    s1_ui_invalidate();
+    return s_rtxt_pending ? 1 : 0;
 }

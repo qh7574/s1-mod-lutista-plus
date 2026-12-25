@@ -107,19 +107,21 @@ F:\
 ├── LUT.S1P         LUT 监看与照片处理
 ├── UNLOCK.S1P      扩展功能（视频解锁与 SD 修复）
 ├── TOOLS.S1P       实用小工具（关机快门帘保护、MF 陷阱对焦）
+├── REMOTE.S1P      Wi-Fi 无线伴侣、网页控制与高速相册传输
 ├── BACKUP.S1P      本机 EEPROM 与校准数据备份
-├── SHA256SUMS.txt  供电脑核对上述六个文件
+├── S1_WEB.ELF      REMOTE.S1P 按需加载的纯内存 Linux Web 服务
+├── SHA256SUMS.txt  供电脑核对上述八个文件
 └── LUT\            用户调色文件，可暂时留空
 ```
 
-4. 首装保留默认清单和四个插件。用随包的校验清单核对**卡上副本**。以下两种方法任选一种。
+4. 首装保留默认清单和全部插件。用随包的校验清单核对**卡上副本**。以下两种方法任选一种。
 
 **Windows PowerShell**（先把盘符改成实际卡盘符）
 
 ```powershell
 $card = 'F:\'
 $lines = Get-Content -LiteralPath (Join-Path $card 'SHA256SUMS.txt') -ErrorAction Stop
-if ($lines.Count -ne 6) { throw '清单应包含六个文件' }
+if ($lines.Count -ne 8) { throw '清单应包含八个文件' }
 foreach ($line in $lines) {
     $expected, $name = $line -split '\s+', 2
     $actual = Get-FileHash -LiteralPath (Join-Path $card $name) -Algorithm SHA256 -ErrorAction Stop
@@ -134,7 +136,7 @@ foreach ($line in $lines) {
 sha256sum -c SHA256SUMS.txt
 ```
 
-六项都通过再安全弹出。随包清单可检查复制错误，包的来源仍需单独确认。相机关机后插卡，再开机。进入 **MENU → 设置（扳手）→ 其他 → 在线使用手册**，确认显示 Lutista+ 菜单，默认包应有 `LUT`、`UNLOCK`、`TOOLS` 和 `BACKUP` 页签。
+八项都通过再安全弹出。随包清单可检查复制错误，包的来源仍需单独确认。相机关机后插卡，再开机。进入 **MENU → 设置（扳手）→ 其他 → 在线使用手册**，确认显示 Lutista+ 菜单，默认包应按顺序显示 `LUT`、`UNLOCK`、`TOOLS`、`REMOTE` 和 `BACKUP` 页签。
 
 ## 3. 首次启动后，保存本机备份
 
@@ -175,14 +177,14 @@ print("S1BK v2 数据区校验通过")
 
 | 卡上的内容 | 更新时如何处理 |
 | --- | --- |
-| `S1_DK.BIN`、`S1_PLUG.LST`、四个 `.S1P`、`SHA256SUMS.txt` | 先备份旧版，再用同一新版整套替换 |
+| `S1_DK.BIN`、`S1_PLUG.LST`、五个 `.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt` | 先备份旧版，再用同一新版整套替换 |
 | `S1_UD_A.BIN`、`S1_UD_B.BIN` | 运行时生成的两份轮换配置，存在的都保留并一起备份。A/B 后缀与卡槽无关 |
 | `LUT\`，含 `LIST.TXT`、原始 LUT 和 `CACHE\` | 保留用户文件，不用空目录覆盖或同步删除 |
 | `S1_BAK.BIN` | 保留并另存到电脑。换机时按第 3 节分开管理 |
 | `DCIM\` 等拍摄目录 | 无需改动，换卡前确认素材已备份 |
 
 1. 停止录制和缓存生成，等待写卡完成，拨至 **OFF**。等相机完全关机、写卡灯熄灭后取卡。
-2. 在电脑上将旧程序、清单和配置按版本一起备份。使用新版文件覆盖上表第一行，按第 2 节重新核对六项校验值。若曾自行精简插件，先用新版默认清单验收。
+2. 在电脑上将旧程序、清单和配置按版本一起备份。使用新版文件覆盖上表第一行，按第 2 节重新核对八项校验值。若曾自行精简插件，先用新版默认清单验收。
 3. 安全弹出卡。要确保彻底冷启动，可在完全关机且无外接供电时取出电池，等待至少 **5 秒**，插好启动卡、装回电池再开机。Lutista+ 支持正常关机卸载，devkit 对更换核心或插件建议冷启动，以免休眠状态干扰判断。
 4. 重做第 4 节的拍摄检查，确认配置和 LUT 可用。只添加 LUT 时，按第 4 节刷新即可。
 

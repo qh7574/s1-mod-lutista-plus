@@ -30,24 +30,39 @@
 
 ![Lutista+ Live View 双行快速浮窗（QEMU LCD 1024×682）](assets/qemu_float_lcd.png)
 
+### 3. `REMOTE` 伴侣网页端（自适应桌面 / 手机 PWA）
+通过 `REMOTE.S1P` 启动纯内存 Linux HTTP 服务（`S1_WEB.ELF`，零改机内 rootfs / NAND），支持深浅色自适应主题、浏览器一键安装为独立 PWA 应用、远程同步控制全部 `.S1P` 插件参数（含网页端弹窗输入）、**5G Wi-Fi 实测 7.7 MB/s 高速导出 RAW / 4K MOV**、相册懒加载缩略图、流式零压缩 `.zip` 批量打包与 **EXIF/XMP 原地 1 字节无损星级读写**。
+
+#### 桌面端（深色模式 · 相册与文件）
+![Lutista+ Remote 桌面端相册视图（深色模式）](assets/web_desktop_gallery.png)
+
+#### 移动端（深色控制面板 / 浅色多选相册与批量打星）
+<table>
+  <tr>
+    <td align="center"><img src="assets/web_mobile_ctrl.png" alt="移动端深色控制面板" width="320"/><br/><sub>移动端 · 插件远程控制（深色）</sub></td>
+    <td align="center"><img src="assets/web_mobile_gallery.png" alt="移动端浅色多选相册与打星" width="320"/><br/><sub>移动端 · 多选打包/逐个下载与批量打星（浅色）</sub></td>
+  </tr>
+</table>
+
 ---
 
 ## 核心特性
 
 - **零重刷机内固件与无痕回滚**：向下兼容已刷入 DC-S1 实机的 Stage-1 引导底座（`S1___V24.bin`，`ABI 2.0`，256 KiB Stage-2 槽位 `0x00E00000..0x00E40000`）；内置 `dram_sleep` (`0x00384BC4`) 关机全量卸载钩子，支持开关机热唤醒与拔卡/删文件无痕回退纯原厂，**无需抠电池**。
-- **卡端核心运行时 (`S1_DK.BIN`, ABI 2.4, Zero-FPU)**：
+- **卡端核心运行时 (`S1_DK.BIN`, ABI 2.5, Zero-FPU)**：
   - `s1_hook`：`%4 == 0` SMP 原子动态链式 Thumb-2 Hook 引擎（含 `07_postboot3` 代码域校验与双 16 位安全 Thumb-1 入口 Inline Hook）+ 单调跳板池 + 硬件红线防火墙。
   - `s1_sched` + `deinit`：核心统一 `uiTSK` 零 FPU 定时器/延迟任务调度器（单一核心持有 `0x002BD8AC` 心跳）与 LIFO 生命周期卸载注册表（`dram_sleep` 关机卸载或插件初始化失败回滚时自动清理）。
   - `s1_kv`：A/B 乒乓掉电容灾 KV 配置存储（`S1_UD_A.BIN` / `S1_UD_B.BIN`，`"S1KV"` + `generation` + IEEE CRC32）。
   - `s1_key` + Touch：实体按键 / 控制拨盘 / 前后波轮 / 摇杆服务、77.16 Hz 长按延迟判别（短按无损回注原厂）、原生虚拟快门安全注入（`key_set_virtual` / `key_is_phys_held`）与 `0x005F1654` 原生 LCD 触摸管线。
-  - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗 + 零 FPU 取景 HUD 叠加层（`ui_register_lv_hud`，自动适配 LCD / EVF 60fps / EVF 120fps；支持多插件同快捷键自动合并浮窗、>2 项选项自动全屏列表页与 2 选 `<>` 快捷切换标识、18 项 OpenVG 状态完整保存恢复、中英双语自动跟随系统语言、大字号 UTF-8 双行 Toast、纯英文 4×10 键盘与全屏锁定进度条）。
+  - `s1_ui`：Cine Rail 菜单主面板 + Live View 双行半透明快速浮窗 + 零 FPU 取景 HUD 叠加层（`ui_register_lv_hud`，自动适配 LCD / EVF 60fps / EVF 120fps；支持多插件同快捷键自动合并浮窗、>2 项选项自动全屏列表页与 2 选 `<>` 快捷切换标识、18 项 OpenVG 状态完整保存恢复、中英双语自动跟随系统语言、显式 `\n` 双行 Toast、大小写切换 4×10 纯英文键盘、全屏锁定进度条，以及 **v2.5 通用远程 UI 树 JSON 反射与远程文本输入拦截**）。
   - `s1_photo` + `s1_heap` + `s1_fs` + `s1_style`：Still-DAG `0x110B` 原子超节点序列化、CDU JPEG 入口 Exact-Once 烘焙规划器、3.06 MiB `07_postboot3` 回收大内存堆、双卡槽 exFAT/FAT32 + `LIST.TXT` 目录服务与照片格调安全联动。
-- **卡内插件 (`*.S1P`)**：
+- **卡内插件 (`*.S1P`，默认加载顺序：`LUT → UNLOCK → TOOLS → REMOTE → BACKUP`)**：
   - `LUT.S1P`（Slot 0）：AVIO 硬件 9³ `0xBEEF` 乒乓实时监看（回放/自动检视自动防双重叠加）、双 LUT 叠加、自定义预设组、三层照片格调联动、**3-Core ThreadX SMP + NEON 17³/33³ 直出 JPEG 烘焙**（Cached Pool 3 `flags=0x0400` + 2×2 Bayer 防断层抖动）、基于 `s1_sched` 的 70 ms 防抖零阻塞切换、机内异步批量缓存生成与 PC 离线 `.S1L` 预烘焙。
   - `UNLOCK.S1P`（Slot 1, Zero-FPU）：**视频录制时长解锁**（`07_postboot3` 三处 `%4 == 0` 原子字，移除 15 分钟与 29 分 59 秒上限并完整保留原厂过热/低电/满卡保护，纯 RTOS 三字录像空闲门禁，关机自动还原）+ **视频规格解锁子页面**（`ALL-I 10-bit 全家桶`、**`3K Open Gate (2880×1920 3:2 59.94p/50.00p 10-bit HEVC)`** 全画幅 2×2 Binning 复用 MOV C4K 60p/50p 槽位、`HEVC 码率上限` 250M/265M 嵌套选择与孤立 QID 自动自愈）+ **Slot 2 (`B:`) SD 卡 Linux `dfs` 实时状态诊断与总线修复**（默认开启回放 UHS-I 防误重挂修复，消除 ~600 ms LV→PB 卡顿，并提供实验性 Wi-Fi 保持 UHS-II 开关）；菜单页签跨语言统一显示 `UNLOCK`。
   - `TOOLS.S1P`（Slot 2, Zero-FPU）：实用小工具合集插件（页签 `TOOLS`）。包含：
     - **关机机械快门帘保护**（关 / 仅下一次关机 / 每次关机，默认关闭）：基于原厂两段式 MSHUT 驱动与本机实时 EEPROM 校准参数在物理开关关机时自动闭合快门帘防尘、下次开机原厂自检自动复位，内置 8 处固件指纹、电量/AC-DC、录像空闲、光电开关极性校验与 600 ms 硬超时断电保护；
     - **MF 陷阱对焦（Trap Focus）**：复用原厂 MF 半按快门（激活防抖态）待命、完全松开即解除、手动全按零延迟优先；仅在单拍 / 连拍 I / 连拍 II 且有效 MF 拍照取景态生效；基于 ISP 线性亮度流（`L4 432×288`）实现去面积偏置的 Top-K 单调边缘陡峭度（MTF）算法，提供 **峰值触发 / 闯入触发** 双模式、**5 档内置 + 最多 16 组可命名自定义灵敏度预设**（全屏键盘输入、KV 持久化）以及跟随原厂对焦框位置与大小的实时清晰度指示条；快速浮窗自动合并至同一长按快捷键末尾（含`关机快门帘`、`陷阱对焦`、`对焦阈值`、`焦点指示器`）。
+  - `REMOTE.S1P`（Slot 4, Zero-FPU）+ `S1_WEB.ELF`（ARMv7 静态 Linux 服务）：**纯内存零改 rootfs 的机内 Wi-Fi 伴侣与高速文件传输服务**（页签 `REMOTE`，支持合并浮窗与双行连接/关闭 Toast 通知）。开机 100% 只读，按需开启 **相机 2.4G AP（实测 3.4 MB/s）** 或 **连接外部 5G 热点（实测 7.7 MB/s，打满 MT6630 物理上限）**，内置自适应深浅色离线 PWA 网页（Gzip 压缩嵌入），支持全插件远程控制与网页端重命名弹窗、LUT 一键上传自动 8.3 + `LIST.TXT` + 远程扫描/建缓存、相册缩略图自动去黑边、灯箱左右滑动切图与视频在线播放、**多选流式零压缩 `.zip` 打包 / 逐个下载**，以及 **EXIF/XMP 星级实时识别与原地 1 字节无损单张/批量打星**。
   - `BACKUP.S1P`（Slot 3, Zero-FPU）：原厂只读加密/校准数据安全备份插件。
 
 ---
@@ -91,7 +106,7 @@ python3 -B tools/build_lutista.py
 ```
 
 构建通过后，`out/sd_card/` 会生成可直接拷入存储卡根目录的部署包及 `SHA256SUMS.txt`：
-- `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`BACKUP.S1P`、`SHA256SUMS.txt`
+- `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt`
 
 ### 2. PC 端离线 `.S1L` 生成脚本 (`tools/bake_s1l.py`)
 
@@ -158,15 +173,17 @@ s1-mod-lutista-plus/
 ├── ARCHITECTURE.md      # 系统分层架构、内存与 MMU 映射、核心子系统与 LUT 管线全景
 ├── MAINTENANCE.md       # 维护规范、安全门禁红线、全量 Hook 台账、新插件模板与排障库
 ├── LICENSE            # GNU General Public License v2.0 or later (GPL-2.0-or-later)
-├── assets/            # README 嵌入的 QEMU LCD 实录截图
+├── assets/            # README 嵌入的 QEMU LCD 实录截图与伴侣网页端截图
 ├── firmware/
-│   ├── abi/           # Stage-1/SDK/FW-Syms/KV/Key/UI/FS/Heap/Style/Photo/Sched 单一真相源头文件
+│   ├── abi/           # Stage-1/SDK/FW-Syms/KV/Key/UI/FS/Heap/Style/Photo/Sched/LinuxBridge 头文件
 │   ├── core/          # S1_DK.BIN 核心运行时源码 (100% Zero-FPU)
-│   ├── plugins/       # .S1P 卡内插件源码（LUT.S1P, UNLOCK.S1P, TOOLS.S1P, BACKUP.S1P, DEMO.S1P）
+│   ├── linux/         # 纯内存 Linux 引导桩 (s1_kstub.c)、HTTP 伴侣服务 (s1_web.c) 与 Web UI (web/index.html)
+│   ├── plugins/       # .S1P 卡内插件源码（LUT, UNLOCK, TOOLS, REMOTE, BACKUP, DEMO）
 │   └── tests/         # x86 宿主单元测试（Core Foundation + LUT + UNLOCK + TOOLS）
 ├── tools/
-│   ├── build_lutista.py       # x86 单测 + ARM 交叉编译 + 安全审计 + SD 包导出
+│   ├── build_lutista.py       # x86 单测 + ARM 交叉编译 + Web UI Gzip/PNG 打包 + 安全审计 + SD 包导出
 │   ├── bake_s1l.py            # PC 端 .cube -> .S1L 离线预烘焙与示例生成脚本
+│   ├── dev_web_preview.py     # PC 本地 Web UI Mock 预览服务器 (http://127.0.0.1:18080/)
 │   └── verify_lutista_qemu.py # GPU080 QEMU 端到端 UI/交互验收脚本
 └── out/sd_card/       # [本地构建产物, gitignored] 直接装卡部署包 + SHA256SUMS.txt
 ```

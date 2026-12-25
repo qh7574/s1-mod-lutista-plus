@@ -1,10 +1,10 @@
 # Lutista+ 系统架构与底层技术全景文档
 
 > 适用目标：**Panasonic Lumix DC-S1（MC892 / V2.40）**  
-> SDK ABI 版本：**v2.4**（向下兼容已刷入机内 NAND 的 Stage-1 ABI 2.0 引导底座 `S1___V24.bin`，由 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 构建）  
+> SDK ABI 版本：**v2.5**（向下兼容已刷入机内 NAND 的 Stage-1 ABI 2.0 引导底座 `S1___V24.bin`，由 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 构建）  
 > 相关文档：[项目总览 (README.md)](README.md) · [实机部署与操作指南 (USER_GUIDE.md)](USER_GUIDE.md) · [工程维护与排障手册 (MAINTENANCE.md)](MAINTENANCE.md)
 
-本文档详述 `s1-mod-lutista+` 的分层架构、内存与 MMU 映射、核心运行时子系统（含 `s1_sched` 统一调度器、v2.4 虚拟快门注入/Live View HUD 叠加层与 EVF 60/120fps 渲染适配）、`LUT.S1P` 实时监看/直出烘焙管线、`UNLOCK.S1P` 视频解锁与 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界、`TOOLS.S1P` 关机快门帘保护与 MF 陷阱对焦引擎、电源热唤醒生命周期及双卡槽优先级规则，供后续开发者与维护者查阅。
+本文档详述 `s1-mod-lutista+` 的分层架构、内存与 MMU 映射、核心运行时子系统（含 `s1_sched` 统一调度器、v2.4 虚拟快门注入/Live View HUD 叠加层、v2.5 远程 UI 反射/文本输入拦截与 EVF 60/120fps 渲染适配）、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P` + `S1_WEB.ELF` 纯内存 RTOS↔Linux 桥接架构、电源热唤醒生命周期及双卡槽优先级规则，供后续开发者与维护者查阅。
 
 ---
 
@@ -20,6 +20,7 @@ flowchart TD
     LUT["LUT.S1P (Slot 0 @ 0x00E50000)<br/>AVIO 9³ 实时预览 + 3C SMP 17³/33³ JPEG 烘焙"]
     UNL["UNLOCK.S1P (Slot 1 @ 0x00E60000)<br/>视频录制不限时 / 规格解锁 + Slot 2 SD 总线修复"]
     TLS["TOOLS.S1P (Slot 2 @ 0x00E70000)<br/>关机机械快门帘保护 + MF 陷阱对焦"]
+    REM["REMOTE.S1P (Slot 4 @ 0x00E90000)<br/>纯内存 Linux 伴侣桥接 + S1_WEB.ELF"]
     BAK["BACKUP.S1P (Slot 3 @ 0x00E80000)<br/>原厂只读加密/数据安全备份"]
     SLEEP["dram_sleep 电源卸载钩子<br/>0x00384BC4 (%4==0 BL 0x0038730C)"]
 
@@ -28,6 +29,7 @@ flowchart TD
     PLUGS --> LUT
     PLUGS --> UNL
     PLUGS --> TLS
+    PLUGS --> REM
     PLUGS --> BAK
     STAGE2 -->|"关机/待机前 LIFO 执行 deinit<br/>并原子还原全部 Hook、清空 env->loaded"| SLEEP
     SLEEP -.->|"下次开机热唤醒重新探测加载<br/>拔卡自动回退纯原厂"| NAND
@@ -60,7 +62,7 @@ flowchart TD
 | `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 45.9 KiB payload (`47,048 B`) + 62.4 KiB `.bss` (`63,848 B`) = 108.2 KiB（余量 ~148 KiB） |
 | `0x00E41000..0x00E41FFF` | 4 KiB | `S1CoreState` | 核心遥测、16 槽位状态与 1 KiB 环形日志 |
 | `0x00E42000..0x00E43FFF` | 8 KiB | Dynamic Trampoline Pool | 256 × 32 B 单调递增跳板池（永不复用，杜绝跨核 UAF） |
-| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `BACKUP.S1P` (`0x00E80000`) |
+| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `BACKUP.S1P` (`0x00E80000`)；Slot 4 = `REMOTE.S1P` (`0x00E90000`) |
 | `0x00F50000..0x013CFFFF` | ~4.5 MiB | 原厂 `05_postboot1.bin` | OpenVG/EGL UI、FDL 字库、触摸映射（需检查 `*[0x00F50000] == "LOAD"`） |
 | `0x013F0000..0x018AFFFF` | ~4.75 MiB | 原厂 `07_postboot3.bin` | `.text/.rodata` 止于 `0x01890304`，其后原为 `.data` LMA |
 | `0x018B0000..0x01BBFFFF` | **3.06 MiB** | **`s1_heap` 回收大内存池** | `07_postboot3` `.data` 拷贝至 `0x049E2000` 后回收的连续 RW RAM（需校验 `*[0x049E200C] == 0x80801000`） |
@@ -220,7 +222,30 @@ flowchart TD
 
 ---
 
-## 7. 双卡槽加载优先级规则 (`A:` CFexpress vs `B:` SD)
+## 7. `REMOTE.S1P` + `S1_WEB.ELF` 架构：零改 NAND 纯内存 RTOS↔Linux 桥接 (`ABI v2.5`)
+
+为实现机内高速无线导片、相册缩略图、远程插件操控与星级写入，同时**严格不修改机内 NAND / `30_rootfs1.bin` / `31_rootfs2.bin`**，`REMOTE.S1P`（Slot 4 @ `0x00E90000`）采用纯 RAM 按需自举方案（开机阶段 100% 只读，不触碰 Linux 内存）。
+
+### 7.1 物理共享内存与零修改 Linux 内核自举 (`firmware/linux/s1_kstub.c`)
+- **RTOS 物理直映视角**：RTOS 将 `0x80000000..0x8FFFFFFF` 以 `L1 attr 0x00011C02`（Non-Cacheable）1:1 映射。
+- **已验证安全共享窗口 (`0x81060000..0x810F0FFF`, 580 KiB)**：位于 `slram1`（`0x80700000..0x810FFFFF`）尾部空洞，高于 `31_rootfs2.bin` SquashFS 实际末尾（`0x81052B68`）超过 `53 KiB`，低于 `slram1` 末端超过 `60 KiB`：
+  - `0x81060000`（4 KiB）：`S1BridgeCtrl` 控制与 RPC 邮箱；
+  - `0x81070000`（256 KiB）：回退 RPC 传输窗口；
+  - `0x810B0000`（4 KiB）+ `0x810B1000`（256 KiB）：`S1_WEB.ELF` 暂存区。
+- **单次自卸载自举桩 (`s1_kstub.bin`, `1,276 B`)**：写入 Linux 3.18.18 内核 `_etext` 永久零填充洞（`VA 0xC0498900`, `PA 0x82498900`，空洞 `1,776 B`），通过 SMP 缓存同步临时挂钩 `run_timer_softirq`（`0xC005BD20`）；首次软中断（~10 ms）立即恢复原指令并向 `system_wq` 投递 `kworker`，由内核线程完成：
+  1. 一次性通过 `alloc_pages_exact(0xC0084BE4)` 在 Linux Lowmem（`0x82000000..0x83FFFFFF`）分配持久化 **512 KiB** `pfn_valid == 1` 物理内存；
+  2. 将暂存的 `S1_WEB.ELF` 写入轮转路径 `/tmp/s1_web_0..7`（规避 `dram_sleep` 跨开关机热升级时的 `-ETXTBSY`），`msleep(100)` 等待 `delayed_fput` 后通过 `call_usermodehelper` 拉起守护进程。
+
+### 7.2 7.7 MB/s 高速传输管线 (`S1_WEB.ELF` + `REMOTE.S1P`)
+- **破除 Strongly-Ordered 瓶颈**：Linux `phys_mem_access_prot`（`0xC0016C60`）对非 `pfn_valid` 地址（如 `0x81070000`）强制 `AttrIndx=0`（Strongly-Ordered，单字吞吐约 2 MB/s）；通过 `alloc_pages_exact` 分配 `pfn_valid == 1` 内存后，`/dev/mem O_SYNC` 映射为 `AttrIndx=1`（Normal Non-Cacheable），配合 **32 字节 ARM `ldmia/stmia` 突发拷贝**、**RTOS 512 KiB `s1_heap` DMA 缓存** 与 **先唤醒 Linux 再后台并行预读下一块 512 KiB** 流水线，实测 5G STA 下载大体积 MOV/RAW 稳定 **~7.7 MB/s**（打满 MT6630 5G 纯 Wi-Fi 7.72 MB/s 物理上限；2.4G AP 实测 **3.42 MB/s**）。
+
+### 7.3 核心 v2.5 远程 UI 反射、文本输入拦截与 XMP 原地打星
+- **全插件零侵入同步**：`S1SdkApi` v2.5 新增 `ui_export_tree_json`、`ui_remote_invoke`、`ui_remote_text_query`、`ui_remote_text_submit`。网页触发任何调用 `ui_open_text_input()` 的插件动作时，`s1_ui_mgr.c` 自动拦截并把提示元信息返回给网页弹窗（不弹相机键盘、取景态可用、支持两步连续输入）。
+- **流式零压缩打包与原地 1 字节打星**：`POST /api/zip` 以 ZIP `STORE` 模式 + Data Descriptor + `Transfer-Encoding: chunked` 边读卡边算 IEEE CRC32 输出，零额外内存占用；`GET /api/thumb` 在 128 KiB/512 KiB 读缓冲中做完整 JPEG 标记解析（跳过 `APPn` 段）并同步提取 `<xmp:Rating>` 经 `X-S1-Rating` 返回；`POST /api/rating` 通过 `OPEN_EXISTING + READ_WRITE (mode=2)` 原地仅覆写 `<xmp:Rating>X</xmp:Rating>` 的 1 个数字字节，严格不截断原文件。
+
+---
+
+## 8. 双卡槽加载优先级规则 (`A:` CFexpress vs `B:` SD)
 
 1. **程序与配置（`S1_DK.BIN`, `S1_PLUG.LST`, `*.S1P`, `S1_UD_A/B.BIN`）**：
    - Stage-1 固定按 **`A:` (Slot 1, CFexpress) 优先 → `B:` (Slot 2, SD) 备选** 的顺序寻找 `S1_DK.BIN`。

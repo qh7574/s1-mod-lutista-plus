@@ -95,6 +95,7 @@
 #define S1_VFS_DISP_OPEN_EXISTING  2u
 #define S1_VFS_MODE_READ_ONLY      0u
 #define S1_VFS_MODE_WRITE_ONLY     1u
+#define S1_VFS_MODE_READ_WRITE     2u /* Verified @ 0x00554058: r8=2 (RDWR), non-truncating with OPEN_EXISTING */
 
 /* --- Crypto (real-hardware verified via BACKUP.S1P!) --- */
 #define S1_FW_SHA256_INIT          0x00614CACu
