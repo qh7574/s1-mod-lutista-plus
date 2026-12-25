@@ -784,6 +784,24 @@ static uint32_t find_jpeg_end(const uint8_t *buf, uint32_t len, uint32_t soi) {
     return 0u;
 }
 
+/* Scan header buffer for Panasonic S1 XMP rating tag `<xmp:Rating>X</xmp:Rating>` (X in '0'..'5').
+ * Returns 0..5 if found, or -1 if absent. */
+static int extract_xmp_rating(const uint8_t *buf, uint32_t len) {
+    static const char k_pfx[12] = "<xmp:Rating>";
+    static const char k_sfx[13] = "</xmp:Rating>";
+    for (uint32_t p = 0u; p + 26u <= len; ++p) {
+        if (buf[p] == '<' && buf[p + 1u] == 'x' && buf[p + 4u] == ':' && buf[p + 5u] == 'R') {
+            int ok = 1;
+            for (uint32_t k = 0u; k < 12u; ++k) if (buf[p + k] != (uint8_t)k_pfx[k]) { ok = 0; break; }
+            if (ok && buf[p + 12u] >= '0' && buf[p + 12u] <= '5') {
+                for (uint32_t k = 0u; k < 13u; ++k) if (buf[p + 13u + k] != (uint8_t)k_sfx[k]) { ok = 0; break; }
+                if (ok) return (int)(buf[p + 12u] - '0');
+            }
+        }
+    }
+    return -1;
+}
+
 static int find_embedded_jpeg(const uint8_t *buf, uint32_t len, int prefer_largest,
                               uint32_t *out_soi, uint32_t *out_eoi) {
     uint32_t best_s = 0u, best_e = 0u, best_sz = 0u;
@@ -933,22 +951,77 @@ static void handle_client(int cfd) {
             if (probe_len >= max_cap || got < probe_len) break;
             probe_len = max_cap;
         }
+        int rating = (got >= 32u) ? extract_xmp_rating(s_io_buf, got) : -1;
+        char thdr[128];
+        StrBuf tb = { thdr, 0u, sizeof(thdr) };
+        sb_puts(&tb, "Cache-Control: no-cache\r\n");
+        if (rating >= 0) {
+            sb_puts(&tb, "Access-Control-Expose-Headers: X-S1-Rating\r\nX-S1-Rating: ");
+            sb_u32(&tb, (uint32_t)rating);
+            sb_puts(&tb, "\r\n");
+        }
+        thdr[tb.len] = '\0';
+
         if (eoi > soi + 512u) {
-            send_http_resp_ex(cfd, "200 OK", "image/jpeg",
-                              "Cache-Control: public, max-age=86400\r\n",
-                              s_io_buf + soi, eoi - soi);
+            send_http_resp_ex(cfd, "200 OK", "image/jpeg", thdr, s_io_buf + soi, eoi - soi);
             return;
         }
         /* Small standalone JPG without EXIF thumb: serve directly if <= probe_len */
         if ((sends_ci(fpath, ".jpg") || sends_ci(fpath, ".jpeg")) &&
             got > 0u && g_ctrl->arg1 > 0u && g_ctrl->arg1 <= got &&
             s_io_buf[0] == 0xFFu && s_io_buf[1] == 0xD8u) {
-            send_http_resp_ex(cfd, "200 OK", "image/jpeg",
-                              "Cache-Control: public, max-age=86400\r\n",
-                              s_io_buf, got);
+            send_http_resp_ex(cfd, "200 OK", "image/jpeg", thdr, s_io_buf, got);
             return;
         }
         send_http_resp(cfd, "404 Not Found", "text/plain", "no thumb", 8u);
+        return;
+    }
+
+    /* GET /api/rating?path=... -> Fast XMP rating query (0..5 or -1) */
+    if (seq(method, "GET") && seq(target, "/api/rating")) {
+        char fpath[128];
+        if (!extract_query_param(query, "path", fpath, sizeof(fpath)) || !fpath[0]) {
+            send_http_resp(cfd, "400 Bad Request", "application/json", "{\"rating\":-1}", 13u);
+            return;
+        }
+        uint32_t probe_len = 131072u;
+        if (probe_len > g_data_cap) probe_len = g_data_cap;
+        if (probe_len > sizeof(s_io_buf)) probe_len = sizeof(s_io_buf);
+        int rating = -1;
+        if (bridge_rpc(S1_BR_CMD_READ_FILE, fpath, 0u, probe_len, 0u) == S1_BR_OK && g_ctrl->data_len >= 32u) {
+            uint32_t got = g_ctrl->data_len;
+            if (got > sizeof(s_io_buf)) got = sizeof(s_io_buf);
+            burst_copy_fast(s_io_buf, (const void *)g_data, got);
+            rating = extract_xmp_rating(s_io_buf, got);
+        }
+        char msg[48]; StrBuf mb = { msg, 0u, sizeof(msg) };
+        sb_puts(&mb, "{\"rating\":");
+        if (rating < 0) sb_puts(&mb, "-1");
+        else sb_u32(&mb, (uint32_t)rating);
+        sb_puts(&mb, "}");
+        send_http_resp(cfd, "200 OK", "application/json", msg, mb.len);
+        return;
+    }
+
+    /* POST /api/rating?path=...&v=0..5 -> In-place 1-byte XMP star rating update */
+    if (seq(method, "POST") && seq(target, "/api/rating")) {
+        char fpath[128], vs[8];
+        if (!extract_query_param(query, "path", fpath, sizeof(fpath)) || !fpath[0] ||
+            !extract_query_param(query, "v", vs, sizeof(vs))) {
+            send_http_resp(cfd, "400 Bad Request", "application/json", "{\"ok\":0}", 8u);
+            return;
+        }
+        uint32_t rv = parse_u32(vs);
+        if (rv > 5u) { send_http_resp(cfd, "400 Bad Request", "application/json", "{\"ok\":0}", 8u); return; }
+        int rc = bridge_rpc(S1_BR_CMD_SET_RATING, fpath, rv, 0u, 0u);
+        if (rc == S1_BR_OK) {
+            char msg[64]; StrBuf mb = { msg, 0u, sizeof(msg) };
+            sb_puts(&mb, "{\"ok\":1,\"rating\":"); sb_u32(&mb, rv);
+            sb_puts(&mb, ",\"patched\":"); sb_u32(&mb, g_ctrl->arg1); sb_puts(&mb, "}");
+            send_http_resp(cfd, "200 OK", "application/json", msg, mb.len);
+        } else {
+            send_http_resp(cfd, "400 Bad Request", "application/json", "{\"ok\":0,\"err\":\"no_xmp\"}", 23u);
+        }
         return;
     }
 

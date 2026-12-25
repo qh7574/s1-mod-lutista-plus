@@ -23,7 +23,7 @@
 #define S1_ELF_STAGE_MAX_SIZE   0x00040000u
 
 #define S1_BRIDGE_MAGIC         0x52423153u /* "S1BR" */
-#define S1_BRIDGE_VERSION       11u
+#define S1_BRIDGE_VERSION       15u
 #define S1_ELF_STAGE_MAGIC      0x4C453153u /* "S1EL" */
 
 #define S1_WEB_HTTP_PORT        8080u
@@ -54,6 +54,7 @@
 #define S1_BR_CMD_UI_SET        9u /* Invokes ui_remote_invoke(arg0=plugin, path, arg1=val) */
 #define S1_BR_CMD_WIFI_SAVE    10u /* Persists ap/sta SSID & pass from ctrl into KV */
 #define S1_BR_CMD_UI_TEXT      11u /* Submits remote text input: arg0=ok(0/1), path=text */
+#define S1_BR_CMD_SET_RATING   12u /* In-place 1-byte XMP <xmp:Rating> update: arg0=0..5, path=file */
 
 /* RPC Status codes */
 #define S1_BR_OK                0

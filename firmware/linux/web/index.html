@@ -104,6 +104,7 @@ svg{width:20px;height:20px;stroke:currentColor;fill:none;stroke-width:1.9;stroke
   cursor:pointer;transition:.15s;white-space:nowrap}
 .btn:active{transform:scale(.97)}
 .btn.pri{background:var(--amber);border-color:transparent;color:var(--amber-ink)}
+.btn.amber{background:var(--amber-soft);border-color:transparent;color:var(--amber)}
 .btn.cyan{background:var(--cyan-soft);border-color:transparent;color:var(--cyan)}
 .btn.danger{background:var(--red-soft);border-color:transparent;color:var(--red)}
 .btn.ghost{background:transparent;border-color:transparent;color:var(--muted)}
@@ -172,14 +173,15 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
 @media(min-width:560px){.drv-pills{display:flex;flex-wrap:nowrap;width:auto}.drv-pills .pill{padding:7px 14px}}
 .crumbs{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:13px;font-weight:600;color:var(--muted)}
 .crumbs span{cursor:pointer;padding:3px 7px;border-radius:7px;background:var(--card-hi);color:var(--text)}
-.gallery{display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
-@media(min-width:540px){.gallery{grid-template-columns:repeat(4,1fr);gap:10px}}
-@media(min-width:920px){.gallery{grid-template-columns:repeat(5,1fr);gap:12px}}
+.gallery{display:grid;grid-template-columns:repeat(3,1fr);gap:3px}
+@media(min-width:540px){.gallery{grid-template-columns:repeat(4,1fr);gap:6px}}
+@media(min-width:920px){.gallery{grid-template-columns:repeat(5,1fr);gap:8px}}
 @media(min-width:1120px){.gallery{grid-template-columns:repeat(6,1fr)}}
-.tile{position:relative;aspect-ratio:1/1;border-radius:12px;overflow:hidden;background:var(--card-hi);
+.tile{position:relative;aspect-ratio:1/1;border-radius:8px;overflow:hidden;background:var(--card-hi);
   border:1px solid var(--border);cursor:pointer;transition:transform .16s,border-color .16s}
+@media(min-width:540px){.tile{border-radius:10px}}
 .tile:hover{border-color:var(--amber);transform:translateY(-2px)}
-.tile img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity .25s}
+.tile img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity .25s;transform-origin:center}
 .tile img.ok{opacity:1}
 .tile img.ok+.tile-ph{display:none}
 .tile-ph{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;
@@ -210,15 +212,26 @@ input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:20px;heigh
   display:none;flex-direction:column;gap:10px}
 .sel-bar.open{display:flex}
 .sel-top{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:13px;font-weight:600}
-.sel-acts{display:flex;gap:8px;flex-wrap:wrap}
-.sel-acts .btn{flex:1;min-width:92px}
+.sel-acts{display:flex;gap:6px;flex-wrap:wrap}
+.sel-acts .btn{flex:1;padding:8px 8px;font-size:12.5px}
+.sel-rate{display:none;align-items:center;justify-content:space-between;gap:5px;padding:6px;
+  background:var(--card-hi);border:1px solid var(--border);border-radius:12px}
+.sel-rate.open{display:flex}
+.sel-rate button{flex:1;border:1px solid var(--border);background:var(--card);color:#FACC15;
+  border-radius:9px;padding:7px 4px;font-size:12.5px;font-weight:700;cursor:pointer;transition:.14s;white-space:nowrap}
+.sel-rate button:first-child{color:var(--muted)}
+.sel-rate button:hover,.sel-rate button:active{border-color:var(--amber);background:var(--amber-soft);transform:scale(.97)}
 @media(min-width:820px){
   .sel-bar{left:calc(var(--side-w) + 28px);right:28px;bottom:18px;max-width:780px;margin:0 auto}
 }
-.tile-sz{position:absolute;top:6px;right:6px;font-size:10px;font-weight:700;padding:2px 6px;border-radius:6px;
+.tile-sz{position:absolute;top:5px;right:5px;font-size:10px;font-weight:700;padding:2px 5px;border-radius:5px;
   background:rgba(0,0,0,.58);color:#fff;backdrop-filter:blur(6px);font-variant-numeric:tabular-nums}
-.tile-cap{position:absolute;left:0;right:0;bottom:0;padding:18px 7px 6px;font-size:11px;font-weight:600;color:#fff;
-  background:linear-gradient(transparent,rgba(0,0,0,.78));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.tile-star{position:absolute;right:5px;bottom:24px;font-size:10px;font-weight:800;padding:1px 5px;border-radius:5px;
+  background:rgba(15,18,24,.78);color:#FACC15;backdrop-filter:blur(6px);letter-spacing:.3px;display:none}
+.tile-star.on{display:inline-flex;align-items:center;gap:2px}
+.tile-cap{position:absolute;left:0;right:0;bottom:0;padding:16px 6px 5px;font-size:10.5px;font-weight:600;color:#fff;
+  background:linear-gradient(transparent,rgba(0,0,0,.8));white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.star-txt{color:#FACC15;font-weight:700;margin-left:6px}
 
 /* List View */
 .f-row{display:flex;align-items:center;gap:12px;padding:10px 6px;border-bottom:1px solid var(--border);border-radius:10px}
@@ -259,14 +272,27 @@ pre.log{display:block;width:100%;max-width:100%;background:#090B0F;color:#7EE787
 .dlg-ft{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:14px}
 
 /* Lightbox Modal */
-.modal{position:fixed;inset:0;z-index:50;background:rgba(6,8,12,.92);backdrop-filter:blur(14px);
+.modal{position:fixed;inset:0;z-index:50;background:rgba(6,8,12,.94);backdrop-filter:blur(14px);
   display:none;flex-direction:column;padding:env(safe-area-inset-top) 14px env(safe-area-inset-bottom)}
 .modal.open{display:flex}
 .mod-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 4px;color:#fff}
 .mod-hd b{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.mod-bd{flex:1;min-height:0;display:grid;place-items:center;overflow:hidden}
-.mod-bd img,.mod-bd video{max-width:100%;max-height:100%;border-radius:12px;box-shadow:0 12px 40px rgba(0,0,0,.6)}
-.mod-ft{display:flex;align-items:center;justify-content:center;gap:10px;padding:14px 0}
+.mod-bd{position:relative;flex:1;min-height:0;display:grid;place-items:center;overflow:hidden;touch-action:pan-y;user-select:none}
+.mod-bd img,.mod-bd video{max-width:100%;max-height:100%;border-radius:10px;box-shadow:0 12px 40px rgba(0,0,0,.6);transition:transform .16s ease}
+.mod-nav{position:absolute;top:50%;transform:translateY(-50%);width:40px;height:56px;border-radius:12px;border:none;
+  background:rgba(255,255,255,.12);color:#fff;font-size:26px;display:grid;place-items:center;cursor:pointer;
+  backdrop-filter:blur(8px);transition:.15s;z-index:3}
+.mod-nav:hover{background:rgba(255,255,255,.24)}
+.mod-nav.prev{left:6px}
+.mod-nav.next{right:6px}
+.mod-nav:disabled{opacity:.18;pointer-events:none}
+.mod-ft{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:10px;padding:12px 0}
+.stars-bar{display:inline-flex;align-items:center;gap:2px;background:rgba(255,255,255,.08);
+  padding:4px 8px;border-radius:99px;border:1px solid rgba(255,255,255,.14)}
+.star-btn{border:none;background:none;color:rgba(255,255,255,.32);font-size:21px;line-height:1;
+  padding:4px 5px;cursor:pointer;transition:transform .12s,color .12s}
+.star-btn.on{color:#FACC15;text-shadow:0 0 10px rgba(250,204,21,.45)}
+.star-btn:active{transform:scale(1.22)}
 
 /* Toast */
 .toast{position:fixed;left:50%;bottom:calc(var(--nav-h) + env(safe-area-inset-bottom) + 16px);
@@ -387,10 +413,19 @@ pre.log{display:block;width:100%;max-width:100%;background:#090B0F;color:#7EE787
     <button class="btn sm ghost" onclick="toggleSelMode(false)">完成</button>
   </div>
   <div class="bar" id="selProg" style="margin:0"><div></div></div>
+  <div class="sel-rate" id="selRateRow">
+    <button onclick="batchRateSelected(0)">0 清除</button>
+    <button onclick="batchRateSelected(1)">★1</button>
+    <button onclick="batchRateSelected(2)">★2</button>
+    <button onclick="batchRateSelected(3)">★3</button>
+    <button onclick="batchRateSelected(4)">★4</button>
+    <button onclick="batchRateSelected(5)">★5</button>
+  </div>
   <div class="sel-acts">
-    <button class="btn pri" id="btnZip" onclick="downloadZipSelected()">打包下载 (.zip)</button>
+    <button class="btn pri" id="btnZip" onclick="downloadZipSelected()">打包(.zip)</button>
     <button class="btn cyan" id="btnSeq" onclick="downloadOneByOne()">逐个下载</button>
-    <button class="btn danger" id="btnBDel" style="flex:0 0 auto;min-width:68px" onclick="deleteSelected()">删除</button>
+    <button class="btn amber" id="btnBRate" style="flex:0 0 auto;min-width:54px" onclick="toggleSelRate()">打星</button>
+    <button class="btn danger" id="btnBDel" style="flex:0 0 auto;min-width:54px" onclick="deleteSelected()">删除</button>
   </div>
 </div>
 
@@ -399,6 +434,8 @@ const TITLES=['控制面板','LUT 预设管理','相册与文件','网络与系�
 let CUR_TAB=0,PLUG_IDX=0,TREE=[],DRV='A',CWD='A:\\DCIM',VIEW=(localStorage.getItem('s1_file_view')==='list'?'list':'grid'),FILTER='all',ENTRIES=[];
 let SEL_MODE=false,SEL_SET=new Set(),BATCH_BUSY=false;
 let THUMB_Q=[],THUMB_ACT=0,THUMB_OBS=null,STATUS={};
+const THUMB_CACHE=new Map(),RATINGS=new Map();
+let CUR_MEDIA=[],CUR_IDX=-1,TRIM_CV=null;
 
 /* --- Theme (auto / dark / light) --- */
 const THEMES=['auto','dark','light'];
@@ -660,24 +697,78 @@ async function upLuts(){
 }
 
 /* ==================== TAB 2: GALLERY & FILES ==================== */
+function detectLetterboxScale(img){
+  try{
+    if(!img.naturalWidth||!img.naturalHeight)return 1;
+    /* Only run letterbox detector on embedded EXIF thumbnails (<= 640px) */
+    if(img.naturalWidth>640&&img.naturalHeight>640)return 1;
+    if(!TRIM_CV){TRIM_CV=document.createElement('canvas');TRIM_CV.width=40;TRIM_CV.height=30;}
+    const w=40,h=30,ctx=TRIM_CV.getContext('2d',{willReadFrequently:true});
+    ctx.drawImage(img,0,0,w,h);
+    const d=ctx.getImageData(0,0,w,h).data;
+    const rowDark=y=>{let s=0;for(let x=4;x<w-4;x+=4){const i=(y*w+x)*4;s+=d[i]+d[i+1]+d[i+2];}return s/((w-8)/4)<38;};
+    const colDark=x=>{let s=0;for(let y=3;y<h-3;y+=3){const i=(y*w+x)*4;s+=d[i]+d[i+1]+d[i+2];}return s/((h-6)/3)<38;};
+    let t=0,b=0,l=0,r=0;
+    while(t<8&&rowDark(t))t++;
+    while(b<8&&rowDark(h-1-b))b++;
+    while(l<10&&colDark(l))l++;
+    while(r<10&&colDark(w-1-r))r++;
+    /* Require symmetric bars on BOTH opposing edges so dark night skies never get falsely cropped */
+    const by=Math.min(t,b),bx=Math.min(l,r);
+    let sc=1;
+    if(by>=1)sc=Math.max(sc,h/(h-2*by-1.1));
+    if(bx>=1)sc=Math.max(sc,w/(w-2*bx-1.1));
+    return Math.min(1.42,sc);
+  }catch(_){return 1;}
+}
+function applyRatingToDom(fp,rt){
+  RATINGS.set(fp,rt);
+  document.querySelectorAll('[data-star-fp]').forEach(el=>{
+    if(el.dataset.starFp===fp){
+      el.textContent=rt>0?('★'+rt):'';
+      el.classList.toggle('on',rt>0);
+    }
+  });
+}
 function enqueueThumb(img,fp){
+  const hit=THUMB_CACHE.get(fp);
+  if(hit){
+    img.src=hit.url;
+    if(hit.scale>1.01)img.style.transform=`scale(${hit.scale.toFixed(3)})`;
+    img.classList.add('ok');
+    if(RATINGS.has(fp))applyRatingToDom(fp,RATINGS.get(fp));
+    return;
+  }
   THUMB_Q.push({img,fp});pumpThumbs();
+}
+async function loadThumbJob(job){
+  try{
+    let r=await fetch('/api/thumb?rt=1&path='+encodeURIComponent(job.fp),{cache:'no-store'});
+    if(!r.ok&&isJpg(job.fp))r=await fetch('/api/file?path='+encodeURIComponent(job.fp));
+    if(!r.ok)throw new Error('no thumb');
+    const rh=r.headers.get('X-S1-Rating');
+    if(rh!==null){
+      const rv=parseInt(rh,10);
+      if(!isNaN(rv)&&rv>=0&&rv<=5)applyRatingToDom(job.fp,rv);
+    }
+    const blob=await r.blob();
+    const url=URL.createObjectURL(blob);
+    job.img.onload=()=>{
+      const sc=detectLetterboxScale(job.img);
+      if(sc>1.01)job.img.style.transform=`scale(${sc.toFixed(3)})`;
+      THUMB_CACHE.set(job.fp,{url,scale:sc});
+      job.img.classList.add('ok');
+    };
+    job.img.src=url;
+  }catch(_){}
+  THUMB_ACT--;pumpThumbs();
 }
 function pumpThumbs(){
   while(THUMB_ACT<2&&THUMB_Q.length){
     const job=THUMB_Q.shift();
     if(!job.img.isConnected)continue;
     THUMB_ACT++;
-    job.img.onload=()=>{job.img.classList.add('ok');THUMB_ACT--;pumpThumbs();};
-    job.img.onerror=()=>{
-      if(!job.img.dataset.fb&&/\.jpe?g$/i.test(job.fp)){
-        job.img.dataset.fb='1';
-        job.img.src='/api/file?path='+encodeURIComponent(job.fp);
-        return;
-      }
-      THUMB_ACT--;pumpThumbs();
-    };
-    job.img.src='/api/thumb?path='+encodeURIComponent(job.fp);
+    loadThumbJob(job);
   }
 }
 function resetThumbs(){
@@ -697,6 +788,7 @@ function goUp(){
 function getFilteredFiles(){
   return ENTRIES.filter(x=>{
     if(x.dir)return false;
+    if(FILTER==='star')return (RATINGS.get(fullPath(x.name))||0)>0;
     if(FILTER==='jpg')return isJpg(x.name);
     if(FILTER==='raw')return isRaw(x.name);
     if(FILTER==='vid')return isVid(x.name);
@@ -707,11 +799,39 @@ function getFilteredFiles(){
 function fullPath(name){return CWD.endsWith('\\')?CWD+name:CWD+'\\'+name;}
 function toggleSelMode(force){
   SEL_MODE=(typeof force==='boolean')?force:!SEL_MODE;
-  if(!SEL_MODE)SEL_SET.clear();
+  if(!SEL_MODE){
+    SEL_SET.clear();
+    const rr=document.getElementById('selRateRow');if(rr)rr.classList.remove('open');
+  }
   const btn=document.querySelector('[data-sel]');
   if(btn){btn.classList.toggle('pri',SEL_MODE);btn.textContent=SEL_MODE?'取消多选':'多选';}
   updateSelBar();
   if(CUR_TAB===2)renderFiles();
+}
+function toggleSelRate(){
+  const rr=document.getElementById('selRateRow');
+  if(rr)rr.classList.toggle('open');
+}
+async function batchRateSelected(v){
+  if(BATCH_BUSY||!SEL_SET.size)return;
+  const items=ENTRIES.filter(x=>!x.dir&&isImg(x.name)&&SEL_SET.has(fullPath(x.name)));
+  if(!items.length){toast('选中项中没有可打星的照片（JPG/RAW）');return;}
+  const rr=document.getElementById('selRateRow');if(rr)rr.classList.remove('open');
+  BATCH_BUSY=true;updateSelBar();
+  const pb=document.getElementById('selProg');pb.style.display='block';pb.firstChild.style.width='0%';
+  let ok=0;
+  for(let i=0;i<items.length;i++){
+    const x=items[i],fp=fullPath(x.name);
+    document.getElementById('selInfo').textContent=`正在打星 ${i+1}/${items.length}：${x.name}`;
+    try{
+      const r=await fetch(`/api/rating?path=${encodeURIComponent(fp)}&v=${v}`,{method:'POST'});
+      const j=await r.json();
+      if(r.ok&&j.ok){applyRatingToDom(fp,v);ok++;}
+    }catch(_){}
+    pb.firstChild.style.width=(((i+1)*100)/items.length)+'%';
+  }
+  pb.style.display='none';BATCH_BUSY=false;updateSelBar();
+  toast(v>0?`已将 ${ok}/${items.length} 张照片标为 ★${v}`:`已清除 ${ok}/${items.length} 张照片星级`);
 }
 function togglePick(fp,el){
   if(SEL_SET.has(fp))SEL_SET.delete(fp);else SEL_SET.add(fp);
@@ -735,7 +855,7 @@ function updateSelBar(){
   document.getElementById('selInfo').textContent=cnt?`已选 ${cnt} 项 · ${fmtSz(bytes)}`:'点击文件勾选';
   const allPicked=files.length>0&&files.every(x=>SEL_SET.has(fullPath(x.name)));
   document.getElementById('selAllBtn').textContent=allPicked?'全不选':'全选';
-  ['btnZip','btnSeq','btnBDel'].forEach(id=>{document.getElementById(id).disabled=(cnt===0||BATCH_BUSY);});
+  ['btnZip','btnSeq','btnBRate','btnBDel'].forEach(id=>{document.getElementById(id).disabled=(cnt===0||BATCH_BUSY);});
 }
 function downloadZipSelected(){
   if(BATCH_BUSY||!SEL_SET.size)return;
@@ -820,16 +940,17 @@ async function ls(){
         <input type=file id=ff style="display:none" onchange="upFile()">
       </div>
     </div>
-    <div class=toolbar style="margin:0">
+    <div class=toolbar style="margin-bottom:8px">
       <div class=crumbs><button class="btn sm" onclick="goUp()">↑ 上级</button> ${crumbs}</div>
-      <div style="display:flex;gap:5px;flex-wrap:wrap">
-        <button class="btn sm ${FILTER==='all'?'pri':''}" data-flt="all" onclick="setFilter('all')">全部</button>
-        <button class="btn sm ${FILTER==='jpg'?'pri':''}" data-flt="jpg" onclick="setFilter('jpg')">JPG</button>
-        <button class="btn sm ${FILTER==='raw'?'pri':''}" data-flt="raw" onclick="setFilter('raw')">RAW</button>
-        <button class="btn sm ${FILTER==='vid'?'pri':''}" data-flt="vid" onclick="setFilter('vid')">视频</button>
-        <button class="btn sm ${FILTER==='oth'?'pri':''}" data-flt="oth" onclick="setFilter('oth')">其他</button>
-        <button class="btn sm" onclick="ls()">刷新</button>
-      </div>
+      <button class="btn sm" onclick="THUMB_CACHE.clear();ls()">刷新</button>
+    </div>
+    <div style="display:flex;gap:5px;flex-wrap:wrap">
+      <button class="btn sm ${FILTER==='all'?'pri':''}" data-flt="all" onclick="setFilter('all')">全部</button>
+      <button class="btn sm ${FILTER==='jpg'?'pri':''}" data-flt="jpg" onclick="setFilter('jpg')">JPG</button>
+      <button class="btn sm ${FILTER==='raw'?'pri':''}" data-flt="raw" onclick="setFilter('raw')">RAW</button>
+      <button class="btn sm ${FILTER==='vid'?'pri':''}" data-flt="vid" onclick="setFilter('vid')">视频</button>
+      <button class="btn sm ${FILTER==='star'?'pri':''}" data-flt="star" onclick="setFilter('star')">星级</button>
+      <button class="btn sm ${FILTER==='oth'?'pri':''}" data-flt="oth" onclick="setFilter('oth')">其他</button>
     </div>
   </div>
   <div id=fbox><div class=card>正在读取目录...</div></div>`;
@@ -864,13 +985,14 @@ function renderFiles(){
   const box=document.getElementById('fbox');
   const items=ENTRIES.filter(x=>{
     if(x.dir)return FILTER==='all';
+    if(FILTER==='star')return (RATINGS.get(fullPath(x.name))||0)>0;
     if(FILTER==='jpg')return isJpg(x.name);
     if(FILTER==='raw')return isRaw(x.name);
     if(FILTER==='vid')return isVid(x.name);
     if(FILTER==='oth')return !isJpg(x.name)&&!isRaw(x.name)&&!isVid(x.name);
     return true;
   });
-  if(!items.length){box.innerHTML='<div class=card style="text-align:center;color:var(--muted);padding:28px">当前筛选下暂无文件</div>';return;}
+  if(!items.length){box.innerHTML='<div class=card style="text-align:center;color:var(--muted);padding:28px">当前筛选下暂无文件</div>';updateSelBar();return;}
 
   if(VIEW==='grid'){
     const g=document.createElement('div');g.className='gallery';
@@ -878,6 +1000,7 @@ function renderFiles(){
     items.forEach(x=>{
       const fp=fullPath(x.name);
       const picked=!x.dir&&SEL_SET.has(fp);
+      const rt=RATINGS.get(fp)||0;
       const t=document.createElement('div');
       t.className='tile'+(x.dir?' tile-dir':isVid(x.name)?' tile-vid':'')+(SEL_MODE&&!x.dir?' sel-on':'')+(picked?' sel':'');
       if(x.dir){
@@ -885,12 +1008,12 @@ function renderFiles(){
         t.onclick=()=>goDir(fp);
       }else{
         const imgFile=isImg(x.name),rawFile=isRaw(x.name),vidFile=isVid(x.name);
-        const tag=rawFile?'<span class="tile-tag raw">RAW</span>':vidFile?'<span class="tile-tag mov">VIDEO</span>':'';
+        const tag=rawFile?'<span class="tile-tag raw">RAW</span>':vidFile?'<span class="tile-tag mov">VID</span>':'';
         const chkHtml=SEL_MODE?`<div class=chk>${chkSvg}</div>`:'';
         const icon=vidFile
           ?'<svg viewBox="0 0 24 24"><polygon points="5 3 19 12 5 21 5 3"/></svg>'
           :'<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
-        t.innerHTML=`<div class=tile-ph>${icon}</div>${chkHtml}${tag}<span class=tile-sz>${fmtSz(x.size)}</span><div class=tile-cap>${esc(x.name)}</div>`;
+        t.innerHTML=`<div class=tile-ph>${icon}</div>${chkHtml}${tag}<span class=tile-sz>${fmtSz(x.size)}</span><span class="tile-star${rt>0?' on':''}" data-star-fp="${esc(fp)}">${rt>0?'★'+rt:''}</span><div class=tile-cap>${esc(x.name)}</div>`;
         if(imgFile){
           const im=document.createElement('img');im.dataset.fp=fp;im.alt=x.name;
           t.insertBefore(im,t.firstChild);THUMB_OBS.observe(im);
@@ -906,6 +1029,7 @@ function renderFiles(){
     items.forEach(x=>{
       const fp=fullPath(x.name);
       const picked=!x.dir&&SEL_SET.has(fp);
+      const rt=RATINGS.get(fp)||0;
       const r=document.createElement('div');r.className='f-row'+(picked?' sel':'');
       if(SEL_MODE&&!x.dir){
         const ck=document.createElement('div');ck.className='chk';ck.innerHTML=chkSvg;r.append(ck);
@@ -921,7 +1045,7 @@ function renderFiles(){
         ico.style.color='var(--muted)';ico.innerHTML='<svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/></svg>';
       }
       const meta=document.createElement('div');meta.className='f-meta';
-      meta.innerHTML=`<b>${esc(x.name)}</b><small>${x.dir?'文件夹':fmtSz(x.size)}</small>`;
+      meta.innerHTML=`<b>${esc(x.name)}</b><small>${x.dir?'文件夹':fmtSz(x.size)}<span class="star-txt${rt>0?' on':''}" data-star-fp="${esc(fp)}">${rt>0?'★'+rt:''}</span></small>`;
       if(SEL_MODE&&!x.dir){
         r.style.cursor='pointer';
         r.onclick=()=>togglePick(fp,r);
@@ -944,30 +1068,124 @@ function renderFiles(){
 }
 
 function openMedia(fp,x){
-  const m=document.getElementById('modal'),bd=document.getElementById('modBody'),ft=document.getElementById('modFoot');
-  document.getElementById('modTitle').textContent=`${x.name} · ${fmtSz(x.size)}`;
+  CUR_MEDIA=getFilteredFiles();
+  CUR_IDX=CUR_MEDIA.findIndex(it=>fullPath(it.name)===fp);
+  if(CUR_IDX<0){CUR_MEDIA=[x];CUR_IDX=0;}
+  renderModalAt(CUR_IDX);
+  document.getElementById('modal').classList.add('open');
+}
+function navModal(delta){
+  if(!CUR_MEDIA.length)return;
+  const ni=CUR_IDX+delta;
+  if(ni<0||ni>=CUR_MEDIA.length)return;
+  CUR_IDX=ni;
+  renderModalAt(CUR_IDX);
+}
+async function setStarRating(fp,n){
+  const cur=RATINGS.get(fp)||0;
+  const target=(cur===n)?0:n;
+  try{
+    const r=await fetch(`/api/rating?path=${encodeURIComponent(fp)}&v=${target}`,{method:'POST'});
+    const j=await r.json();
+    if(r.ok&&j.ok){
+      applyRatingToDom(fp,target);
+      renderModalStars(fp);
+      toast(target>0?`已标记 ★${target}（已写入原文件 XMP）`:'已取消星级标记');
+    }else{
+      toast('该文件不含机内 XMP 星级字段');
+    }
+  }catch(_){toast('标星写入失败');}
+}
+function renderModalStars(fp){
+  const bar=document.getElementById('modStars');if(!bar)return;
+  const cur=RATINGS.get(fp)||0;
+  bar.querySelectorAll('.star-btn').forEach((b,i)=>b.classList.toggle('on',i<cur));
+}
+function renderModalAt(idx){
+  const x=CUR_MEDIA[idx],fp=fullPath(x.name);
+  const bd=document.getElementById('modBody'),ft=document.getElementById('modFoot');
+  document.getElementById('modTitle').textContent=`${idx+1}/${CUR_MEDIA.length} · ${x.name} · ${fmtSz(x.size)}`;
   const u='/api/file?path='+encodeURIComponent(fp);
-  if(/\.jpe?g$/i.test(x.name)){
-    bd.innerHTML=`<img src="${u}" alt="${esc(x.name)}">`;
+  let mediaHtml='';
+  if(isJpg(x.name)){
+    mediaHtml=`<img id="modImg" src="${u}" alt="${esc(x.name)}">`;
   }else if(isRaw(x.name)){
-    bd.innerHTML=`<img src="/api/thumb?path=${encodeURIComponent(fp)}&hd=1" alt="${esc(x.name)}">`;
+    mediaHtml=`<img id="modImg" src="/api/thumb?path=${encodeURIComponent(fp)}&hd=1" alt="${esc(x.name)}">`;
   }else if(isVid(x.name)){
-    bd.innerHTML=`<video src="${u}" controls autoplay playsinline></video>`;
+    mediaHtml=`<video src="${u}" controls autoplay playsinline></video>`;
   }else{
-    bd.innerHTML=`<div style="color:#fff;text-align:center"><div style="font-size:18px;font-weight:700;margin-bottom:6px">${esc(x.name)}</div><div style="opacity:.7">${fmtSz(x.size)}</div></div>`;
+    mediaHtml=`<div style="color:#fff;text-align:center"><div style="font-size:18px;font-weight:700;margin-bottom:6px">${esc(x.name)}</div><div style="opacity:.7">${fmtSz(x.size)}</div></div>`;
   }
+  const prevDis=idx<=0?' disabled':'',nextDis=idx>=CUR_MEDIA.length-1?' disabled':'';
+  const navHtml=CUR_MEDIA.length>1
+    ?`<button class="mod-nav prev"${prevDis} onclick="navModal(-1)" aria-label="上一张">‹</button><button class="mod-nav next"${nextDis} onclick="navModal(1)" aria-label="下一张">›</button>`:'';
+  bd.innerHTML=mediaHtml+navHtml;
+
+  /* Silent preload next image for silky-smooth swiping */
+  if(idx+1<CUR_MEDIA.length){
+    const nx=CUR_MEDIA[idx+1],nfp=fullPath(nx.name);
+    if(isJpg(nx.name)){const p=new Image();p.src='/api/file?path='+encodeURIComponent(nfp);}
+    else if(isRaw(nx.name)){const p=new Image();p.src='/api/thumb?path='+encodeURIComponent(nfp)+'&hd=1';}
+  }
+
   ft.innerHTML='';
+  if(isImg(x.name)){
+    const sb=document.createElement('div');sb.className='stars-bar';sb.id='modStars';
+    for(let s=1;s<=5;s++){
+      const b=document.createElement('button');b.className='star-btn';b.textContent='★';
+      b.title=`标为 ${s} 星（再点取消）`;b.onclick=()=>setStarRating(fp,s);
+      sb.append(b);
+    }
+    ft.append(sb);
+    renderModalStars(fp);
+    if(!RATINGS.has(fp)){
+      fetch('/api/rating?path='+encodeURIComponent(fp),{cache:'no-store'}).then(r=>r.json()).then(j=>{
+        if(j&&typeof j.rating==='number'&&j.rating>=0){applyRatingToDom(fp,j.rating);renderModalStars(fp);}
+      }).catch(()=>{});
+    }
+  }
   const dl=document.createElement('button');dl.className='btn pri';dl.textContent='下载';
   dl.onclick=()=>location.href='/api/file?dl=1&path='+encodeURIComponent(fp);
   const rm=document.createElement('button');rm.className='btn danger';rm.textContent='删除';
   rm.onclick=async()=>{if(await delFile(fp,x.name))closeModal();};
   ft.append(dl,rm);
-  m.classList.add('open');
 }
 function closeModal(){
   const m=document.getElementById('modal');m.classList.remove('open');
   document.getElementById('modBody').innerHTML='';
 }
+/* Lightbox touch horizontal swipe + keyboard left/right/esc */
+(()=>{
+  const bd=document.getElementById('modBody');
+  let sx=0,sy=0,dx=0,swiping=false;
+  bd.addEventListener('touchstart',e=>{
+    if(e.touches.length!==1)return;
+    sx=e.touches[0].clientX;sy=e.touches[0].clientY;dx=0;swiping=true;
+  },{passive:true});
+  bd.addEventListener('touchmove',e=>{
+    if(!swiping||e.touches.length!==1)return;
+    const mx=e.touches[0].clientX-sx,my=e.touches[0].clientY-sy;
+    if(Math.abs(mx)>Math.abs(my)*1.2&&Math.abs(mx)>10){
+      dx=mx;
+      const im=document.getElementById('modImg');
+      if(im){im.style.transition='none';im.style.transform=`translateX(${dx*0.65}px)`;}
+    }
+  },{passive:true});
+  bd.addEventListener('touchend',()=>{
+    if(!swiping)return;swiping=false;
+    const im=document.getElementById('modImg');
+    if(im){im.style.transition='';im.style.transform='';}
+    if(dx<-45)navModal(1);
+    else if(dx>45)navModal(-1);
+    dx=0;
+  });
+  document.addEventListener('keydown',e=>{
+    if(!document.getElementById('modal').classList.contains('open'))return;
+    if(e.key==='ArrowLeft')navModal(-1);
+    else if(e.key==='ArrowRight')navModal(1);
+    else if(e.key==='Escape')closeModal();
+  });
+})();
 async function delFile(fp,name){
   if(!confirm('确定删除 '+name+' ?'))return false;
   const r=await fetch('/api/file?path='+encodeURIComponent(fp),{method:'DELETE'});

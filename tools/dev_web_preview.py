@@ -153,6 +153,11 @@ MOCK_WIFI = {
     "sta_ssid": "iPhone-5G", "sta_pass": "********",
     "ip": "192.168.43.128", "wifi_state": 3,
 }
+MOCK_RATINGS = {
+    "A:\\DCIM\\P1028908.JPG": 5,
+    "A:\\DCIM\\P1028906.RW2": 3,
+    "A:\\DCIM\\P1028904.JPG": 4,
+}
 
 def make_mock_thumb_svg(name: str) -> bytes:
     h = sum(ord(c) for c in name) % 360
@@ -206,9 +211,19 @@ class Handler(BaseHTTPRequestHandler):
             p = qs.get("path", ["A:\\DCIM"])[0].rstrip("\\")
             key = p + "\\" if len(p) == 2 else p
             self.send_bytes(200, "application/json", json.dumps(MOCK_DIRS.get(key, MOCK_DIRS["A:\\DCIM"])).encode())
+        elif u.path == "/api/rating":
+            p = qs.get("path", [""])[0]
+            self.send_bytes(200, "application/json", json.dumps({"rating": MOCK_RATINGS.get(p, 0)}).encode())
         elif u.path == "/api/thumb":
             p = qs.get("path", ["IMG"])[0]
-            self.send_bytes(200, "image/svg+xml", make_mock_thumb_svg(p))
+            data = make_mock_thumb_svg(p)
+            self.send_response(200)
+            self.send_header("Content-Type", "image/svg+xml")
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("X-S1-Rating", str(MOCK_RATINGS.get(p, 0)))
+            self.send_header("Access-Control-Expose-Headers", "X-S1-Rating")
+            self.end_headers()
+            self.wfile.write(data)
         elif u.path == "/api/file":
             p = qs.get("path", [""])[0]
             if p.upper().endswith("LIST.TXT"):
@@ -231,6 +246,12 @@ class Handler(BaseHTTPRequestHandler):
         qs = parse_qs(u.query)
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n) if n > 0 else b""
+        if u.path == "/api/rating":
+            p = qs.get("path", [""])[0]
+            v = max(0, min(5, int(qs.get("v", ["0"])[0])))
+            MOCK_RATINGS[p] = v
+            self.send_bytes(200, "application/json", json.dumps({"ok": 1, "rating": v, "patched": 1}).encode())
+            return
         if u.path == "/api/zip":
             txt = body.decode("utf-8", errors="ignore")
             if txt.startswith("paths="): txt = unquote_plus(txt[6:])

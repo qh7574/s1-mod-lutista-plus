@@ -541,6 +541,64 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
         save_wifi_cfg_kv();
         sync_wifi_cfg_to_ctrl(ctrl);
         st = S1_BR_OK;
+    } else if (cmd == S1_BR_CMD_SET_RATING) {
+        uint32_t new_r = ctrl->arg0;
+        if (new_r > 5u || !g_api->vfs_seek64) {
+            st = S1_BR_ERR_INVAL;
+        } else {
+            rcache_close();
+            uint32_t h[8];
+            if (g_api->vfs_open64(h, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_WRITE) == 0) {
+                uint8_t *rbuf = s_dma_buf ? s_dma_buf : s_io_chunk;
+                uint32_t rcap = s_dma_buf ? ((s_dma_cap > 131072u) ? 131072u : s_dma_cap) : S1_IO_CHUNK_SIZE;
+                uint32_t hits[4];
+                uint32_t nhits = 0u;
+                uint32_t scan_off = 0u;
+                static const char k_pfx[12] = "<xmp:Rating>";
+                static const char k_sfx[13] = "</xmp:Rating>";
+                while (scan_off < 131072u && nhits < 4u) {
+                    uint32_t want = 131072u - scan_off;
+                    if (want > rcap) want = rcap;
+                    (void)g_api->vfs_seek64(h, (int64_t)scan_off, S1_FS_SEEK_SET);
+                    g_api->dcache_clean_inv((uint32_t)(uintptr_t)rbuf, want);
+                    int32_t n = g_api->vfs_read64(h, rbuf, want);
+                    if (n <= 25) break;
+                    g_api->dcache_clean_inv((uint32_t)(uintptr_t)rbuf, (uint32_t)n);
+                    uint32_t got = (uint32_t)n;
+                    for (uint32_t p = 0u; p + 26u <= got && nhits < 4u; ++p) {
+                        if (rbuf[p] == '<' && rbuf[p + 1u] == 'x' && rbuf[p + 4u] == ':' && rbuf[p + 5u] == 'R') {
+                            int ok = 1;
+                            for (uint32_t k = 0u; k < 12u; ++k) if (rbuf[p + k] != (uint8_t)k_pfx[k]) { ok = 0; break; }
+                            if (ok && rbuf[p + 12u] >= '0' && rbuf[p + 12u] <= '5') {
+                                for (uint32_t k = 0u; k < 13u; ++k) if (rbuf[p + 13u + k] != (uint8_t)k_sfx[k]) { ok = 0; break; }
+                                if (ok) {
+                                    uint32_t abs_p = scan_off + p + 12u;
+                                    int dup = 0;
+                                    for (uint32_t j = 0u; j < nhits; ++j) if (hits[j] == abs_p) dup = 1;
+                                    if (!dup) hits[nhits++] = abs_p;
+                                }
+                            }
+                        }
+                    }
+                    if (got < want || scan_off + got >= 131072u || got <= 32u) break;
+                    scan_off += got - 32u;
+                }
+                uint32_t patched = 0u;
+                for (uint32_t j = 0u; j < nhits; ++j) {
+                    s_io_chunk[0] = (uint8_t)('0' + new_r);
+                    g_api->dcache_clean((uint32_t)(uintptr_t)s_io_chunk, 64u);
+                    if (g_api->vfs_seek64(h, (int64_t)hits[j], S1_FS_SEEK_SET) >= 0 &&
+                        FW_VFS_WRITE64(h, s_io_chunk, 1u) == 1) {
+                        patched++;
+                    }
+                }
+                g_api->vfs_close64(h);
+                ctrl->arg1 = patched;
+                st = (patched > 0u) ? S1_BR_OK : S1_BR_ERR_UNSUP;
+            } else {
+                st = S1_BR_ERR_OPEN;
+            }
+        }
     }
 
     ctrl->status   = st;
