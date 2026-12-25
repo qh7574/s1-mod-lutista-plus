@@ -122,7 +122,19 @@ python3 -B tools/bake_s1l.py --samples-dir ./sample_luts
 
 - `--grid` 支持 `17`（默认，约 23 KiB，L1 缓存命中极佳）或 `33`（约 147 KiB，精细梯度）。
 - `--style` 支持的格调标签（同时兼容 `.cube` 首部 `#LUMIXPHOTOSTYLE <TAG>`）：`STD`、`VIVD`、`NAT`、`FLAT`、`LAND`、`PORT`、`MONO`、`LMONO`、`LMONOD`、`CNED`/`CNED2`、`CNEV`/`CNEV2`、`709L`、`VLOG`/`V-LOG`、`HLG`/`2100HLG`。
-- 更多装卡布局与机内操作说明请参见 [`USER_GUIDE.md`](USER_GUIDE.md)。
+
+#### LUT 文件格式与 `LIST.TXT` 清单（必读）
+
+- **支持格式**：`.CUBE` / `.CUB`（Adobe 3D LUT，`LUT_3D_SIZE` 9/17/33/65）、`.VLT`（松下 12-bit LUT）、`.S1L` / `.S5L`（预烘焙二进制高速包，免机内建缓存即插即用）。单卡目录最多合计收录 **128 个**（`A:` 与 `B:` 合并去重，`A:` 优先）。
+- **为什么需要 `LUT\LIST.TXT`**：DC-S1 的 Linux 文件系统服务（`dfs` `cmd 26`）在目录枚举时硬编码了 **8.3 短文件名过滤**（总长 `≤12`、主名 `≤8`、扩展名 `≤3`），会自动忽略 **`.cube`（4 位扩展名）**、长文件名及含空格/中文的文件名；但底层 `vfs_open64` 原生支持完整长文件名与 `.cube`。在 `LUT\` 下放置 **`LIST.TXT`** 即可绕过目录枚举限制，让所有长名/中文/`.cube` 文件正常显示并加载（若全部改为 8.3 短名如 `KODAK23.S1L`、`CINE1.CUB` 则无需 `LIST.TXT`）。
+- **`LIST.TXT` 格式示例**（UTF-8，每行一条，支持 `#` 注释与 `|自定义显示名`）：
+  ```text
+  # 每行写一个完整文件名，可选用 | 指定机内显示名称（最多约 10 个汉字）
+  Kodak 2383 Warm.cube|柯达2383
+  Fuji Eterna Vlog.cube|富士电影感
+  KODAK23.S1L
+  ```
+- 完整装卡布局、双卡槽规则与机内操作说明请参见 [`USER_GUIDE.md`](USER_GUIDE.md)。
 
 ### 3. GPU080 QEMU 端到端 UI 验收（可选）
 
