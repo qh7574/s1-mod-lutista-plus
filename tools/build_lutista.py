@@ -524,15 +524,15 @@ def main() -> None:
         b"LUT.S1P\r\n"
         b"UNLOCK.S1P\r\n"
         b"TOOLS.S1P\r\n"
-        b"BACKUP.S1P\r\n"
         b"REMOTE.S1P\r\n"
+        b"BACKUP.S1P\r\n"
     )
 
     # Generate sample LUTs under out/sd_card/LUT/ for immediate QEMU & first-boot testing
     run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(SD_OUT / "LUT")])
 
     sums = []
-    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P", "BACKUP.S1P", "REMOTE.S1P", "S1_WEB.ELF"]:
+    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P", "REMOTE.S1P", "BACKUP.S1P", "S1_WEB.ELF"]:
         h = hashlib.sha256((SD_OUT / fn).read_bytes()).hexdigest()
         sums.append(f"{h}  {fn}")
     (SD_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")

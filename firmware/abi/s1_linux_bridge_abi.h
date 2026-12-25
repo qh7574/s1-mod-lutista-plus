@@ -23,7 +23,7 @@
 #define S1_ELF_STAGE_MAX_SIZE   0x00040000u
 
 #define S1_BRIDGE_MAGIC         0x52423153u /* "S1BR" */
-#define S1_BRIDGE_VERSION       15u
+#define S1_BRIDGE_VERSION       17u
 #define S1_ELF_STAGE_MAGIC      0x4C453153u /* "S1EL" */
 
 #define S1_WEB_HTTP_PORT        8080u

@@ -358,13 +358,17 @@ static const char k_sta_run_cmd[] =
     "ifconfig wlan0 up; "
     "mkdir -p /var/run/wpa_supplicant /var/db; "
     "/usr/pvc/bin/wpa_supplicant -B -Dnl80211 -iwlan0 -c/tmp/s1_wpa.conf >/tmp/s1_wpa.log 2>&1; "
-    "i=0; while [ $i -lt 18 ]; do "
+    "i=0; while [ $i -lt 20 ]; do "
     "  /usr/pvc/bin/wpa_cli -iwlan0 status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && break; "
     "  sleep 1; i=$((i+1)); "
     "done; "
+    "sleep 1; "
     "ST=$(/usr/pvc/bin/wpa_cli -iwlan0 status 2>/dev/null | tr '\\n' ' '); "
     "echo \"[s1_sta] $ST\" > /dev/kmsg 2>/dev/null; "
-    "/sbin/dhcpcd -L -t 15 wlan0 >/tmp/s1_dhcpcd.log 2>&1 || /sbin/dhclient -1 wlan0 >/tmp/s1_dhcpcd.log 2>&1; "
+    "/sbin/dhcpcd -L -t 20 wlan0 >/tmp/s1_dhcpcd.log 2>&1; "
+    "if ! ifconfig wlan0 2>/dev/null | grep -q 'inet addr:'; then "
+    "  sleep 1; /sbin/dhclient -1 wlan0 >/tmp/s1_dhcpcd.log 2>&1 || /sbin/dhcpcd -L -t 10 wlan0 >>/tmp/s1_dhcpcd.log 2>&1; "
+    "fi; "
     "LG=$(head -n 4 /tmp/s1_wpa.log /tmp/s1_dhcpcd.log 2>/dev/null | tr '\\n' ' '); "
     "echo \"[s1_sta_log] $LG\" > /dev/kmsg 2>/dev/null";
 
@@ -419,11 +423,16 @@ static void handle_wifi_control(void) {
         write_tmp_file("/tmp/s1_wpa.conf", conf, b.len);
         run_sh_cmd(k_sta_run_cmd);
         char ip[24];
-        if (get_iface_ipv4("wlan0", ip) == 0 && ip[0]) {
+        int got_ip = 0;
+        for (int tries = 0; tries < 20; ++tries) {
+            if (get_iface_ipv4("wlan0", ip) == 0 && ip[0]) { got_ip = 1; break; }
+            sleep_ms(250u);
+        }
+        if (got_ip) {
             cstr_to_vol(g_ctrl->ip_str, sizeof(g_ctrl->ip_str), ip);
             g_ctrl->wifi_state = S1_WIFI_ST_STA_UP;
         } else {
-            g_ctrl->wifi_state = S1_WIFI_ST_STARTING;
+            g_ctrl->wifi_state = S1_WIFI_ST_ERR;
         }
     } else if (want == S1_WIFI_CMD_STOP) {
         run_sh_cmd(k_wifi_stop_cmd);

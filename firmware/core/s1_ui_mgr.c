@@ -413,6 +413,24 @@ int s1_ui_wrap_two_lines(const char *s, uint8_t sz, int32_t max_px,
     if (line2 && cap2) line2[0] = '\0';
     if (!s || !s[0] || !line1 || cap1 < 4u || !line2 || cap2 < 4u) return 0;
 
+    /* Honor explicit '\n' hard line break (e.g. "已连接 AP模式\n192.168.54.1:8080") */
+    for (uint32_t nl = 0u; s[nl]; ++nl) {
+        if (s[nl] == '\n') {
+            char tmp1[128];
+            uint32_t c1 = (nl < sizeof(tmp1) - 1u) ? nl : (uint32_t)(sizeof(tmp1) - 1u);
+            for (uint32_t i = 0u; i < c1; ++i) tmp1[i] = s[i];
+            tmp1[c1] = '\0';
+            ui_fit_utf8_line(tmp1, sz, max_px, line1, cap1);
+            const char *rest = s + nl + 1u;
+            while (*rest == '\n') rest++;
+            if (*rest) {
+                ui_fit_utf8_line(rest, sz, max_px, line2, cap2);
+                return line2[0] ? 2 : 1;
+            }
+            return 1;
+        }
+    }
+
     int32_t tot_px = 0;
     uint32_t tot_len = 0u;
     while (s[tot_len]) {

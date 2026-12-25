@@ -77,6 +77,7 @@ static uint8_t   g_bridge_active = 0u;
 static S1SchedId g_sched_id      = S1_SCHED_INVALID_ID;
 static int32_t   g_launch_err    = 0;
 static uint32_t  g_last_wifi_st  = S1_WIFI_ST_OFF;
+static uint8_t   g_user_stopping = 0u;
 
 typedef struct LinuxProbeState {
     uint32_t ttbr0;
@@ -644,9 +645,34 @@ static void bridge_sched_tick(void *ctx) {
     if (ctrl->wifi_state != g_last_wifi_st) {
         uint32_t wst = ctrl->wifi_state;
         g_last_wifi_st = wst;
-        if (wst == S1_WIFI_ST_AP_UP)       { g_ap_on = 1; g_sta_on = 0; }
-        else if (wst == S1_WIFI_ST_STA_UP) { g_ap_on = 0; g_sta_on = 1; }
-        else if (wst == S1_WIFI_ST_OFF || wst == S1_WIFI_ST_ERR) { g_ap_on = 0; g_sta_on = 0; }
+        if (wst == S1_WIFI_ST_AP_UP || wst == S1_WIFI_ST_STA_UP) {
+            g_user_stopping = 0u;
+            g_ap_on  = (wst == S1_WIFI_ST_AP_UP)  ? 1 : 0;
+            g_sta_on = (wst == S1_WIFI_ST_STA_UP) ? 1 : 0;
+            if (g_api->ui_show_toast) {
+                char ip[24], msg[96];
+                copy_from_vol(ip, sizeof(ip), ctrl->ip_str);
+                TxtWriter tw = { msg, 0u, sizeof(msg) };
+                tw_puts(&tw, (wst == S1_WIFI_ST_AP_UP) ? "已连接 相机热点模式\n" : "已连接 外部热点模式\n");
+                tw_puts(&tw, ip[0] ? ip : "192.168.54.1");
+                tw_puts(&tw, ":8080");
+                tw.buf[tw.pos] = '\0';
+                g_api->ui_show_toast(msg, S1_UI_TOAST_OK);
+            }
+        } else if (wst == S1_WIFI_ST_OFF) {
+            g_ap_on = 0; g_sta_on = 0;
+            if (g_user_stopping) {
+                g_user_stopping = 0u;
+                if (g_api->ui_show_toast)
+                    g_api->ui_show_toast("Wi-Fi 已关闭|Wi-Fi Closed", S1_UI_TOAST_INFO);
+            }
+        } else if (wst == S1_WIFI_ST_ERR) {
+            g_user_stopping = 0u;
+            g_ap_on = 0; g_sta_on = 0;
+            if (g_api->ui_show_toast) {
+                g_api->ui_show_toast("Wi-Fi 连接失败，请检查热点与密码|Wi-Fi Failed", S1_UI_TOAST_WARN);
+            }
+        }
         if (g_api->ui_invalidate) g_api->ui_invalidate();
     }
     if (g_api->core_state) {
@@ -719,7 +745,10 @@ static int ensure_web_and_wifi(const S1SdkApi *api, uint32_t wifi_cmd) {
                 g_sched_id = api->sched_add_timer(1u, bridge_sched_tick, 0);
             }
             sync_wifi_cfg_to_ctrl(ctrl);
-            ctrl->want_wifi = wifi_cmd;
+            g_user_stopping  = 0u;
+            g_last_wifi_st   = S1_WIFI_ST_STARTING;
+            ctrl->wifi_state = S1_WIFI_ST_STARTING;
+            ctrl->want_wifi  = wifi_cmd;
             g_launch_err = 0;
             return 0;
         }
@@ -790,6 +819,9 @@ static int ensure_web_and_wifi(const S1SdkApi *api, uint32_t wifi_cmd) {
     ctrl->fast_buf_pa     = prev_fpa;
     ctrl->fast_buf_size   = prev_fsz;
     sync_wifi_cfg_to_ctrl(ctrl);
+    g_user_stopping       = 0u;
+    g_last_wifi_st        = S1_WIFI_ST_STARTING;
+    ctrl->wifi_state      = S1_WIFI_ST_STARTING;
     ctrl->want_wifi       = wifi_cmd;
     ctrl->rtos_ready      = 1u;
     ctrl->magic           = S1_BRIDGE_MAGIC;
@@ -941,8 +973,9 @@ static void stop_wifi_now(void) {
     if (!g_api) return;
     volatile S1BridgeCtrl *ctrl = (volatile S1BridgeCtrl *)(uintptr_t)S1_BRIDGE_CTRL_PA;
     if (g_bridge_active && ctrl->magic == S1_BRIDGE_MAGIC && ctrl->linux_ready) {
+        g_user_stopping = 1u;
         ctrl->want_wifi = S1_WIFI_CMD_STOP;
-        if (g_api->ui_show_toast) g_api->ui_show_toast("正在关闭 Wi-Fi...|Stopping Wi-Fi...", S1_UI_TOAST_OK);
+        if (g_api->ui_show_toast) g_api->ui_show_toast("正在关闭 Wi-Fi...|Stopping Wi-Fi...", S1_UI_TOAST_INFO);
     }
     if (g_api->ui_invalidate) g_api->ui_invalidate();
 }
@@ -955,7 +988,7 @@ static void on_ap_toggle(int32_t new_val) {
         if (rc == 0) {
             g_ap_on = 1;
             if (g_api->ui_show_toast)
-                g_api->ui_show_toast("热点已启动 http://192.168.54.1:8080|AP Started :8080", S1_UI_TOAST_OK);
+                g_api->ui_show_toast("正在启动相机热点...|Starting Camera AP...", S1_UI_TOAST_INFO);
         } else {
             g_ap_on = 0;
             if (g_api->ui_show_toast)
@@ -984,7 +1017,7 @@ static void on_sta_toggle(int32_t new_val) {
         if (rc == 0) {
             g_sta_on = 1;
             if (g_api->ui_show_toast)
-                g_api->ui_show_toast("正在连接外部热点 (支持5G)...|Joining Wi-Fi...", S1_UI_TOAST_OK);
+                g_api->ui_show_toast("正在连接外部热点 (支持5G)...|Joining Wi-Fi...", S1_UI_TOAST_INFO);
         } else {
             g_sta_on = 0;
             if (g_api->ui_show_toast)
