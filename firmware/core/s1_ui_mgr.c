@@ -23,6 +23,7 @@
 #include "s1_sdk_abi.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
+#include "s1_ui_skin.h"
 
 #define S1_UI_MAX_MERGED_ITEMS 32u
 
@@ -128,6 +129,75 @@ static void            *s_txt_ctx  = 0;
 static int32_t          s_loading_slot = -1;
 static char             s_loading_file[16];
 static uint32_t         s_last_tick = 0u;
+
+/* One immutable dispatch table. Loading and teardown are serialized by the
+ * slot loader; a frame acquires a single snapshot before calling the skin. */
+static S1UiSkinOps s_skin_ops;
+static int32_t s_skin_owner = -1;
+static uint32_t s_skin_image_size;
+/* Consume only the repeat/release following a SET close. */
+static uint16_t s_set_tail;
+
+void ui_skin_set_image_size(uint32_t bytes) { s_skin_image_size = bytes; }
+
+const S1UiSkinOps *ui_active_skin(void) {
+    return __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE) >= 0 ? &s_skin_ops : 0;
+}
+
+#ifndef S1_HOST_TEST
+static int skin_span(uintptr_t addr, uint32_t size) {
+    uint32_t base = S1_PLUGIN_SLOT_VA(s_loading_slot);
+    return addr >= base && size <= s_skin_image_size && addr - base <= s_skin_image_size - size;
+}
+
+static int skin_code(uintptr_t pc) {
+    return !pc || ((pc & 1u) && skin_span(pc - 1u, 2u));
+}
+#endif
+
+int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
+    if (owner_slot < 0 || owner_slot >= (int32_t)S1_PLUGIN_MAX_SLOTS ||
+        owner_slot != s_loading_slot || !ops || ui_active_skin()) return -1;
+#ifndef S1_HOST_TEST
+    if (((uintptr_t)ops & 3u) || !skin_span((uintptr_t)ops, sizeof(*ops))) return -2;
+#endif
+    if (ops->abi_version != S1_UI_SKIN_ABI || !ops->skin_name ||
+        !ops->render_menu || !ops->render_quick_bar) return -3;
+    unsigned len = 0;
+    for (; len < 32; ++len) {
+#ifndef S1_HOST_TEST
+        if (!skin_span((uintptr_t)ops->skin_name, len + 1u)) return -2;
+#endif
+        if (!ops->skin_name[len]) break;
+    }
+    if (!len || len == 32) return -3;
+#ifndef S1_HOST_TEST
+    if (!skin_code((uintptr_t)ops->render_menu) || !skin_code((uintptr_t)ops->render_quick_bar) ||
+        !skin_code((uintptr_t)ops->menu_key_override) || !skin_code((uintptr_t)ops->mode_changed) ||
+        !skin_code((uintptr_t)ops->menu_touch_hit) || !skin_code((uintptr_t)ops->quick_bar_touch_hit))
+        return -2;
+#endif
+    s_skin_ops = *ops;
+    __atomic_store_n(&s_skin_owner, owner_slot, __ATOMIC_RELEASE);
+    return 0;
+}
+
+void ui_unregister_skin(int32_t owner_slot) {
+    if (owner_slot < 0 || owner_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
+    ui_reset_touch_state();
+    s_tab_focus = s_ui.nav_depth == 0;
+    s_ui.dirty = 1;
+}
+
+void ui_skin_shutdown(void) {
+    ui_unregister_skin(__atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE));
+}
+
+static void skin_mode_changed(void) {
+    const S1UiSkinOps *ops = ui_active_skin();
+    if (ops && ops->mode_changed) ops->mode_changed(s_ui.mode);
+}
 
 /* Dynamic Core telemetry buffers for CORE tab INFO rows */
 static void fmt_core_entry(char *buf, uint32_t cap);
@@ -624,7 +694,7 @@ static void ui_notify_hotkey_merge(uint8_t changed_idx) {
 
 static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     int32_t hk_idx = (int32_t)(intptr_t)ctx;
-    (void)ev;
+    if (ev->key_id == s_set_tail) return S1_KEY_CONSUME;
     if (s_ui.mode != S1_UI_MODE_CLOSED) return S1_KEY_PASS;
     if (!s_global_float_en) return S1_KEY_PASS;
     if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return S1_KEY_PASS;
@@ -643,6 +713,7 @@ static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     s_float_row2_focus = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(0u);
+    skin_mode_changed();
     s1_ui_invalidate();
     return S1_KEY_CONSUME;
 }
@@ -827,8 +898,75 @@ static void trigger_item(const S1UiItem *it) {
     }
 }
 
+/* The built-in keyboard and skins share the same edit and submit logic. */
+static void skin_text_key(uint16_t k, int row, int col) {
+    if (!s_txt_open) return;
+    if ((unsigned)row < S1_TXT_ROWS && (unsigned)col < S1_TXT_COLS) {
+        s_txt_row = row;
+        s_txt_col = col;
+    }
+    if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_FRONT_DIAL_L) {
+        s_txt_col = (uint8_t)((s_txt_col + S1_TXT_COLS - 1u) % S1_TXT_COLS);
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_FRONT_DIAL_R) {
+        s_txt_col = (uint8_t)((s_txt_col + 1u) % S1_TXT_COLS);
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP || k == S1_KEY_ID_REAR_DIAL_L) {
+        s_txt_row = (uint8_t)((s_txt_row + S1_TXT_ROWS - 1u) % S1_TXT_ROWS);
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN || k == S1_KEY_ID_REAR_DIAL_R) {
+        s_txt_row = (uint8_t)((s_txt_row + 1u) % S1_TXT_ROWS);
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_FN1) {
+        uint32_t len = 0u;
+        while (s_txt_buf[len]) len++;
+        if (len > 0u) s_txt_buf[len - 1u] = '\0';
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_DISP || k == S1_KEY_ID_FN2) {
+        s_txt_lower ^= 1u;
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
+        uint32_t idx = (uint32_t)s_txt_row * S1_TXT_COLS + (uint32_t)s_txt_col;
+        uint32_t len = 0u;
+        while (s_txt_buf[len]) len++;
+        if (idx == 38u) { /* DEL */
+            if (len > 0u) s_txt_buf[len - 1u] = '\0';
+        } else if (idx == 39u) { /* OK */
+            s1_ui_text_cb_fn cb = s_txt_cb;
+            void *cctx = s_txt_ctx;
+            s_txt_open = 0u;
+            s_txt_cb = 0;
+            s_txt_ctx = 0;
+            if (cb) cb(1, s_txt_buf, cctx);
+        } else if (idx < 38u && len < (uint32_t)s_txt_max && len + 1u < S1_TXT_CAP) {
+            char ch = k_txt_grid[idx];
+            if (s_txt_lower && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
+            s_txt_buf[len] = ch;
+            s_txt_buf[len + 1u] = '\0';
+        }
+        s_ui.dirty = 1u;
+    } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
+        s1_ui_text_cb_fn cb = s_txt_cb;
+        void *cctx = s_txt_ctx;
+        s_txt_open = 0u;
+        s_txt_cb = 0;
+        s_txt_ctx = 0;
+        if (cb) cb(0, s_txt_buf, cctx);
+        s_ui.dirty = 1u;
+    }
+}
+
 static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     (void)ctx;
+    if (ev->ev_type == S1_KEY_EV_RELEASE) {
+        if (ev->key_id != s_set_tail) return S1_KEY_PASS;
+        if (!s1_key_is_phys_held(ev->key_id)) s_set_tail = 0;
+        return S1_KEY_CONSUME;
+    }
+    if (ev->key_id == s_set_tail) {
+        if (ev->ev_type == S1_KEY_EV_REPEAT) return S1_KEY_CONSUME;
+        s_set_tail = 0;
+    }
     s_last_tick = ev->tick;
     if (s_toast.active && (int32_t)(ev->tick - s_toast.until_tick) >= 0) {
         s_toast.active = 0u;
@@ -848,6 +986,19 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
 
     if (k != S1_KEY_ID_CENTER && k != S1_KEY_ID_JOY_CENTER)
         s_confirm_item = 0;
+
+    const S1UiSkinOps *skin = ui_active_skin();
+    if (skin && skin->menu_key_override) {
+        int center = k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER;
+        if (center && ev->ev_type != S1_KEY_EV_PRESS) return S1_KEY_CONSUME_ALL;
+        int rc = skin->menu_key_override(k);
+        if (rc == S1_SKIN_CLOSE_SET && center) {
+            s_set_tail = k;
+            s1_ui_close();
+            return S1_KEY_CONSUME_ALL;
+        }
+        if (rc == S1_SKIN_HANDLED) return S1_KEY_CONSUME_ALL;
+    }
 
     /* DISP temporary peek hide/restore in Live View Float */
     if (k == S1_KEY_ID_DISP && s_ui.mode == S1_UI_MODE_FLOAT) {
@@ -932,55 +1083,7 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
 
     /* Pure-ASCII English Text Input Modal (highest priority in Menu mode) */
     if (s_ui.mode == S1_UI_MODE_MENU && s_txt_open) {
-        if (k == S1_KEY_ID_LEFT || k == S1_KEY_ID_JOY_LEFT || k == S1_KEY_ID_FRONT_DIAL_L) {
-            s_txt_col = (uint8_t)((s_txt_col + S1_TXT_COLS - 1u) % S1_TXT_COLS);
-            s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_RIGHT || k == S1_KEY_ID_JOY_RIGHT || k == S1_KEY_ID_FRONT_DIAL_R) {
-            s_txt_col = (uint8_t)((s_txt_col + 1u) % S1_TXT_COLS);
-            s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_UP || k == S1_KEY_ID_JOY_UP || k == S1_KEY_ID_REAR_DIAL_L) {
-            s_txt_row = (uint8_t)((s_txt_row + S1_TXT_ROWS - 1u) % S1_TXT_ROWS);
-            s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_DOWN || k == S1_KEY_ID_JOY_DOWN || k == S1_KEY_ID_REAR_DIAL_R) {
-            s_txt_row = (uint8_t)((s_txt_row + 1u) % S1_TXT_ROWS);
-            s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_FN1) {
-            uint32_t len = 0u;
-            while (s_txt_buf[len]) len++;
-            if (len > 0u) s_txt_buf[len - 1u] = '\0';
-            s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_DISP || k == S1_KEY_ID_FN2) {
-            s_txt_lower ^= 1u;
-            s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER) {
-            uint32_t idx = (uint32_t)s_txt_row * S1_TXT_COLS + (uint32_t)s_txt_col;
-            uint32_t len = 0u;
-            while (s_txt_buf[len]) len++;
-            if (idx == 38u) { /* DEL */
-                if (len > 0u) s_txt_buf[len - 1u] = '\0';
-            } else if (idx == 39u) { /* OK */
-                s1_ui_text_cb_fn cb = s_txt_cb;
-                void *cctx = s_txt_ctx;
-                s_txt_open = 0u;
-                s_txt_cb = 0;
-                s_txt_ctx = 0;
-                if (cb) cb(1, s_txt_buf, cctx);
-            } else if (idx < 38u && len < (uint32_t)s_txt_max && len + 1u < S1_TXT_CAP) {
-                char ch = k_txt_grid[idx];
-                if (s_txt_lower && ch >= 'A' && ch <= 'Z') ch = (char)(ch + 32);
-                s_txt_buf[len] = ch;
-                s_txt_buf[len + 1u] = '\0';
-            }
-            s_ui.dirty = 1u;
-        } else if (k == S1_KEY_ID_BACK || k == S1_KEY_ID_BACK_ALT || k == S1_KEY_ID_Q_MENU) {
-            s1_ui_text_cb_fn cb = s_txt_cb;
-            void *cctx = s_txt_ctx;
-            s_txt_open = 0u;
-            s_txt_cb = 0;
-            s_txt_ctx = 0;
-            if (cb) cb(0, s_txt_buf, cctx);
-            s_ui.dirty = 1u;
-        }
+        skin_text_key(k, -1, -1);
         if (s_ui.dirty) s1_ui_invalidate();
         return S1_KEY_CONSUME_ALL;
     }
@@ -1123,7 +1226,6 @@ static void touch_set_int_from_x(const S1UiItem *it, int32_t vx, int32_t bar_x, 
  * Returns 1 if touch was consumed (suppress stock), 0 to pass through to stock firmware. */
 __attribute__((noinline))
 int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t state2) {
-    (void)state2;
     if (s_prog.active) {
         ui_reset_touch_state();
         return 1;
@@ -1133,6 +1235,14 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
         return 0;
     }
 
+    const S1UiSkinOps *skin = ui_active_skin();
+    if (skin) {
+        S1UiSkinTouch hit = s_ui.mode == S1_UI_MODE_MENU ? skin->menu_touch_hit : skin->quick_bar_touch_hit;
+        if (hit) {
+            int rc = hit(raw_x, raw_y, state1, state2);
+            if (rc >= 0) return rc != 0;
+        }
+    }
     int32_t vp_w = 1024, vp_h = 682;
 #ifndef S1_HOST_TEST
     s1_ui_render_get_viewport(&vp_w, &vp_h);
@@ -1552,7 +1662,9 @@ static void ui_on_touch_msg_free(void *msg_buf) {
         }
     }
 }
+#endif
 
+#if !defined(S1_HOST_TEST) || defined(S1_UI_FRAMES)
 static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
     (void)mode;
     (void)flag;
@@ -1561,6 +1673,8 @@ static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
 #endif
 
 int s1_ui_init(void) {
+    ui_skin_shutdown();
+    s_set_tail = 0;
     s_ui.magic = S1_UI_STATE_MAGIC;
     s_ui.mode = S1_UI_MODE_CLOSED;
     s_ui.disp_peek = 0u;
@@ -1611,7 +1725,7 @@ int s1_ui_init(void) {
     s1_key_set_loading_owner(-1);
     S1KeyHookSpec all_sp = {
         .key_id = S1_KEY_ID_ANY,
-        .events = S1_KEY_EV_PRESS | S1_KEY_EV_REPEAT,
+        .events = S1_KEY_EV_PRESS | S1_KEY_EV_REPEAT | S1_KEY_EV_RELEASE,
         .scope = S1_KEY_SCOPE_ALL,
         .long_press_ms = 0u,
         .priority = 250u,
@@ -1847,6 +1961,7 @@ void s1_ui_invalidate(void) {
 }
 
 void s1_ui_open_menu(void) {
+    if (s_ui.mode != S1_UI_MODE_CLOSED && ui_active_skin()) return;
     s_ui.mode = S1_UI_MODE_MENU;
     s_ui.disp_peek = 0u;
     s_ui.nav_depth = 0u;
@@ -1860,12 +1975,14 @@ void s1_ui_open_menu(void) {
     ui_reset_touch_state();
     s1_key_set_ui_intercept(1u);
     s_ui.open_menu_cnt++;
+    skin_mode_changed();
     s1_ui_invalidate();
 }
 
 void s1_ui_close(void) {
     if (s_ui.mode == S1_UI_MODE_CLOSED) return;
     s_ui.mode = S1_UI_MODE_CLOSED;
+    skin_mode_changed();
     s_ui.disp_peek = 0u;
     s_ui.nav_depth = 0u;
     s_confirm_item = 0;
@@ -2259,4 +2376,57 @@ int s1_ui_remote_text_submit(int ok, const char *text) {
     s_rtxt_capture = 0u;
     s1_ui_invalidate();
     return s_rtxt_pending ? 1 : 0;
+}
+
+static const S1UiPluginDesc *skin_module(uint8_t tab, int merged_only) {
+    static const S1UiPluginDesc core = {
+        .tab_title = "CORE", .main_items = S_CORE_ITEMS,
+        .main_count = sizeof(S_CORE_ITEMS) / sizeof(S_CORE_ITEMS[0])
+    };
+    if (tab >= s_ui.plugin_count) return !merged_only && tab == s_ui.plugin_count ? &core : 0;
+    const S1UiPluginRec *r = &s_plugins[tab];
+    if (merged_only && (!r->float_en || r->float_hotkey != s_active_float_hk)) return 0;
+    return r->desc;
+}
+
+static void skin_select_tab(uint8_t tab, uint8_t depth, int tab_focus) {
+    if (s_ui.mode != S1_UI_MODE_MENU || tab > s_ui.plugin_count || depth > s_ui.nav_depth ||
+        (depth && tab != s_ui.active_tab)) return;
+    s_ui.active_tab = tab;
+    s_ui.nav_depth = depth;
+    s_tab_focus = !!tab_focus;
+    s_ui.dirty = 1;
+}
+
+static void skin_commit(const S1UiItem *it, int32_t idx) {
+    if (it && !(it->flags & (S1_UI_FLAG_DISABLED | S1_UI_FLAG_HIDDEN)))
+        ui_commit_full_list_item(it, idx);
+}
+
+static void skin_row2(int active) { s_float_row2_focus = !!active; }
+static void skin_peek(void) { s_ui.disp_peek ^= 1; }
+static void skin_cancel(void) { s_confirm_item = 0; }
+static void skin_picker(const S1UiItem *item, uint16_t cursor) {
+    if (item && item != s_picker_item) return;
+    s_picker_item = item;
+    s_picker_cursor = cursor;
+    s_ui.dirty = 1;
+}
+
+const S1UiSkinHost *ui_skin_host(void) {
+    static const S1UiSkinHost host = {
+        .abi_version = S1_UI_SKIN_ABI, .struct_size = sizeof(S1UiSkinHost), .state = &s_ui,
+        .module = skin_module, .tab_file = s1_ui_get_tab_file, .tab_title = s1_ui_get_tab_title,
+        .page_title = s1_ui_get_subpage_title, .items = s1_ui_get_active_items,
+        .cursor = s1_ui_get_active_cursor, .picker = s1_ui_get_active_picker,
+        .count = s1_ui_picker_count, .choice = s1_ui_picker_label,
+        .confirming = s1_ui_is_confirming, .row2 = s1_ui_is_float_row2_focused,
+        .text_input = s1_ui_get_text_input_state, .lowercase = s1_ui_get_text_input_lower,
+        .select_tab = skin_select_tab, .set_cursor = set_active_cursor, .set_row2 = skin_row2,
+        .peek = skin_peek, .cancel_confirm = skin_cancel, .set_picker = skin_picker,
+        .text_key = skin_text_key, .trigger = trigger_item, .adjust = adjust_item,
+        .commit = skin_commit, .slider = touch_set_int_from_x,
+        .invalidate = s1_ui_invalidate, .close = s1_ui_close
+    };
+    return &host;
 }
