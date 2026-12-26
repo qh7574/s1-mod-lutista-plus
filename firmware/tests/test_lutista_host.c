@@ -467,11 +467,20 @@ static void test_v22_heap_style_and_text_input(void) {
     assert(s1_style_parse_tag("  v-log\r\n") == S1_STYLE_VLOG);
     assert(s1_style_parse_tag("CNED2") == S1_STYLE_CNED);
     assert(s1_style_parse_tag("2100HLG") == S1_STYLE_HLG);
+    assert(s1_style_parse_tag("L.CLAS N") == S1_STYLE_CLASN);
+    assert(s1_style_parse_tag("LCLASN") == S1_STYLE_CLASN);
+    assert(s1_style_parse_tag("L.ClassicNeo") == S1_STYLE_CLASN);
     assert(s1_style_parse_tag("UNKNOWN") == S1_STYLE_UNSET);
+    assert(s1_style_to_fw_raw(S1_STYLE_CLASN) == 0x17);
+    assert(s1_style_from_fw_raw(0x17u) == S1_STYLE_CLASN);
+    assert(strcmp(s1_style_label(S1_STYLE_709L), "Like709|Like709") == 0);
+    assert(strcmp(s1_style_label(S1_STYLE_HLG), "Like2100 HLG|Like2100 HLG") == 0);
+    assert(strcmp(s1_style_label(S1_STYLE_CLASN), "L.新经典|L.ClassicNeo") == 0);
+    assert(s1_style_apply_safe(S1_STYLE_CLASN) == 0 && s1_style_get_fw_raw() == 0x17u);
     assert(s1_style_apply_safe(S1_STYLE_VLOG) == 0);
-    assert(s1_style_get_fw_raw() == 0x0Au && s1_style_host_set_calls() == 1u);
+    assert(s1_style_get_fw_raw() == 0x0Au && s1_style_host_set_calls() == 2u);
     /* Redundant apply is a no-op */
-    assert(s1_style_apply_safe(S1_STYLE_VLOG) == 0 && s1_style_host_set_calls() == 1u);
+    assert(s1_style_apply_safe(S1_STYLE_VLOG) == 0 && s1_style_host_set_calls() == 2u);
     /* Revert to STD */
     assert(s1_style_apply_safe(S1_STYLE_STD) == 0 && s1_style_get_fw_raw() == 0x00u);
 
@@ -532,6 +541,16 @@ static void test_toast_wrap_and_touch_ui(void) {
     assert(s1_ui_wrap_two_lines(long_en, 33u, 755, l1, sizeof(l1), l2, sizeof(l2)) == 2);
     assert(strcmp(l1, "Current LUT has no fast cache yet") == 0);
     assert(strlen(l2) > 10u);
+
+    /* Explicit 2-line notice + lowest-priority toast suppression */
+    assert(s1_ui_wrap_two_lines("仅支持照片直出\n视频为仅预览", 33u, 755, l1, sizeof(l1), l2, sizeof(l2)) == 2);
+    assert(strcmp(l1, "仅支持照片直出") == 0 && strcmp(l2, "视频为仅预览") == 0);
+    {
+        uint8_t tk = 0xFFu;
+        s1_ui_show_toast("HIGH", S1_UI_TOAST_WARN);
+        s1_ui_show_toast("LOW", (uint8_t)(S1_UI_TOAST_INFO | S1_UI_TOAST_FLAG_LOW_PRI));
+        assert(strcmp(s1_ui_get_toast(&tk), "HIGH") == 0 && tk == S1_UI_TOAST_WARN);
+    }
 
     /* 2. Main Menu Touch Support + 100% Zero-Passthrough */
     mock_fs_reset();

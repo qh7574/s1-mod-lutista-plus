@@ -58,6 +58,8 @@ typedef enum {
     S1_UI_TOAST_WARN = 2,
 } S1UiToastKind;
 
+#define S1_UI_TOAST_FLAG_LOW_PRI 0x80u /* Lowest priority: skipped whenever any other toast is active */
+
 struct S1UiPage;
 
 typedef struct S1UiItem {

@@ -1697,10 +1697,15 @@ static void ui_mark_menu_dirty_fast(void) {
 
 void s1_ui_show_toast(const char *msg, uint8_t kind) {
     if (!msg) return;
+    uint32_t now = ui_now_tick_ms();
+    int low_pri = (kind & S1_UI_TOAST_FLAG_LOW_PRI) ? 1 : 0;
+    uint8_t base_kind = (uint8_t)(kind & ~S1_UI_TOAST_FLAG_LOW_PRI);
+    if (low_pri && s_toast.active && (int32_t)(now - s_toast.until_tick) < 0)
+        return; /* Lowest priority: never override any active toast */
     ui_str_copy(s_toast.msg, sizeof(s_toast.msg), msg);
-    s_toast.kind = kind;
+    s_toast.kind = base_kind;
     /* Verified 0x026D6E2C = 77.16 Hz (~12.96 ms/tick) -> 77 ticks = 1.00 second */
-    s_toast.until_tick = ui_now_tick_ms() + 77u;
+    s_toast.until_tick = now + 77u;
 #ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
 #endif

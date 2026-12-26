@@ -28,9 +28,10 @@ static const S1StyleInfo k_styles[S1_STYLE_COUNT] = {
     [S1_STYLE_LMONOD] = { 0x0Cu, "LMONOD",  "L.单色D|L.Mono D" },
     [S1_STYLE_CNED]   = { 0x07u, "CNED",    "电影D|Cinelike D" },
     [S1_STYLE_CNEV]   = { 0x08u, "CNEV",    "电影V|Cinelike V" },
-    [S1_STYLE_709L]   = { 0x09u, "709L",    "类709|Like709" },
-    [S1_STYLE_VLOG]   = { 0x0Au, "VLOG",    "V-Log|V-Log" },
-    [S1_STYLE_HLG]    = { 0x0Bu, "2100HLG", "类2100 HLG|Like2100 HLG" },
+    [S1_STYLE_709L]   = { 0x09u, "709L",     "Like709|Like709" },
+    [S1_STYLE_VLOG]   = { 0x0Au, "VLOG",     "V-Log|V-Log" },
+    [S1_STYLE_HLG]    = { 0x0Bu, "2100HLG",  "Like2100 HLG|Like2100 HLG" },
+    [S1_STYLE_CLASN]  = { 0x17u, "L.CLAS N", "L.新经典|L.ClassicNeo" },
 };
 
 #ifdef S1_HOST_TEST
@@ -108,6 +109,10 @@ uint8_t s1_style_parse_tag(const char *tag) {
     if (tag_eq_ci(clean, "VIVID")) return S1_STYLE_VIVD;
     if (tag_eq_ci(clean, "PORTRAIT")) return S1_STYLE_PORT;
     if (tag_eq_ci(clean, "SCENERY") || tag_eq_ci(clean, "LANDSCAPE")) return S1_STYLE_LAND;
+    if (tag_eq_ci(clean, "L.CLAS") || tag_eq_ci(clean, "L.CLASN") ||
+        tag_eq_ci(clean, "LCLASN") || tag_eq_ci(clean, "CLASN") ||
+        tag_eq_ci(clean, "CLASSICNEO") || tag_eq_ci(clean, "LCLASSICNEO") ||
+        tag_eq_ci(clean, "L.CLASSICNEO")) return S1_STYLE_CLASN;
     return S1_STYLE_UNSET;
 }
 

@@ -24,7 +24,8 @@ typedef enum {
     S1_STYLE_709L   = 12u, /* Like709        (0x09) */
     S1_STYLE_VLOG   = 13u, /* V-Log          (0x0A) */
     S1_STYLE_HLG    = 14u, /* Like2100 (HLG) (0x0B) */
-    S1_STYLE_COUNT  = 15u,
+    S1_STYLE_CLASN  = 15u, /* L.ClassicNeo   (0x17) */
+    S1_STYLE_COUNT  = 16u,
 } S1StyleId;
 
 uint8_t     s1_style_get_fw_raw(void);

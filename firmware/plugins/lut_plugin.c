@@ -1002,6 +1002,9 @@ static void on_enabled_chg(int32_t v) {
     s_enabled = v ? 1 : 0;
     lut_schedule_apply(1);
     lut_save_kv(0);
+    if (s_enabled && s_api && s_api->ui_show_toast)
+        s_api->ui_show_toast("仅支持照片直出\n视频为仅预览|Photo SOOC Only\nVideo Preview Only",
+                             (uint8_t)(S1_UI_TOAST_INFO | S1_UI_TOAST_FLAG_LOW_PRI));
 }
 
 static void on_work_mode_chg(int32_t v) {
