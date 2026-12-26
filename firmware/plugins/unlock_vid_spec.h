@@ -2,16 +2,28 @@
  *
  * 100% binary-verified & real-hardware-validated on DC-S1 V2.40 (03_program + 05_postboot1 + 07_postboot3):
  *   Subset 1 — ALL-I 10-bit Pack (MOV):
- *     - Clean, 100% UI-complete modes (all 9/9 05_postboot1 detail/icon tables verified!):
- *       * Dual-rate NTSC/PAL (always): C4K 30p/25p 400M (0x84), 4K 30p/25p 400M (0x8F),
- *         FHD 60p/50p 200M (0xA2), FHD 30p/25p 200M (0xA5).
- *       * NTSC 23.98p (when PAL_FLAG == 0): C4K 23.98p 400M (0x8A), 4K 23.98p 400M (0x93),
- *         FHD 23.98p 200M (0xA8), FHD 23.98p 100M 4:2:2 10-bit LongGOP (0xA9).
- *       * Permanently excluded: 4K-A 400M ALL-I (0x9B, 0x9E — missing from PB1 Block 4/7 & icon table).
+ *     - Clean, 100% UI-complete 10-bit 4:2:2 ALL-I MOV modes (all 7 verified in 03_program 0x00DD80F0,
+ *       ENC_TBL, and 05_postboot1 Blocks 1/2/3/5/6/8 + Icon Table T2):
+ *         * C4K 4096x2160 29.97p (30p) 400M ALL-I (0x84)
+ *         * C4K 4096x2160 23.98p (24p) 400M ALL-I (0x8A)
+ *         * 4K  3840x2160 29.97p (30p) 400M ALL-I (0x8F)
+ *         * 4K  3840x2160 23.98p (24p) 400M ALL-I (0x93)
+ *         * FHD 1920x1080 59.94p (60p) 200M ALL-I (0xA2)
+ *         * FHD 1920x1080 29.97p (30p) 200M ALL-I (0xA5)
+ *         * FHD 1920x1080 23.98p (24p) 200M ALL-I (0xA8)
+ *       * Permanently excluded: 4K-A 400M ALL-I (0x9B, 0x9E — missing PB1 Block 5/6 & T2 icon)
+ *         and 0xA9 (FHD 23.98p 100M LongGOP — not ALL-I).
+ *     - PB1 Region UI Sync (05_postboot1 Blocks 1/2/3/5/6/8 + 0x01015480 on uiTSK):
+ *       Because 0x0058EB44 patches all 7 QIDs to MOV (6), 0x004C1B50 runs hardware recording at
+ *       native 30p/60p/24p on ALL bodies. On CN/EU/APAC PAL-region bodies (0x002781A8() == 1),
+ *       stock PB1 0x01015480 reads column f2 (PAL), which mislabeled 0x84/0x8F/0xA2/0xA5 as
+ *       25p/50p and rendered 0x8A/0x93/0xA8 as blank icons + garbled 0x3045 ("Ш□□□").
+ *       Syncing f2 -> f1 for ONLY these 7 ALL-I QIDs + calling 0x01015480 restores 100% clean
+ *       30p/60p/24p icons & detail strings matching true hardware FPS, with full stock restore on OFF/sleep!
  *     - HARD SAFETY GATE #1: requires 07_postboot3 @ 0x013F36C4 BL hook (232 MiB pool_id=7
  *       OOM fix converting 400M -> 200M inside allocator 0x013F36B8) BEFORE exposing any ALL-I QID!
  *     - HARD SAFETY GATE #2: patches writable DRAM 0x0058EB44 QID->rec_file_fmt jump table
- *       from stock 0x372 (AVCHD) -> 0x378 (MOV) for all 8 QIDs, zero AVCHD pollution!
+ *       from stock 0x372 (AVCHD) -> 0x378 (MOV) for all 7 QIDs, zero AVCHD pollution!
  *   Subset 2 — Zero-Hook HEVC Bitrate Cap (200M Stock / 250M Stable / 265M Max Safe):
  *     - Updates 10 verified DDR-safe S1 HEVC 200M modes across writable DRAM tables:
  *       ENC_TBL (0x007A5F50), RC12 (0x00794590), STRUCT_74C+0x654 VBV2 (0x00779F0C).
@@ -77,11 +89,75 @@ static const VspecHevcMode k_vspec_hevc_modes[VSPEC_HEVC_MODE_COUNT] = {
     { 0x007ACA40u, 0x0079462Cu, 0x0078F508u, 265u, 0x1065u }, /* 4K-A 47.95p (71 MiB) */
 };
 
-/* Clean, 100% UI-complete ALL-I 10-bit MOV QIDs (all 9/9 PB1 detail/icon tables verified!).
- * 0x9B & 0x9E (4K-A 400M ALL-I) permanently excluded (missing PB1 Block 4/7 & icon table!).
- * 23.98p-only {0x8A, 0x93, 0xA8, 0xA9} injected strictly when PAL_FLAG == 0 (avoids 0x3045 empty PAL label). */
-static const uint8_t k_qid_alli_ntsc[] = { 0x84u, 0x8Au, 0x8Fu, 0x93u, 0xA2u, 0xA5u, 0xA8u, 0xA9u };
-static const uint8_t k_qid_alli_pal[]  = { 0x84u, 0x8Fu, 0xA2u, 0xA5u };
+/* 7 pure, 100% hardware-verified 10-bit 4:2:2 ALL-I MOV QIDs (30p/60p/24p via 0x004C1B50).
+ * 0x9B/0x9E (4K-A 400M) and 0xA9 (FHD 100M LongGOP) permanently excluded.
+ * Fallback safe-4 list {0x84, 0x8F, 0xA2, 0xA5} avoids 0x3045 ("Ш□□□") if PB1 UI sync fails closed. */
+static const uint8_t k_qid_alli_mov[]   = { 0x84u, 0x8Au, 0x8Fu, 0x93u, 0xA2u, 0xA5u, 0xA8u };
+static const uint8_t k_qid_alli_safe4[] = { 0x84u, 0x8Fu, 0xA2u, 0xA5u };
+
+typedef struct {
+    uint32_t va;       /* 4-byte aligned PB1 8-byte table entry: [0]=qid, [2]=f1, [4]=f2, [6]=flags */
+    uint16_t qid;
+    uint16_t stock_f1;
+    uint16_t stock_f2;
+    uint16_t patch_f2; /* NTSC 30p/60p/24p icon/string ID matching true MOV hardware FPS */
+} VspecPb1UiPatch;
+
+#define VSPEC_PB1_ALLI_COUNT 42u
+
+/* Exact 42 entries across PB1 Blocks 1, 2, 3, 5, 6, 8 for the 7 ALL-I MOV QIDs.
+ * Every entry verified against DC-S1 V2.40 05_postboot1.bin (all flags == 0x0000).
+ * For QID 0x8A Block 8, uses 0x173C ("4096x2160,24p,422/10bit") instead of stock 0x1747 ("DUMMY") / 0x3045. */
+static const VspecPb1UiPatch k_vspec_pb1_alli[VSPEC_PB1_ALLI_COUNT] = {
+    /* Block 1 (0x0112DC64): Menu list icon glyph */
+    { 0x0112E06Cu, 0x00A2u, 0x1825u, 0x1824u, 0x1825u },
+    { 0x0112E07Cu, 0x00A5u, 0x1823u, 0x1822u, 0x1823u },
+    { 0x0112E08Cu, 0x00A8u, 0x1821u, 0x3045u, 0x1821u },
+    { 0x0112E0A4u, 0x008Fu, 0x2926u, 0x2925u, 0x2926u },
+    { 0x0112E0B4u, 0x0093u, 0x2924u, 0x3045u, 0x2924u },
+    { 0x0112E0ECu, 0x008Au, 0x292Bu, 0x3045u, 0x292Bu },
+    { 0x0112E0FCu, 0x0084u, 0x2BB6u, 0x2BB7u, 0x2BB6u },
+    /* Block 2 (0x0112E204): Sub-icon / Live View badge glyph */
+    { 0x0112E5FCu, 0x00A2u, 0x17D7u, 0x17D8u, 0x17D7u },
+    { 0x0112E60Cu, 0x00A5u, 0x17D9u, 0x17DAu, 0x17D9u },
+    { 0x0112E61Cu, 0x00A8u, 0x17DBu, 0x3045u, 0x17DBu },
+    { 0x0112E634u, 0x008Fu, 0x17EAu, 0x17EBu, 0x17EAu },
+    { 0x0112E644u, 0x0093u, 0x17E9u, 0x3045u, 0x17E9u },
+    { 0x0112E67Cu, 0x008Au, 0x17FAu, 0x3045u, 0x17FAu },
+    { 0x0112E68Cu, 0x0084u, 0x1814u, 0x1818u, 0x1814u },
+    /* Block 3 (0x0112E794): Menu title / row icon glyph */
+    { 0x0112EB8Cu, 0x00A2u, 0x2944u, 0x2945u, 0x2944u },
+    { 0x0112EB9Cu, 0x00A5u, 0x2946u, 0x2947u, 0x2946u },
+    { 0x0112EBACu, 0x00A8u, 0x2948u, 0x3045u, 0x2948u },
+    { 0x0112EBC4u, 0x008Fu, 0x2949u, 0x2925u, 0x2949u },
+    { 0x0112EBD4u, 0x0093u, 0x294Bu, 0x3045u, 0x294Bu },
+    { 0x0112EC0Cu, 0x008Au, 0x293Cu, 0x3045u, 0x293Cu },
+    { 0x0112EC1Cu, 0x0084u, 0x2BB6u, 0x2BB7u, 0x2BB6u },
+    /* Block 5 (0x0112F40C): Detail resolution & FPS text */
+    { 0x0112F794u, 0x00A2u, 0x11DEu, 0x11DFu, 0x11DEu },
+    { 0x0112F7A4u, 0x00A5u, 0x11E2u, 0x11E3u, 0x11E2u },
+    { 0x0112F7B4u, 0x00A8u, 0x11E4u, 0x3045u, 0x11E4u },
+    { 0x0112F7CCu, 0x008Fu, 0x1260u, 0x1261u, 0x1260u },
+    { 0x0112F7DCu, 0x0093u, 0x1263u, 0x3045u, 0x1263u },
+    { 0x0112F814u, 0x008Au, 0x12C4u, 0x3045u, 0x12C4u },
+    { 0x0112F824u, 0x0084u, 0x1531u, 0x1533u, 0x1531u },
+    /* Block 6 (0x0112F9BC): Sensor output FPS text */
+    { 0x0112FD44u, 0x00A2u, 0x11EBu, 0x11ECu, 0x11EBu },
+    { 0x0112FD54u, 0x00A5u, 0x11EDu, 0x11EEu, 0x11EDu },
+    { 0x0112FD64u, 0x00A8u, 0x11EFu, 0x3045u, 0x11EFu },
+    { 0x0112FD7Cu, 0x008Fu, 0x11EDu, 0x11EEu, 0x11EDu },
+    { 0x0112FD8Cu, 0x0093u, 0x11EFu, 0x3045u, 0x11EFu },
+    { 0x0112FDC4u, 0x008Au, 0x11EFu, 0x3045u, 0x11EFu },
+    { 0x0112FDD4u, 0x0084u, 0x11EDu, 0x11EEu, 0x11EDu },
+    /* Block 8 (0x01130454): Short info / Q-menu label */
+    { 0x0113084Cu, 0x00A2u, 0x11D4u, 0x11D5u, 0x11D4u },
+    { 0x0113085Cu, 0x00A5u, 0x11D6u, 0x11D7u, 0x11D6u },
+    { 0x0113086Cu, 0x00A8u, 0x11D8u, 0x3045u, 0x11D8u },
+    { 0x01130884u, 0x008Fu, 0x1249u, 0x124Au, 0x1249u },
+    { 0x01130894u, 0x0093u, 0x124Du, 0x3045u, 0x124Du },
+    { 0x011308CCu, 0x008Au, 0x1747u, 0x3045u, 0x173Cu },
+    { 0x011308DCu, 0x0084u, 0x1539u, 0x153Bu, 0x1539u },
+};
 
 /* Persisted UI settings (_u6, _u8 inside nested S1_UI_SUBPAGE; IDs preserved for KV compat!) */
 static int32_t s_vspec_alli_en = 0;                     /* persist_id = 6 */
@@ -104,6 +180,7 @@ static uint8_t  s_vspec_fmt_jt_ok      = 0u;
 static uint8_t  s_vspec_hevc_ok        = 0u;
 static uint8_t  s_vspec_tpl_active     = 0u;
 static uint8_t  s_vspec_jt_active      = 0u;
+static uint8_t  s_vspec_pb1_synced     = 0u;
 static uint16_t s_vspec_hevc_applied   = 200u;
 static uint8_t  s_vspec_last_injected  = 0u;
 static uint8_t  s_vspec_pb3_retry_left = 0u;
@@ -159,11 +236,11 @@ static int vspec_verify_lit_pools(void) {
 }
 
 static int vspec_verify_fmt_jt(void) {
-    /* Sanity-check stock MOV anchor (0x85 -> 0x378) + all 8 clean ALL-I slots */
+    /* Sanity-check stock MOV anchor (0x85 -> 0x378) + all 7 clean ALL-I slots */
     if (hal_rd_u32(vspec_jt_entry_va(0x85u)) != S1_JT_QID_FMT_MOV)
         return 0;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(k_qid_alli_ntsc); ++i) {
-        uint32_t w = hal_rd_u32(vspec_jt_entry_va(k_qid_alli_ntsc[i]));
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(k_qid_alli_mov); ++i) {
+        uint32_t w = hal_rd_u32(vspec_jt_entry_va(k_qid_alli_mov[i]));
         if (w != S1_JT_QID_FMT_STOCK_AVCHD && w != S1_JT_QID_FMT_MOV)
             return 0;
     }
@@ -197,11 +274,55 @@ static int vspec_verify_hevc_tables(void) {
 
 /* --- Zero-Hook 0x0058EB44 QID -> rec_file_fmt Jump-Table Sync & Restore --- */
 static void vspec_write_fmt_jt(uint32_t val) {
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(k_qid_alli_ntsc); ++i) {
-        uint32_t va = vspec_jt_entry_va(k_qid_alli_ntsc[i]);
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(k_qid_alli_mov); ++i) {
+        uint32_t va = vspec_jt_entry_va(k_qid_alli_mov[i]);
         if (hal_rd_u32(va) != val)
             hal_wr_u32_atomic(va, val);
     }
+}
+
+/* --- PB1 Region UI Sync (05_postboot1 Blocks 1/2/3/5/6/8 f2 -> f1 + 0x01015480) ---
+ * Ensures CN/EU/APAC PAL-region bodies (0x002781A8()==1) display clean 30p/60p/24p icons &
+ * detail text matching true MOV hardware FPS (zero 0x3045 "Ш□□□" & zero 25p/50p mislabeling).
+ * MUST ONLY call 0x01015480 (call_refresh=1) from uiTSK (never KeyTask or power-off!). */
+static int vspec_pb1_ready_and_verified(void) {
+    if (hal_rd_u32(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC)
+        return 0;
+    if (hal_rd_u32(S1_FW_PB1_SYNC_REC_UI) != S1_FP_PB1_SYNC_REC_UI_W0)
+        return 0;
+    for (uint32_t i = 0u; i < VSPEC_PB1_ALLI_COUNT; ++i) {
+        const VspecPb1UiPatch *e = &k_vspec_pb1_alli[i];
+        uint16_t q  = hal_rd_u16(e->va + 0u);
+        uint16_t f1 = hal_rd_u16(e->va + 2u);
+        uint16_t f2 = hal_rd_u16(e->va + 4u);
+        if (q != e->qid || f1 != e->stock_f1)
+            return 0;
+        if (f2 != e->stock_f2 && f2 != e->patch_f2)
+            return 0;
+    }
+    return 1;
+}
+
+static int vspec_sync_pb1_alli_ui(int want_patch, int call_refresh) {
+    if (!vspec_pb1_ready_and_verified()) {
+        if (!want_patch) s_vspec_pb1_synced = 0u;
+        return 0;
+    }
+    int changed = 0;
+    for (uint32_t i = 0u; i < VSPEC_PB1_ALLI_COUNT; ++i) {
+        const VspecPb1UiPatch *e = &k_vspec_pb1_alli[i];
+        uint16_t want = want_patch ? e->patch_f2 : e->stock_f2;
+        if (hal_rd_u16(e->va + 4u) != want) {
+            hal_wr_u16(e->va + 4u, want);
+            if (s_api && s_api->dcache_clean_inv)
+                s_api->dcache_clean_inv(e->va, 8u);
+            changed = 1;
+        }
+    }
+    if (call_refresh && (changed || (want_patch && !s_vspec_pb1_synced)))
+        hal_pb1_sync_rec_ui();
+    s_vspec_pb1_synced = want_patch ? 1u : 0u;
+    return 1;
 }
 
 static void vspec_restore_fmt_jt_stock(void) {
@@ -306,9 +427,9 @@ static void vspec_sync_templates(void) {
     uint32_t len_c24   = vspec_tpl_copy_stock(S1_STOCK_TPL_C24,   s_vspec_tpl[VSPEC_TPL_C24]);
     uint32_t len_pal   = vspec_tpl_copy_stock(S1_STOCK_TPL_PAL,   s_vspec_tpl[VSPEC_TPL_PAL]);
 
-    vspec_tpl_append_list(s_vspec_tpl[VSPEC_TPL_NTSC],  &len_ntsc,  k_qid_alli_ntsc, (uint32_t)sizeof(k_qid_alli_ntsc));
-    vspec_tpl_append_list(s_vspec_tpl[VSPEC_TPL_MIXED], &len_mixed, k_qid_alli_ntsc, (uint32_t)sizeof(k_qid_alli_ntsc));
-    vspec_tpl_append_list(s_vspec_tpl[VSPEC_TPL_PAL],   &len_pal,   k_qid_alli_pal,  (uint32_t)sizeof(k_qid_alli_pal));
+    vspec_tpl_append_list(s_vspec_tpl[VSPEC_TPL_NTSC],  &len_ntsc,  k_qid_alli_mov, (uint32_t)sizeof(k_qid_alli_mov));
+    vspec_tpl_append_list(s_vspec_tpl[VSPEC_TPL_MIXED], &len_mixed, k_qid_alli_mov, (uint32_t)sizeof(k_qid_alli_mov));
+    vspec_tpl_append_list(s_vspec_tpl[VSPEC_TPL_PAL],   &len_pal,   k_qid_alli_mov, (uint32_t)sizeof(k_qid_alli_mov));
 
     s_vspec_tpl[VSPEC_TPL_NTSC][len_ntsc]   = 0xFFFFu;
     s_vspec_tpl[VSPEC_TPL_MIXED][len_mixed] = 0xFFFFu;
@@ -375,23 +496,20 @@ static void vspec_schedule_menu_rebuild(void);
  * with an old NVRAM selection). Leaving an orphaned QID in 0x02904260 causes Panasonic's 0x003FCD3C
  * cursor finder to render an empty black box in the Rec Quality menu! */
 static int vspec_is_any_alli_qid(uint16_t q_base) {
-    if (q_base == 0x9Bu || q_base == 0x9Eu) return 1;
-    for (uint32_t i = 0u; i < (uint32_t)sizeof(k_qid_alli_ntsc); ++i) {
-        if (q_base == (uint16_t)k_qid_alli_ntsc[i]) return 1;
+    if (q_base == 0x9Bu || q_base == 0x9Eu || q_base == 0xA9u) return 1;
+    for (uint32_t i = 0u; i < (uint32_t)sizeof(k_qid_alli_mov); ++i) {
+        if (q_base == (uint16_t)k_qid_alli_mov[i]) return 1;
     }
     return 0;
 }
 
 static int vspec_is_orphaned_alli_qid(uint16_t q_base) {
     if (!vspec_is_any_alli_qid(q_base)) return 0;
-    if (q_base == 0x9Bu || q_base == 0x9Eu) return 1; /* Permanently excluded broken 4K-A 400M */
+    if (q_base == 0x9Bu || q_base == 0x9Eu || q_base == 0xA9u) return 1; /* Permanently excluded */
     if (!(s_vspec_alli_en && s_vspec_pb3_hooked && s_vspec_fmt_jt_ok))
-        return 1; /* ALL-I disabled -> none of the 8 injected QIDs are in stock menu! */
-    if (hal_rd_u8(S1_RAM_PAL_FLAG) == 1u) {
-        /* In PAL 50Hz, 23.98p-only QIDs are excluded from menu */
-        if (q_base == 0x8Au || q_base == 0x93u || q_base == 0xA8u || q_base == 0xA9u)
-            return 1;
-    }
+        return 1; /* ALL-I disabled -> none of the 7 injected QIDs are in stock menu! */
+    if (!s_vspec_pb1_synced && (q_base == 0x8Au || q_base == 0x93u || q_base == 0xA8u))
+        return 1; /* Fail-closed: 23.98p modes require PB1 f2->f1 UI sync */
     return 0;
 }
 
@@ -459,12 +577,18 @@ static void hook_rec_menu_build(void) {
         return;
     }
 
-    /* PAL_FLAG == 1 uses f2 (PAL string column, where 23.98p-only modes hold empty 0x3045);
-     * PAL_FLAG == 0 uses f1 (NTSC string column, where all 8 modes are 100% UI-complete)! */
-    int            is_pal = (hal_rd_u8(S1_RAM_PAL_FLAG) == 1u) ? 1 : 0;
-    const uint8_t *cand   = is_pal ? k_qid_alli_pal : k_qid_alli_ntsc;
-    uint32_t       cand_n = is_pal ? (uint32_t)sizeof(k_qid_alli_pal)
-                                   : (uint32_t)sizeof(k_qid_alli_ntsc);
+    /* Self-heal PB1 f2->f1 UI sync if PB1 was lazily reloaded (e.g. Playback -> Live View) */
+    if (!s_vspec_pb1_synced ||
+        hal_rd_u16(k_vspec_pb1_alli[0].va + 4u) != k_vspec_pb1_alli[0].patch_f2) {
+        (void)vspec_sync_pb1_alli_ui(1, 1);
+    }
+
+    /* Once PB1 f2->f1 sync is active, all 7 ALL-I MOV modes (30p/60p/24p) have 100% clean
+     * icons & detail text on ALL regions (CN/EU/APAC/US/JP)! If PB1 failed to sync (fail-closed),
+     * expose only the 4 modes whose stock f2 is non-0x3045 so garbled "Ш□□□" can NEVER appear! */
+    const uint8_t *cand   = s_vspec_pb1_synced ? k_qid_alli_mov   : k_qid_alli_safe4;
+    uint32_t       cand_n = s_vspec_pb1_synced ? (uint32_t)sizeof(k_qid_alli_mov)
+                                               : (uint32_t)sizeof(k_qid_alli_safe4);
 
     /* Step 1: Compact 0x026B1390 in place (drop dead vis_byte == 1 rows to free slots <= 96) */
     uint32_t old_cnt = 0u;
@@ -540,12 +664,17 @@ static void hook_rec_menu_build(void) {
     }
 }
 
-/* Safe top-level uiTSK deferred rebuild + orphaned ALL-I QID healer (never runs on KeyTask!) */
+/* Safe top-level uiTSK deferred rebuild + PB1 UI sync + orphaned ALL-I QID healer (never on KeyTask!) */
 static void vspec_rebuild_menu_cb(void *ctx) {
     (void)ctx;
     s_vspec_heal_pending = 0u;
     if (!s_vspec_menu_hooked) return;
     if (!vid_recorder_strictly_idle()) return;
+    if (s_vspec_alli_en && s_vspec_pb3_hooked && s_vspec_fmt_jt_ok) {
+        (void)vspec_sync_pb1_alli_ui(1, 1);
+    } else if (s_vspec_pb1_synced) {
+        (void)vspec_sync_pb1_alli_ui(0, 1);
+    }
     hal_trigger_rec_menu_build();
     if (vspec_heal_orphaned_qid())
         hal_trigger_rec_menu_build();
@@ -602,6 +731,8 @@ static void vspec_boot_deferred_cb(void *ctx) {
         og3k_boot_apply();
         if (s_vspec_menu_hooked && s_vspec_lit_ok && s_vspec_fmt_jt_ok &&
             s_vspec_alli_en && s_vspec_pb3_hooked) {
+            if (!vspec_sync_pb1_alli_ui(1, 1))
+                need_retry = 1;
             hal_trigger_rec_menu_build();
         }
         /* Self-heal any orphaned ALL-I QID persisted in NVRAM (e.g. ALL-I OFF or removed 0x9B/0x9E) */
@@ -835,6 +966,7 @@ static void vspec_reset_defaults(void) {
     s_vspec_hevc_ok         = 0u;
     s_vspec_tpl_active      = 0u;
     s_vspec_jt_active       = 0u;
+    s_vspec_pb1_synced      = 0u;
     s_vspec_hevc_applied    = 200u;
     s_vspec_last_injected   = 0u;
     s_vspec_pb3_retry_left  = 0u;
@@ -877,6 +1009,10 @@ static void vspec_on_deinit(uint32_t reason) {
 
     /* 0. Restore 3K Open Gate detours, ENC/TILE/TG tables, and PB1 UTF-16LE strings */
     og3k_on_deinit(reason);
+
+    /* 0b. Restore all 42 PB1 ALL-I f2 UI entries back to exact stock (no PB1 call during power-off) */
+    if (s_vspec_pb1_synced)
+        (void)vspec_sync_pb1_alli_ui(0, 0);
 
     /* 1. Restore 0x0058EB44 QID->rec_file_fmt jump table back to stock */
     if (s_vspec_jt_active)

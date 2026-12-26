@@ -134,6 +134,7 @@ typedef struct {
     int      (*is_live_cropping)(uint32_t rec_dial);
     int      (*qid_validator_1)(uint32_t qid);
     void     (*trigger_rec_menu_build)(void);
+    void     (*pb1_sync_rec_ui)(void);
     uint32_t (*now_ms)(void);
 } UnlockHostHal;
 
@@ -191,6 +192,11 @@ static int hal_qid_validator_1(uint32_t qid) {
 static void hal_trigger_rec_menu_build(void) {
     if (s_host_hal.trigger_rec_menu_build) s_host_hal.trigger_rec_menu_build();
 }
+static void hal_pb1_sync_rec_ui(void) {
+    if (hal_rd_u32(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC) return;
+    if (hal_rd_u32(S1_FW_PB1_SYNC_REC_UI) != S1_FP_PB1_SYNC_REC_UI_W0) return;
+    if (s_host_hal.pb1_sync_rec_ui) s_host_hal.pb1_sync_rec_ui();
+}
 static uint32_t hal_tpl_buf_va(const uint16_t *buf, uint32_t slot_idx) {
     (void)buf;
     return 0x00E68000u + (slot_idx * 0x0200u);
@@ -207,6 +213,7 @@ typedef int      (*fw_is_special_vid_fn)(void);
 typedef int      (*fw_is_live_crop_fn)(uint32_t rec_dial);
 typedef int      (*fw_qid_validator_1_fn)(uint32_t qid);
 typedef void     (*fw_rec_menu_build_fn)(void);
+typedef void     (*fw_pb1_sync_rec_ui_fn)(void);
 
 static uint32_t hal_get_drv_handle(uint32_t drv_idx, uint32_t *out_drv) {
     fs_get_drv_handle_fn fn = (fs_get_drv_handle_fn)(uintptr_t)(S1_FW_FS_GET_DRV_HANDLE | 1u);
@@ -277,6 +284,12 @@ static int hal_qid_validator_1(uint32_t qid) {
 }
 static void hal_trigger_rec_menu_build(void) {
     fw_rec_menu_build_fn fn = (fw_rec_menu_build_fn)(uintptr_t)(S1_FW_REC_MENU_BUILD | 1u);
+    fn();
+}
+static void hal_pb1_sync_rec_ui(void) {
+    if (hal_rd_u32(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC) return;
+    if (hal_rd_u32(S1_FW_PB1_SYNC_REC_UI) != S1_FP_PB1_SYNC_REC_UI_W0) return;
+    fw_pb1_sync_rec_ui_fn fn = (fw_pb1_sync_rec_ui_fn)(uintptr_t)(S1_FW_PB1_SYNC_REC_UI | 1u);
     fn();
 }
 static uint32_t hal_tpl_buf_va(const uint16_t *buf, uint32_t slot_idx) {

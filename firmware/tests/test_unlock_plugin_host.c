@@ -141,8 +141,11 @@ static uint32_t mock_orig_bus_mode(void *slot_obj, uint32_t req_mode) {
 /* --- Mock Video Spec Unlock State (03_program + 07_postboot3 + 0x026B1390 + 10 HEVC modes) --- */
 static uint32_t g_fw_menu_w0       = S1_FP_REC_MENU_BUILD_W0;
 static uint32_t g_fw_set_qid_w0    = S1_FP_SET_REC_QUALITY_W0;
+static uint32_t g_fw_pb1_sync_w0   = S1_FP_PB1_SYNC_REC_UI_W0;
 static uint32_t g_fw_pb3_alli_w0   = S1_FP_PB3_ALLI_BPS_W0;
 static uint32_t g_fw_pb3_alli_thr  = VSPEC_ALLI_BPS_400M;
+static uint16_t g_pb1_alli_tbl[VSPEC_PB1_ALLI_COUNT][3]; /* [0]=qid, [1]=f1, [2]=f2 */
+static uint32_t g_pb1_sync_calls   = 0u;
 static uint8_t  g_pal_flag         = 0u;
 static uint8_t  g_hdmi_raw_flag    = 0u;
 static uint8_t  g_crop_menu_flag   = 0u;
@@ -246,6 +249,11 @@ static uint16_t mock_rd_u16(uint32_t va) {
         if (va == k_og3k_detours[i].va)      return g_og3k_detour_hw[i][0];
         if (va == k_og3k_detours[i].va + 2u) return g_og3k_detour_hw[i][1];
     }
+    for (uint32_t i = 0u; i < VSPEC_PB1_ALLI_COUNT; ++i) {
+        if (va == k_vspec_pb1_alli[i].va + 0u) return g_pb1_alli_tbl[i][0];
+        if (va == k_vspec_pb1_alli[i].va + 2u) return g_pb1_alli_tbl[i][1];
+        if (va == k_vspec_pb1_alli[i].va + 4u) return g_pb1_alli_tbl[i][2];
+    }
     if (va >= S1_OG3K_PB1_T4_60P_VA && va < S1_OG3K_PB1_T4_60P_VA + 56u)
         return g_og3k_pb1_60[(va - S1_OG3K_PB1_T4_60P_VA) / 2u];
     if (va >= S1_OG3K_PB1_T4_50P_VA && va < S1_OG3K_PB1_T4_50P_VA + 56u)
@@ -278,6 +286,9 @@ static void mock_wr_u16(uint32_t va, uint16_t val) {
         if (va == k_og3k_detours[i].va)      { g_og3k_detour_hw[i][0] = val; return; }
         if (va == k_og3k_detours[i].va + 2u) { g_og3k_detour_hw[i][1] = val; return; }
     }
+    for (uint32_t i = 0u; i < VSPEC_PB1_ALLI_COUNT; ++i) {
+        if (va == k_vspec_pb1_alli[i].va + 4u) { g_pb1_alli_tbl[i][2] = val; return; }
+    }
     if (va >= S1_OG3K_PB1_T4_60P_VA && va < S1_OG3K_PB1_T4_60P_VA + 56u) {
         g_og3k_pb1_60[(va - S1_OG3K_PB1_T4_60P_VA) / 2u] = val;
         return;
@@ -309,11 +320,13 @@ static void     mock_set_rec_quality(uint16_t qid) { g_cur_qid = qid; g_set_qid_
 static int      mock_is_special_vid_mode(void)     { return g_special_vid_mode; }
 static int      mock_is_live_cropping(uint32_t d)  { (void)d; return g_live_cropping; }
 static void     mock_trigger_rec_menu_build(void)  { hook_rec_menu_build(); }
+static void     mock_pb1_sync_rec_ui(void)         { g_pb1_sync_calls++; }
 
 static uint32_t mock_rd_u32(uint32_t va) {
     if (va == S1_FW_SLOT_SET_BUS_MODE) return g_fw_bus_w0;
     if (va == S1_FW_REC_MENU_BUILD)    return g_fw_menu_w0;
     if (va == S1_FW_SET_REC_QUALITY)   return g_fw_set_qid_w0;
+    if (va == S1_FW_PB1_SYNC_REC_UI)   return g_fw_pb1_sync_w0;
     if (va == S1_SITE_PB3_ALLI_BPS)    return g_fw_pb3_alli_w0;
     if (va == S1_VA_PB3_ALLI_THRESH)   return g_fw_pb3_alli_thr;
     if (va == S1_LIT_TPL_NTSC_VA)      return g_lit_ptrs[0];
@@ -436,6 +449,13 @@ static void reset_hw_state(void) {
     g_fw_bus_w0           = S1_FP_SLOT_SET_BUS_W0;
     g_fw_menu_w0          = S1_FP_REC_MENU_BUILD_W0;
     g_fw_set_qid_w0       = S1_FP_SET_REC_QUALITY_W0;
+    g_fw_pb1_sync_w0      = S1_FP_PB1_SYNC_REC_UI_W0;
+    g_pb1_sync_calls      = 0u;
+    for (uint32_t i = 0u; i < VSPEC_PB1_ALLI_COUNT; ++i) {
+        g_pb1_alli_tbl[i][0] = k_vspec_pb1_alli[i].qid;
+        g_pb1_alli_tbl[i][1] = k_vspec_pb1_alli[i].stock_f1;
+        g_pb1_alli_tbl[i][2] = k_vspec_pb1_alli[i].stock_f2;
+    }
     g_fw_pb3_alli_w0      = S1_FP_PB3_ALLI_BPS_W0;
     g_fw_pb3_alli_thr     = VSPEC_ALLI_BPS_400M;
     g_pal_flag            = 0u;
@@ -527,6 +547,7 @@ static void reset_hw_state(void) {
     s_host_hal.is_live_cropping       = mock_is_live_cropping;
     s_host_hal.qid_validator_1        = mock_qid_validator_1;
     s_host_hal.trigger_rec_menu_build = mock_trigger_rec_menu_build;
+    s_host_hal.pb1_sync_rec_ui        = mock_pb1_sync_rec_ui;
     s_host_hal.now_ms                 = mock_now_ms;
 }
 
@@ -816,17 +837,19 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     on_vspec_alli_chg(1);
     assert(s_vspec_alli_en == 0 && s_vspec_pb3_hooked == 0u);
 
-    /* Valid PB3 -> installs 0x013F36C4 BL hook (400M -> 200M) AND patches ONLY the 8 clean ALL-I QIDs to MOV! */
+    /* Valid PB3 -> installs 0x013F36C4 BL hook (400M -> 200M) AND patches ONLY the 7 clean ALL-I QIDs to MOV! */
     g_fw_pb3_alli_thr = VSPEC_ALLI_BPS_400M;
     on_vspec_alli_chg(1);
     assert(s_vspec_alli_en == 1 && s_vspec_pb3_hooked == 1u);
+    assert(g_pb1_sync_calls == 0u); /* Must NOT call PB1 0x01015480 synchronously on KeyTask! */
     assert(g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0x8Au - 2u] == S1_JT_QID_FMT_MOV &&
            g_fmt_jt[0x8Fu - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0x93u - 2u] == S1_JT_QID_FMT_MOV &&
            g_fmt_jt[0xA2u - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0xA5u - 2u] == S1_JT_QID_FMT_MOV &&
-           g_fmt_jt[0xA8u - 2u] == S1_JT_QID_FMT_MOV && g_fmt_jt[0xA9u - 2u] == S1_JT_QID_FMT_MOV);
-    /* Garbled 4K-A 400M QIDs (0x9B, 0x9E) MUST stay untouched stock! */
+           g_fmt_jt[0xA8u - 2u] == S1_JT_QID_FMT_MOV);
+    /* Excluded 4K-A 400M (0x9B, 0x9E) and non-ALL-I 100M LongGOP (0xA9) MUST stay untouched stock! */
     assert(g_fmt_jt[0x9Bu - 2u] == S1_JT_QID_FMT_STOCK_AVCHD &&
-           g_fmt_jt[0x9Eu - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
+           g_fmt_jt[0x9Eu - 2u] == S1_JT_QID_FMT_STOCK_AVCHD &&
+           g_fmt_jt[0xA9u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
     assert(g_lit_ptrs[0] == vspec_tpl_va(VSPEC_TPL_NTSC));
     assert(g_lit_ptrs[1] == vspec_tpl_va(VSPEC_TPL_MIXED));
     assert(g_lit_ptrs[2] == vspec_tpl_va(VSPEC_TPL_C24));
@@ -840,12 +863,15 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     g_orig_pb3_bps_val = 150000000u;
     assert(hook_pb3_alli_bps(0u) == 150000000u);
 
-    /* NTSC MOV (PAL_FLAG == 0): injects all 8 clean ALL-I QIDs, NEVER 0x9B/0x9E or 5K 4:3 0xCC/CD/CE! */
+    /* uiTSK deferred tick syncs all 42 PB1 f2->f1 entries, calls 0x01015480, and injects all 7 clean ALL-I QIDs! */
     g_pal_flag = 0u;
     g_rec_file_fmt = 6u;
     tick_to(10u);
     uint16_t vis = 0u;
-    assert(s_vspec_last_injected == 8u);
+    assert(s_vspec_pb1_synced == 1u && g_pb1_sync_calls == 1u);
+    for (uint32_t i = 0u; i < VSPEC_PB1_ALLI_COUNT; ++i)
+        assert(g_pb1_alli_tbl[i][2] == k_vspec_pb1_alli[i].patch_f2);
+    assert(s_vspec_last_injected == 7u);
     assert(live_menu_has(0x0084u, &vis) && vis == 0x0104u);
     assert(live_menu_has(0x008Au, &vis) && vis == 0x0104u);
     assert(live_menu_has(0x008Fu, &vis) && vis == 0x0104u);
@@ -853,22 +879,35 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     assert(live_menu_has(0x00A2u, &vis) && vis == 0x0104u);
     assert(live_menu_has(0x00A5u, &vis) && vis == 0x0104u);
     assert(live_menu_has(0x00A8u, &vis) && vis == 0x0104u);
-    assert(live_menu_has(0x00A9u, &vis) && vis == 0x0104u);
-    assert(!live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
+    assert(!live_menu_has(0x00A9u, 0) && !live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
     assert(!live_menu_has(0x00CCu, 0) && !live_menu_has(0x00CDu, 0) && !live_menu_has(0x00CEu, 0));
 
-    /* PAL MOV (PAL_FLAG == 1): injects ONLY the 4 dual-rate modes {0x84, 0x8F, 0xA2, 0xA5};
-     * ZERO 23.98p-only modes {0x8A, 0x93, 0xA8, 0xA9} (which have empty f2=0x3045 PAL labels)! */
+    /* PAL_FLAG == 1 ALSO gets all 7 clean 30p/60p/24p ALL-I modes because PB1 f2 is synced to f1! */
     g_pal_flag = 1u;
     hook_rec_menu_build();
-    assert(s_vspec_last_injected == 4u);
+    assert(s_vspec_last_injected == 7u);
     assert(live_menu_has(0x0084u, &vis) && vis == 0x0104u);
-    assert(live_menu_has(0x008Fu, &vis) && vis == 0x0104u);
-    assert(live_menu_has(0x00A2u, &vis) && vis == 0x0104u);
-    assert(live_menu_has(0x00A5u, &vis) && vis == 0x0104u);
-    assert(!live_menu_has(0x008Au, 0) && !live_menu_has(0x0093u, 0) &&
-           !live_menu_has(0x00A8u, 0) && !live_menu_has(0x00A9u, 0) &&
-           !live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
+    assert(live_menu_has(0x008Au, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x0093u, &vis) && vis == 0x0104u);
+    assert(live_menu_has(0x00A8u, &vis) && vis == 0x0104u);
+    assert(!live_menu_has(0x00A9u, 0));
+
+    /* PB1 reload self-heal: simulate PB1 reloading entry 0 back to stock f2 -> hook_rec_menu_build heals it! */
+    g_pb1_alli_tbl[0][2] = k_vspec_pb1_alli[0].stock_f2;
+    hook_rec_menu_build();
+    assert(g_pb1_alli_tbl[0][2] == k_vspec_pb1_alli[0].patch_f2 && g_pb1_sync_calls == 2u);
+
+    /* Fail-closed: if PB1 sync fails (e.g. PB1 not loaded), fall back to safe-4 {84,8F,A2,A5} (zero 0x3045!) */
+    g_pb1_magic = 0u;
+    s_vspec_pb1_synced = 0u;
+    hook_rec_menu_build();
+    assert(s_vspec_last_injected == 4u);
+    assert(live_menu_has(0x0084u, 0) && live_menu_has(0x008Fu, 0) &&
+           live_menu_has(0x00A2u, 0) && live_menu_has(0x00A5u, 0));
+    assert(!live_menu_has(0x008Au, 0) && !live_menu_has(0x0093u, 0) && !live_menu_has(0x00A8u, 0));
+    g_pb1_magic = S1_DOMAIN_PB1_MAGIC;
+    hook_rec_menu_build();
+    assert(s_vspec_pb1_synced == 1u && s_vspec_last_injected == 7u);
     g_pal_flag = 0u;
 
     /* AVCHD (fmt == 0) & MP4 (fmt == 5): strictly untouched! */
@@ -935,8 +974,11 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     s1_ui_close(); /* Core recursively saves _u6, _u8 inside s_vspec_page! */
 
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(s_vspec_pb1_synced == 0u);
+    for (uint32_t i = 0u; i < VSPEC_PB1_ALLI_COUNT; ++i)
+        assert(g_pb1_alli_tbl[i][2] == k_vspec_pb1_alli[i].stock_f2);
     assert(g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD &&
-           g_fmt_jt[0xA9u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
+           g_fmt_jt[0xA8u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
     assert(g_lit_ptrs[0] == S1_STOCK_TPL_NTSC && g_lit_ptrs[1] == S1_STOCK_TPL_MIXED &&
            g_lit_ptrs[2] == S1_STOCK_TPL_C24  && g_lit_ptrs[3] == S1_STOCK_TPL_PAL &&
            g_lit_ptrs[4] == S1_STOCK_TPL_NTSC && g_lit_ptrs[5] == S1_STOCK_TPL_PAL);
@@ -953,9 +995,9 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     assert(g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_STOCK_AVCHD);
     g_pb3_magic = S1_DOMAIN_PB3_MAGIC;
     tick_to(580u);
-    assert(s_vspec_pb3_hooked == 1u && g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_MOV);
-    assert(live_menu_has(0x0084u, 0) && live_menu_has(0x00A9u, 0) &&
-           !live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
+    assert(s_vspec_pb3_hooked == 1u && s_vspec_pb1_synced == 1u && g_fmt_jt[0x84u - 2u] == S1_JT_QID_FMT_MOV);
+    assert(live_menu_has(0x0084u, 0) && live_menu_has(0x00A8u, 0) &&
+           !live_menu_has(0x00A9u, 0) && !live_menu_has(0x009Bu, 0) && !live_menu_has(0x009Eu, 0));
 
     /* Clean up via power-off deinit */
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
@@ -978,10 +1020,10 @@ static void test_video_spec_unlock_subpage_and_subsets(void) {
     assert(g_set_qid_calls == 1u && g_cur_qid == 0x008Du);
     assert(live_menu_has(g_cur_qid, &vis) && vis == 0x0104u);
 
-    /*    b) Cold boot with ALL-I OFF while NVRAM still holds orphaned ALL-I QID 0x009B -> +180 ms
+    /*    b) Cold boot with ALL-I OFF while NVRAM still holds orphaned QID 0x00A9 -> +180 ms
      *       boot pass self-heals cur_qid cleanly back to stock MOV 0x008D! */
     reset_hw_state();
-    g_cur_qid = 0x009Bu;
+    g_cur_qid = 0x00A9u;
     boot_core_and_unlock(&api);
     assert(s_vspec_alli_en == 0 && g_set_qid_calls == 0u);
     tick_to(180u);

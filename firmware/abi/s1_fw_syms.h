@@ -223,8 +223,10 @@
 /* --- Video Spec Unlock Pipeline (03_program.bin + 07_postboot3.bin, 100% binary-verified!) --- */
 #define S1_FW_REC_MENU_BUILD       0x004170B8u /* %4==0: void(void) Rec Quality menu builder -> 0x026B1390 */
 #define S1_FP_REC_MENU_BUILD_W0    0x4FF1E92Du /* stmdb sp!, {r0, r4..fp, lr} (4B reloc-safe) */
-#define S1_FW_IS_MIXED_REGION      0x002781A8u /* %4==0: int(void) EEPROM region mixed-freq check */
+#define S1_FW_IS_MIXED_REGION      0x002781A8u /* %4==0: int(void) EEPROM PAL-region check (1=CN/EU/APAC, 0=US/JP) */
 #define S1_FP_IS_MIXED_REGION_W0   0x2400B510u /* push {r4, lr}; movs r4, #0 (2x16b reloc-safe) */
+#define S1_FW_PB1_SYNC_REC_UI      0x01015480u /* void(void) PB1 Block 1..8 -> 0x0480xxxx Rec UI table sync (uiTSK!) */
+#define S1_FP_PB1_SYNC_REC_UI_W0   0x41F0E92Du /* stmdb sp!, {r4, r5, r6, r7, r8, lr} */
 #define S1_FW_QID_VALIDATOR_1      0x004E4566u /* int(uint32_t qid): stock QID validator (80 callers) */
 #define S1_FW_GET_REC_FILE_FMT     0x004AB0CEu /* uint32_t(uint32_t arg0): 0=AVCHD, 5=MP4, 6=MOV, 8=MP4_HEVC */
 #define S1_FW_GET_CUR_QID          0x004ACE76u /* uint16_t(uint32_t arg0): current selected Rec Quality QID */
