@@ -16,6 +16,7 @@
 #include "s1_sdk_abi.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
+#include "s1_ui_skin.h"
 
 typedef struct {
     uint8_t        in_use;
@@ -307,6 +308,7 @@ int s1_deinit_register(s1_deinit_cb_fn cb, void *ctx) {
 }
 
 void s1_deinit_run_owner(int32_t owner_slot, uint32_t reason) {
+    ui_unregister_skin(owner_slot);
     for (int32_t i = (int32_t)S1_DEINIT_MAX_CBS - 1; i >= 0; --i) {
         s1_deinit_cb_fn cb = 0;
         void *ctx = 0;
@@ -324,6 +326,7 @@ void s1_deinit_run_owner(int32_t owner_slot, uint32_t reason) {
 }
 
 void s1_deinit_run_all(uint32_t reason) {
+    ui_skin_shutdown();
     for (int32_t i = (int32_t)S1_DEINIT_MAX_CBS - 1; i >= 0; --i) {
         s1_deinit_cb_fn cb = 0;
         void *ctx = 0;

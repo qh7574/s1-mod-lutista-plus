@@ -9,7 +9,7 @@
  *   - ZERO SD card I/O inside eglSwapBuffers!
  */
 #include <stdint.h>
-#include "s1_ui_abi.h"
+#include "s1_ui_skin.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
 
@@ -102,6 +102,10 @@ typedef void     (*fn_vg_path_dmp)(uint32_t, uint32_t, uint32_t, uint32_t, int32
 typedef uint32_t (*fn_txt_create)(const uint8_t *, const char *);
 typedef int32_t  (*fn_txt_draw)(const uint8_t *, uint32_t, uint32_t);
 
+#ifdef S1_HOST_TEST
+#include "ui_openvg_host.h"
+#else
+#define UI_WORD(addr) (*(const volatile uint32_t *)(uintptr_t)(addr))
 #define FW_EGL_QUERY_SURF  ((fn_egl_qsurf)(uintptr_t)(S1_FW_EGL_QUERY_SURFACE | 1u))
 #define FW_EGL_QUERY_API   ((fn_u32_v)(uintptr_t)(S1_FW_EGL_QUERY_API | 1u))
 #define FW_EGL_GET_CTX     ((fn_u32_v)(uintptr_t)(S1_FW_EGL_GET_CURRENT_CTX | 1u))
@@ -130,6 +134,8 @@ typedef int32_t  (*fn_txt_draw)(const uint8_t *, uint32_t, uint32_t);
 #define FW_TXT_CREATE_CTR  ((fn_txt_create)(uintptr_t)(S1_FW_TEXT_CREATE_CENTER | 1u))
 #define FW_TXT_RELEASE     ((fn_v_u)(uintptr_t)(S1_FW_TEXT_RELEASE_PATH | 1u))
 #define FW_TXT_DRAW        ((fn_txt_draw)(uintptr_t)(S1_FW_TEXT_DRAW_PATH | 1u))
+
+#endif
 
 /* GPU lifecycle state (strictly bound to (dpy, ctx, epoch)) */
 static volatile uint32_t s_render_busy = 0u;
@@ -286,13 +292,13 @@ static void draw_rect(int32_t surf_h, int32_t x, int32_t y, int32_t w, int32_t h
 }
 
 static int fdl_ready(void) {
-    if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE != S1_DOMAIN_PB1_MAGIC)
+    if (UI_WORD(S1_DOMAIN_PB1_BASE) != S1_DOMAIN_PB1_MAGIC)
         return 0;
-    return (*(const volatile uint32_t *)(uintptr_t)S1_FDL_CTX_PTR_VA != 0u);
+    return (UI_WORD(S1_FDL_CTX_PTR_VA) != 0u);
 }
 
 static int fdl_is_sc(void) {
-    return (*(const volatile uint32_t *)(uintptr_t)S1_FDL_BANK_ID_VA == 2u);
+    return (UI_WORD(S1_FDL_BANK_ID_VA) == 2u);
 }
 
 /* Resolve optional "ZH|EN" bilingual literal based on live FDL font bank (zero ABI cost!) */
@@ -390,6 +396,7 @@ static void draw_text(int32_t surf_h, int32_t x, int32_t y_top, uint8_t sz, uint
     draw_text_ex(surf_h, x, y_top, sz, rgba, utf8, 0);
 }
 
+__attribute__((noinline))
 static void draw_text_center(int32_t surf_h, int32_t cx, int32_t cy, uint8_t sz, uint32_t rgba, const char *utf8) {
     draw_text_ex(surf_h, cx, cy, sz, rgba, utf8, 1);
 }
@@ -428,6 +435,57 @@ static void fmt_int_item(const S1UiItem *it, char *buf, uint32_t cap) {
     }
     buf[p] = '\0';
 }
+
+/* Scale endpoints, not widths, so adjacent filled paths share an exact edge. */
+static int sx(int x) { return (x * s_last_vp_w + 1024 / 2) / 1024; }
+static int sy(int y) { return (y * s_last_vp_h + 682 / 2) / 682; }
+
+static void box(int x, int y, int w, int h, uint32_t color) {
+    draw_rect(s_last_surf_h, sx(x), sy(y), sx(x + w) - sx(x), sy(y + h) - sy(y), color, VG_FILL_PATH);
+}
+
+/* Label bounds are expressed in the same LCD space as their hit rectangles. */
+static void draw_cell(int x, int cy, int width, int size, uint32_t color, const char *text, int center) {
+    int font = sx(size) < sy(size) ? sx(size) : sy(size);
+    if (center)
+        draw_text_center(s_last_surf_h, sx(x + width / 2), sy(cy), font, color, text);
+    else
+        draw_text(s_last_surf_h, sx(x), sy(cy) - font / 2, font, color, text);
+}
+
+static void label(int x, int cy, int width, int size, uint32_t color, const char *text, int center) {
+    char fit[96];
+    fit_cell_text(text, fit, sizeof(fit), width, size);
+    draw_cell(x, cy, width, size, color, fit, center);
+}
+
+static void shape(int x, int y, const int8_t *points, int n, uint32_t color, int fill) {
+    uint8_t seg[11];
+    int16_t xy[20];
+    if (!points || n < 3 || n > 10) return;
+    for (int i = 0; i < n; ++i) {
+        seg[i] = i ? SEG_LINE_TO : SEG_MOVE_TO;
+        xy[2 * i] = sx(x + points[2 * i]);
+        xy[2 * i + 1] = s_last_surf_h - sy(y + points[2 * i + 1]);
+    }
+    seg[n] = SEG_CLOSE;
+    set_paint_rgba(fill ? s_paint_fill : s_paint_stroke, color);
+    FW_VG_PATH_DMP(0, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0, n + !fill, seg, xy,
+                   fill ? VG_FILL_PATH : VG_STROKE_PATH);
+}
+
+static void skin_clear(uint32_t rgba) {
+    uint32_t clr[4];
+    int h = s_evf_half_y ? s_last_vp_h / 2 : s_last_vp_h;
+    rgba8_to_f32v(rgba, clr);
+    FW_VG_SETFV(VG_CLEAR_COLOR, 4, clr);
+    FW_VG_CLEAR(0, s_last_surf_h - h, s_last_vp_w, h);
+}
+
+static const S1UiSkinDraw s_draw = {
+    .clear = skin_clear, .rect = box, .path = shape, .text = draw_cell, .clip_text = label,
+    .translate = resolve_bilingual, .format_int = fmt_int_item
+};
 
 static void draw_brand_mark(int32_t surf_h, int32_t x, int32_t y, uint8_t sz) {
     int32_t bh = (int32_t)sz;
@@ -476,6 +534,8 @@ static void draw_menu_footer(int32_t surf_h, int32_t px, int32_t py, int32_t pw,
     }
 }
 
+/* Keep built-in panel frames off the stack during skin callbacks. */
+__attribute__((noinline))
 static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
     /* Opaque clear strictly inside active raw framebuffer viewport (OpenVG Y=0 is bottom!).
      * On EVF 120fps (s_evf_half_y=1), logical vp_h=1200 maps onto top 600 framebuffer rows. */
@@ -837,6 +897,7 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                      ftr_col, ftr_tag, ftr_hint, s1_ui_get_tab_file(st->active_tab));
 }
 
+__attribute__((noinline))
 static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiRuntimeState *st) {
     if (st->disp_peek) return; /* DISP temporary peek: 100% pure live view! */
     const S1UiItem *items[16];
@@ -1051,6 +1112,7 @@ static void render_two_row_float(int32_t surf_h, int32_t vp_w, int32_t vp_h, con
     }
 }
 
+__attribute__((noinline))
 static void render_progress_modal(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
     S1UiProgressState pr;
     if (!s1_ui_get_progress(&pr)) return;
@@ -1170,6 +1232,7 @@ static int render_toast(int32_t surf_h, int32_t vp_w, int32_t vp_h) {
 /* Lightweight Live View HUD Overlay (e.g. Trap Focus box + right-side vertical meter).
  * Pure integer input -> OpenVG rendering (keeps plugins 100% Zero-FPU!).
  * Auto-scales cleanly across Rear LCD (1024x682), EVF 60fps (1600x1200) and EVF 120fps (1600x600). */
+__attribute__((noinline))
 static void render_lv_hud(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiLvHudBox *hud) {
     if (!hud || !hud->visible) return;
     int hi = (vp_w >= 1200) ? 1 : 0;
@@ -1348,17 +1411,16 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     uint8_t half_y = 0u;
     int matched_desc = 0;
 
-    if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
+    if (UI_WORD(S1_DOMAIN_PB1_BASE) == S1_DOMAIN_PB1_MAGIC) {
         for (uint32_t k = 0u; k < 2u; ++k) {
-            const volatile uint32_t *desc =
-                (const volatile uint32_t *)(uintptr_t)(S1_PB1_OSD_DESC_VA + k * S1_PB1_OSD_DESC_STRIDE);
-            uint32_t srec_va = desc[0x2Cu / 4u];
+            uint32_t desc = S1_PB1_OSD_DESC_VA + k * S1_PB1_OSD_DESC_STRIDE;
+            uint32_t srec_va = UI_WORD(desc + 0x2Cu);
             if (srec_va >= 0x04790000u && srec_va < 0x05000000u && (srec_va & 3u) == 0u) {
-                uint32_t rec_surf = *(const volatile uint32_t *)(uintptr_t)(srec_va + 4u);
+                uint32_t rec_surf = UI_WORD(srec_va + 4u);
                 if (rec_surf == surf) {
-                    int32_t  dw  = (int32_t)desc[0x18u / 4u];
-                    int32_t  dh  = (int32_t)desc[0x1Cu / 4u];
-                    uint32_t psy = desc[0x0Cu / 4u];
+                    int32_t  dw  = (int32_t)UI_WORD(desc + 0x18u);
+                    int32_t  dh  = (int32_t)UI_WORD(desc + 0x1Cu);
+                    uint32_t psy = UI_WORD(desc + 0x0Cu);
                     if (dw >= 320 && dw <= surf_w && dh >= 240 && dh <= surf_h) {
                         vp_w = dw;
                         vp_h = dh;
@@ -1373,7 +1435,7 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
             }
         }
         if (!matched_desc && surf_w == 1600 && surf_h == 1200) {
-            uint32_t gmode = *(const volatile uint32_t *)(uintptr_t)S1_PB1_GUI_OUT_MODE_VA;
+            uint32_t gmode = UI_WORD(S1_PB1_GUI_OUT_MODE_VA);
             if (gmode == 1u) {
                 vp_w = 1600; vp_h = 1200; half_y = 0u;
             } else if (gmode == 12u) {
@@ -1381,10 +1443,10 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
             } else if (gmode == 0u) {
                 vp_w = 1024; vp_h = 682;  half_y = 0u;
             } else {
-                const volatile uint32_t *d0 = (const volatile uint32_t *)(uintptr_t)S1_PB1_OSD_DESC_VA;
-                int32_t  dw  = (int32_t)d0[0x18u / 4u];
-                int32_t  dh  = (int32_t)d0[0x1Cu / 4u];
-                uint32_t psy = d0[0x0Cu / 4u];
+                uint32_t d0 = S1_PB1_OSD_DESC_VA;
+                int32_t  dw  = (int32_t)UI_WORD(d0 + 0x18u);
+                int32_t  dh  = (int32_t)UI_WORD(d0 + 0x1Cu);
+                uint32_t psy = UI_WORD(d0 + 0x0Cu);
                 if (dw >= 320 && dw <= surf_w && dh >= 240 && dh <= surf_h) {
                     vp_w = dw; vp_h = dh;
                     if (psy == F32_0_5 && dh * 2 <= surf_h) { half_y = 1u; vp_h = dh * 2; }
@@ -1408,9 +1470,12 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (s1_ui_get_progress(0)) {
         render_progress_modal(surf_h, vp_w, vp_h);
     } else {
-        if (st->mode == S1_UI_MODE_MENU) render_menu_panel(surf_h, vp_w, vp_h, st);
-        else if (st->mode == S1_UI_MODE_FLOAT) render_two_row_float(surf_h, vp_w, vp_h, st);
-        else if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
+        const S1UiSkinOps *skin = ui_active_skin();
+        if (st->mode == S1_UI_MODE_MENU) {
+            if (!skin || !skin->render_menu(&s_draw)) render_menu_panel(surf_h, vp_w, vp_h, st);
+        } else if (st->mode == S1_UI_MODE_FLOAT) {
+            if (!skin || !skin->render_quick_bar(&s_draw)) render_two_row_float(surf_h, vp_w, vp_h, st);
+        } else if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
         (void)render_toast(surf_h, vp_w, vp_h);
     }
     s_render_cnt++;
@@ -1488,7 +1553,7 @@ int s1_ui_render_init(void) {
                          &s_hid_egl_term, (void **)&s_next_egl_term);
 
     /* Hook 05_postboot1 eglSwapBuffers & eglDestroyContext (%4==0 BLs) if LOAD header is live */
-    if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE == S1_DOMAIN_PB1_MAGIC) {
+    if (UI_WORD(S1_DOMAIN_PB1_BASE) == S1_DOMAIN_PB1_MAGIC) {
         (void)s1_hook_bl(S1_SITE_PB1_EGL_SWAP_MAIN, (void *)hook_swap_main,
                          &s_hid_swap_main, (void **)&s_next_swap_main);
         (void)s1_hook_bl(S1_SITE_PB1_EGL_SWAP_ALT, (void *)hook_swap_alt,

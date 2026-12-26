@@ -7,6 +7,7 @@
 #include "s1_sdk_abi.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
+#include "s1_ui_skin.h"
 
 extern int  s1_ui_init(void);
 extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
@@ -19,12 +20,26 @@ typedef int32_t (*fw_vfs_read64_fn)(void *handle_28b, void *buf, uint32_t len);
 typedef int32_t (*fw_vfs_write64_fn)(void *handle_28b, const void *buf, uint32_t len);
 typedef int32_t (*fw_vfs_close64_fn)(void *handle_28b);
 
+#ifdef S1_HOST_TEST
+/* Test adapter supplies ordinary storage and a native C entry, never ARM code. */
+static S1CoreState s_host_state;
+static uint8_t s_host_slot[S1_PLUGIN_SLOT_SIZE];
+static s1_plugin_init_fn s_host_entry;
+static fw_vfs_open64_fn FW_VFS_OPEN64;
+static fw_vfs_read64_fn FW_VFS_READ64;
+static fw_vfs_write64_fn FW_VFS_WRITE64;
+static fw_vfs_close64_fn FW_VFS_CLOSE64;
+#define CORE_STATE (&s_host_state)
+#else
+#define CORE_STATE ((volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA)
 #define FW_VFS_OPEN64  ((fw_vfs_open64_fn)(uintptr_t)(S1_FW_VFS_OPEN64 | 1u))
 #define FW_VFS_READ64  ((fw_vfs_read64_fn)(uintptr_t)(S1_FW_VFS_READ64 | 1u))
 #define FW_VFS_WRITE64 ((fw_vfs_write64_fn)(uintptr_t)(S1_FW_VFS_WRITE64 | 1u))
 #define FW_VFS_CLOSE64 ((fw_vfs_close64_fn)(uintptr_t)(S1_FW_VFS_CLOSE64 | 1u))
+#endif
 
-static S1SdkApi g_sdk_api;
+static S1UiSkinSdk g_sdk;
+#define g_sdk_api (g_sdk.base)
 static volatile S1BootstrapEnv *g_boot_env = 0;
 static uint8_t s_list_buf[512];
 
@@ -55,7 +70,7 @@ static uint32_t hook_dram_sleep_teardown(void) {
             if (g_boot_env->dcache_clean)
                 g_boot_env->dcache_clean(S1_BOOT_ENV_VA, (uint32_t)sizeof(S1BootstrapEnv));
         }
-        volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+        volatile S1CoreState *cs = CORE_STATE;
         cs->magic = 0u;
         if (g_boot_env && g_boot_env->dcache_clean)
             g_boot_env->dcache_clean(S1_CORE_STATE_VA, (uint32_t)sizeof(S1CoreState));
@@ -77,7 +92,7 @@ static int core_mem_eq32(const uint8_t a[32], const uint8_t b[32]) {
 
 static void core_log_str(const char *msg) {
     if (!msg) return;
-    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    volatile S1CoreState *cs = CORE_STATE;
     uint32_t h = cs->log_head;
     while (*msg) { cs->log_buf[h % S1_LOG_BUF_SIZE] = *msg++; h++; }
     cs->log_buf[h % S1_LOG_BUF_SIZE] = '\n';
@@ -97,7 +112,7 @@ static int32_t core_read_dma(void *handle_28b, uint8_t *io, uint32_t len) {
 }
 
 static int core_load_one_plugin(char drive_letter, const char *rel_name) {
-    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    volatile S1CoreState *cs = CORE_STATE;
     char full_path[48];
     uint32_t pos = 0u;
     full_path[pos++] = drive_letter;
@@ -155,7 +170,11 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     for (uint32_t i = 0u; i < sizeof(info->name) - 1u && rel_name[i]; ++i) info->name[i] = rel_name[i];
     info->slot = slot;
 
+#ifdef S1_HOST_TEST
+    uint8_t *dst = s_host_slot;
+#else
     uint8_t *dst = (uint8_t *)(uintptr_t)slot_va;
+#endif
     uint32_t rem = hdr.payload_size;
     uint32_t off = 0u;
     while (rem > 0u) {
@@ -194,8 +213,14 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
     s1_sched_set_loading_owner((int32_t)slot);
     s1_deinit_set_loading_owner((int32_t)slot);
 
+#ifdef S1_HOST_TEST
+    s1_plugin_init_fn entry = s_host_entry;
+#else
     s1_plugin_init_fn entry = (s1_plugin_init_fn)(uintptr_t)hdr.entry_addr;
+#endif
+    ui_skin_set_image_size(off); /* Bytes copied into the slot, excluding .bss. */
     int rc = entry(&g_sdk_api);
+    ui_skin_set_image_size(0u);
 
     s1_hook_set_loading_owner(-1);
     s1_kv_set_loading_owner(0);
@@ -228,7 +253,7 @@ static int core_load_one_plugin(char drive_letter, const char *rel_name) {
 }
 
 static void core_load_plugins_from_list(char drive_letter) {
-    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    volatile S1CoreState *cs = CORE_STATE;
     char list_path[16];
     list_path[0] = drive_letter; list_path[1] = ':'; list_path[2] = '\\';
     const char *lname = "S1_PLUG.LST";
@@ -282,7 +307,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     if (!env || env->magic != S1_DK_ENV_MAGIC) return -1;
     g_boot_env = env;
 
-    volatile S1CoreState *cs = (volatile S1CoreState *)(uintptr_t)S1_CORE_STATE_VA;
+    volatile S1CoreState *cs = CORE_STATE;
     volatile uint8_t *cp = (volatile uint8_t *)cs;
     for (uint32_t i = 0u; i < sizeof(S1CoreState); ++i) cp[i] = 0u;
     cs->abi_major   = S1_SDK_ABI_MAJOR;
@@ -302,7 +327,7 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     /* Populate v2.0 + v2.1 SDK API table */
     g_sdk_api.abi_major            = S1_SDK_ABI_MAJOR;
     g_sdk_api.abi_minor            = S1_SDK_ABI_MINOR;
-    g_sdk_api.struct_size          = (uint32_t)sizeof(S1SdkApi);
+    g_sdk_api.struct_size          = (uint32_t)sizeof(g_sdk);
     g_sdk_api.boot_env             = env;
     g_sdk_api.core_state           = cs;
     g_sdk_api.hook_bl              = s1_hook_bl;
@@ -384,6 +409,9 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk_api.ui_remote_text_query  = s1_ui_remote_text_query;
     g_sdk_api.ui_remote_text_submit = s1_ui_remote_text_submit;
 
+    g_sdk.ui_skin_host              = ui_skin_host;
+    g_sdk.ui_register_skin          = ui_register_skin;
+
     core_log_str("LUTISTA_CORE_2_5");
 
     char drv = (env->drive_idx == 1u) ? 'B' : ((env->drive_idx == 2u) ? 'C' : 'A');
@@ -398,7 +426,9 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
 
     cs->active_hooks = s1_hook_active_count();
     cs->active_sites = s1_hook_site_count();
+#ifndef S1_HOST_TEST
     __asm__ volatile("dmb sy" ::: "memory");
+#endif
     cs->magic = S1_CORE_STATE_MAGIC;
 
     env->stage2_proof_magic = S1_STAGE2_PROOF_MAGIC;

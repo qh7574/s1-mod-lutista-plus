@@ -77,11 +77,11 @@ def run(cmd: list[str]) -> str:
     return res.stdout
 
 
-def run_host_tests() -> None:
-    bin_path = BUILD_DIR / "test_lutista_host"
+def run_host_tests(name: str = "test_lutista_host") -> None:
+    bin_path = BUILD_DIR / name
     cmd = [
         "gcc", "-O2", "-Wall", "-Wextra", "-Werror", "-DS1_HOST_TEST",
-        f"-I{ABI_DIR}", f"-I{CORE_DIR}",
+        f"-I{ABI_DIR}", f"-I{CORE_DIR}", f"-I{PLUG_DIR}", f"-I{BUILD_DIR}",
         str(CORE_DIR / "s1_hook.c"),
         str(CORE_DIR / "s1_kv.c"),
         str(CORE_DIR / "s1_key.c"),
@@ -91,7 +91,7 @@ def run_host_tests() -> None:
         str(CORE_DIR / "s1_style.c"),
         str(CORE_DIR / "s1_photo.c"),
         str(CORE_DIR / "s1_sched.c"),
-        str(TEST_DIR / "test_lutista_host.c"),
+        str(TEST_DIR / f"{name}.c"),
         "-o", str(bin_path),
     ]
     run(cmd)
@@ -216,6 +216,7 @@ def build_blob(
     abi_minor: int,
     out_file: Path,
     allow_neon: bool = False,
+    max_stack: int = 1024,
 ) -> None:
     cflags = CFLAGS_NEON if allow_neon else CFLAGS_SOFT
     ld_path = BUILD_DIR / f"{name}.ld"
@@ -242,7 +243,7 @@ SECTIONS {{
         sus.append(obj.with_suffix(".su"))
 
     run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", f"-T{ld_path}", *objs, "-o", str(elf_path)])
-    audit_elf_and_stack(elf_path, sus, allow_neon=allow_neon)
+    audit_elf_and_stack(elf_path, sus, max_stack=max_stack, allow_neon=allow_neon)
     run([OBJCOPY, "-O", "binary", str(elf_path), str(raw_path)])
 
     payload = raw_path.read_bytes()
@@ -427,6 +428,8 @@ def main() -> None:
     SD_OUT.mkdir(parents=True, exist_ok=True)
 
     run_host_tests()
+    run_host_tests("test_ui_skin_host")
+    run_host_tests("test_ui_loader_host")
     run_lut_host_tests()
     run_unlock_host_tests()
     run_tools_host_tests()
@@ -493,6 +496,7 @@ def main() -> None:
     )
 
     build_linux_kstub()
+    run_host_tests("test_remote_plugin_host")
     build_linux_web_elf(SD_OUT / "S1_WEB.ELF")
 
     build_blob(
@@ -519,6 +523,19 @@ def main() -> None:
         out_file=SD_OUT / "BACKUP.S1P",
     )
 
+    build_blob(
+        name="UI_STOCK",
+        sources=[PLUG_DIR / "ui_stock_plugin.c"],
+        base_va=S1_PLUGIN_ARENA_VA + 6 * S1_PLUGIN_SLOT_SIZE,
+        max_size=S1_PLUGIN_SLOT_SIZE,
+        entry_section=".text.plugin_init",
+        entry_sym="plugin_init",
+        hdr_magic=S1_PLUGIN_HDR_MAGIC,
+        abi_minor=5,
+        out_file=SD_OUT / "UI_STOCK.S1P",
+        max_stack=512,
+    )
+
     (SD_OUT / "S1_PLUG.LST").write_bytes(
         b"# Lutista+ Plugin List (DC-S1 V2.40)\r\n"
         b"LUT.S1P\r\n"
@@ -526,13 +543,15 @@ def main() -> None:
         b"TOOLS.S1P\r\n"
         b"REMOTE.S1P\r\n"
         b"BACKUP.S1P\r\n"
+        b"#UI_STOCK.S1P\r\n"  # Uncomment to select the optional skin.
     )
 
     # Generate sample LUTs under out/sd_card/LUT/ for immediate QEMU & first-boot testing
     run(["python3", str(ROOT / "tools/bake_s1l.py"), "--samples-dir", str(SD_OUT / "LUT")])
 
     sums = []
-    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P", "REMOTE.S1P", "BACKUP.S1P", "S1_WEB.ELF"]:
+    for fn in ["S1_DK.BIN", "S1_PLUG.LST", "LUT.S1P", "UNLOCK.S1P", "TOOLS.S1P",
+               "REMOTE.S1P", "BACKUP.S1P", "UI_STOCK.S1P", "S1_WEB.ELF"]:
         h = hashlib.sha256((SD_OUT / fn).read_bytes()).hexdigest()
         sums.append(f"{h}  {fn}")
     (SD_OUT / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
