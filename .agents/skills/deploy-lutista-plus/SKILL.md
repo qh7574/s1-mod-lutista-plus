@@ -33,7 +33,7 @@ Before running commands or giving flashing steps, ask the user to confirm:
 
 1. **Body & firmware version** (`MENU → 设置（扳手）→ 其他 → 版本显示`): confirm DC-S1 (`MC892`) on **V2.40**.
 2. **Current Phase-1 state**: have they previously installed a compatible Stage-1 ABI 2.0 base (`lumix-s1-devkit`), or is the camera pure stock / unknown?
-   - If uncertain and they have an old card, power off, insert only that card, power on, and open **设置 → 其他 → 在线使用手册**. Seeing the Lutista+ menu proves Phase 1 is already installed.
+   - If uncertain and they have an old card, power off, insert only that card, power on, and open **设置 → 其他 → Lutista+ 设置** (replaces stock **在线使用手册** when loaded). Seeing the Lutista+ menu proves Phase 1 is already installed.
 3. **Package source**: are they using **trusted prebuilt Release packages** (recommended) or **building from source** on their PC?
 4. **Target card & slot**: which card (SD `B:` or CFexpress `A:`) and its Windows drive letter (e.g. `F:\`). Recommend a single card for first deployment.
 5. **USB setup (Phase 1 only)**: whether they have WSL2 + `usbipd-win` ready (default path) or prefer native Windows Python + Zadig WinUSB.
@@ -73,7 +73,7 @@ Full procedure, card layout, `LUT\LIST.TXT` rules, and update flow: [references/
    python .\scripts\verify_sd_card.py F:\
    ```
    (On WSL2, pass `/mnt/f` instead of `F:\`; from repo root, prefix with `.agents/skills/deploy-lutista-plus/`.) Require **8/8 PASSED** with zero errors before safely ejecting. Note any warnings about leftover `S1___V24.bin` or extra unlisted `.S1P` files.
-4. With camera OFF, insert only this card, power ON, and open **MENU → 设置（扳手）→ 其他 → 在线使用手册**. Confirm tabs appear in order: `LUT`, `UNLOCK`, `TOOLS`, `REMOTE`, `BACKUP`.
+4. With camera OFF, insert only this card, power ON, and open **MENU → 设置（扳手）→ 其他 → Lutista+ 设置** (auto-renamed from stock **在线使用手册** / **Online Manual**). Confirm tabs appear in order: `LUT`, `UNLOCK`, `TOOLS`, `REMOTE`, `BACKUP`.
 5. Power OFF after `BACKUP.S1P` exports `S1_BAK.BIN` (or trigger **BACKUP → 导出 512K EEPROM → 立即导出** first), wait for card LED off, put card in PC, and verify the backup:
    ```powershell
    python .\scripts\verify_backup.py F:\S1_BAK.BIN

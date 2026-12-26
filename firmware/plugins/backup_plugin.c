@@ -1,4 +1,4 @@
-/* BACKUP.S1P (Slot 2 @ 0x00E70000): 512 KiB Factory EEPROM/Calibration Backup Plugin.
+/* BACKUP.S1P (Slot 4 @ 0x00E90000): 512 KiB Factory EEPROM/Calibration Backup Plugin.
  *
  * Preserves 100% of our real-hardware verified S1_BAK.BIN (524,352 B, S1BK v2)
  * streaming snapshot & non-destructive guard, and registers a BACKUP Tab on SDK v2.1.

@@ -73,7 +73,7 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | `s1_core_main` | `0x00384BC4` | `%4==0` | `BL` | `03_program` | `BL 0x0038730C` (`power_off_dram_sleep` 关机前卸载钩子) | 是 |
 | `s1_key` | `0x00403C8C` | `%4==0` | `BL` | `03_program` | `BL 0x00403B6E` (`KEY_FILTER_A` 硬件按键主包过滤) | 是 |
 | `s1_key` | `0x004044F4` | `%4==0` | `BL` | `03_program` | `BL 0x00403B6E` (`KEY_FILTER_B` 脚本/注入按键包过滤) | 是 |
-| `s1_ui_mgr` | `0x005CAFD4` | `%4==0` | `BL` | `03_program` | `BL 0x006550C6` (设置 → 其他 → 在线使用手册入口) | 是 |
+| `s1_ui_mgr` | `0x005CAFD4` | `%4==0` | `BL` | `03_program` | `BL 0x006550C6` (设置 → 其他 → Lutista+ 设置/原在线使用手册入口) | 是 |
 | `s1_ui_mgr` | `0x005F1654` | `%4==0` | `BL` | `03_program` | `BL 0x005D5EA8` (`uiTSK` 触摸消息 `0x124410` 消费后劫持点，`0x0291C6E0`) | 是 |
 | `s1_ui_render` | `0x0038CA24` | `%4==0` | `INLINE` | `03_program` | `eglTerminate` (递增 `egl_epoch` 重置 GPU 句柄) | 是 |
 | `s1_ui_render` | `0x00F6B2DC` | `%4==0` | `BL` | `05_postboot1` | `BL 0x0038F5E2` (`eglSwapBuffers` 主绘制路径) | 是 |
@@ -89,6 +89,8 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | `s1_sched` | `0x002BD8AC` | `%4==0` | `BL` | `03_program` | `BL 0x00584530` (`UI_DisplayUpdate` 统一 `uiTSK` 调度器，承载 `LUT.S1P` 防抖、`UNLOCK.S1P` 懒刷新与 `TOOLS.S1P` 16ms 陷阱对焦轮询) | 是 |
 | `LUT.S1P` | `0x004A4B24` | `%4==0` | `BL` | `03_program` | `BL 0x004A552E` (`is_vlog_style` 实时监看格调放行) | 是 |
 | `LUT.S1P` | `0x004A4C00` | `%4==0` | `BL` | `03_program` | `BL 0x004A4AD2` (`lv_lut_apply` AVIO 9³ 硬件 LUT 注入) | 是 |
+| `LUT.S1P` | `0x0056C558` | `%4==0` | `BL` | `03_program` | `BL 0x002BEBC0` (AVIO 3D-LUT 唯一硬件推送总闸，回放态拦截 `cfg[0]==1`) | 是 |
+| `LUT.S1P` | `0x004BC3A4` | `%4==0` | `BL` | `03_program` | `BL 0x0056596C` (紧邻 `set_disp_mode(2)` 前 6B，0ms 同步关断 AVIO LUT 并锁存回放入口) | 是 |
 | `UNLOCK.S1P` | `0x002B3004` | `%4==0` | `INLINE` | `03_program` | `slot_set_bus_mode` (`0x460CB570` 2×16b 序言，`dfs cmd 0x4E` 唯一总入口，仅作用于 Slot 2 SD) | 是 |
 | `TOOLS.S1P` | `0x004BCB20` | `%4==0` | `BL` | `03_program` | `BL 0x0055B24C`（关机 FSM State 4 常规关机路径，在 `dram_sleep` 前闭合机械快门帘） | 是 |
 | `TOOLS.S1P` | `0x004BCF50` | `%4==0` | `BL` | `03_program` | `BL 0x0056517E`（关机 FSM State 6 备路径，与 State 4 经 CAS 互斥防重入） | 是 |
@@ -112,8 +114,9 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | `0` | `0x00E50000` | `LUT.S1P`（实时 3D-LUT 监看与直出烘焙） |
 | `1` | `0x00E60000` | `UNLOCK.S1P`（视频录制不限时与 Slot 2 SD 总线修复，Zero-FPU） |
 | `2` | `0x00E70000` | `TOOLS.S1P`（实用小工具合集：关机机械快门帘保护 + MF 陷阱对焦，Zero-FPU） |
-| `3` | `0x00E80000` | `BACKUP.S1P`（只读加密区/数据备份，Zero-FPU） |
-| `4..15` | `0x00E90000..0x00F40000` | 空闲可用 |
+| `3` | `0x00E80000` | `REMOTE.S1P`（纯内存 Wi-Fi 伴侣、网页控制与高速相册传输，Zero-FPU） |
+| `4` | `0x00E90000` | `BACKUP.S1P`（只读加密区/数据备份，Zero-FPU） |
+| `5..15` | `0x00EA0000..0x00F40000` | 空闲可用 |
 
 ### 4.2 插件接入最小骨架
 
@@ -176,10 +179,10 @@ int plugin_init(const S1SdkApi *api) {
 
 ### 6.1 常规更新（无需重刷机内 NAND、无需抠电池）
 1. 拨动相机电源开关至 **OFF**（触发 `dram_sleep` 自动卸载，等待写卡灯熄灭）。
-2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`BACKUP.S1P` 拷贝至存储卡根目录。
+2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`S1_WEB.ELF` 拷贝至存储卡根目录。
 3. 在 Windows PowerShell 核对卡内文件 SHA-256 与 `out/sd_card/SHA256SUMS.txt` 完全一致：
    ```powershell
-   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\UNLOCK.S1P,F:\TOOLS.S1P,F:\BACKUP.S1P -Algorithm SHA256
+   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\UNLOCK.S1P,F:\TOOLS.S1P,F:\REMOTE.S1P,F:\BACKUP.S1P,F:\S1_WEB.ELF -Algorithm SHA256
    ```
 4. 插卡拨至 **ON**，Stage-1 自动完成双哈希校验并加载新版运行时。
 

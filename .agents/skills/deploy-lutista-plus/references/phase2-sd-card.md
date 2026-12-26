@@ -80,7 +80,7 @@ Safely eject the card from Windows.
 
 1. With camera **OFF**, insert **only** this card.
 2. Power **ON**.
-3. Open **MENU → 设置（扳手）→ 其他 → 在线使用手册**.
+3. Open **MENU → 设置（扳手）→ 其他 → Lutista+ 设置** (auto-renamed from stock **在线使用手册**).
 4. Confirm the **Lutista+** menu opens and the default tabs appear in order:
    **`LUT` · `UNLOCK` · `TOOLS` · `REMOTE` · `BACKUP`**
 

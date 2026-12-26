@@ -158,7 +158,11 @@ static void sched_dispatch_tick(uint32_t now_ms) {
 }
 
 #ifndef S1_HOST_TEST
+extern void s1_ui_sync_stock_labels(void);
+
 static void hook_core_ui_heartbeat(void) {
+    /* Keep stock "Online Manual" -> "Lutista+ 设置" label synced before stock UI paints */
+    s1_ui_sync_stock_labels();
     /* Always paint stock UI / Float first (zero perceived UI lag!), then service scheduled work */
     if (s_next_ui_hb) s_next_ui_hb();
     if (s_sched_stopping) return;

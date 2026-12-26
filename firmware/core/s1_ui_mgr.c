@@ -1627,8 +1627,87 @@ int s1_ui_init(void) {
                      &s_online_manual_id, (void **)&s_next_online_manual);
     (void)s1_hook_bl(S1_SITE_TOUCH_MSG_FREE, (void *)ui_on_touch_msg_free,
                      &s_touch_free_id, (void **)&s_next_touch_free);
+    {
+        extern void s1_ui_sync_stock_labels(void);
+        s1_ui_sync_stock_labels();
+    }
 #endif
     return 0;
+}
+
+/* Verified stock OSD UTF-16LE overrides for Online Manual (0x084F title, 0x0850 desc).
+ * Resident in S1_DK.BIN .rodata (0x00E0xxxx < 0x0F000000) so PB1 0x01032B40/0x01032B0E
+ * returns them directly with zero code hooks and automatic language-switch persistence! */
+static const uint16_t k_osd_man_title_sc[] = {
+    'L','u','t','i','s','t','a','+',' ', 0x8BBEu, 0x7F6Eu, 0u
+};
+static const uint16_t k_osd_man_desc_sc[] = {
+    0x6253u, 0x5F00u, ' ','L','u','t','i','s','t','a','+', '\n',
+    0x8BBEu, 0x7F6Eu, 0x4E0Eu, 0x63D2u, 0x4EF6u, 0x83DCu, 0x5355u, 0u
+};
+static const uint16_t k_osd_man_title_tc[] = {
+    'L','u','t','i','s','t','a','+',' ', 0x8A2Du, 0x5B9Au, 0u
+};
+static const uint16_t k_osd_man_desc_tc[] = {
+    0x958Bu, 0x555Fu, ' ','L','u','t','i','s','t','a','+', '\n',
+    0x8A2Du, 0x5B9Au, 0x8207u, 0x5916u, 0x639Bu, 0x9078u, 0x55AEu, 0u
+};
+static const uint16_t k_osd_man_title_en[] = {
+    'L','u','t','i','s','t','a','+',' ','S','e','t','t','i','n','g','s', 0u
+};
+static const uint16_t k_osd_man_desc_en[] = {
+    0x0013u, 'O','p','e','n',' ','L','u','t','i','s','t','a','+',' ','s','e','t','t','i','n','g','s', '\n',
+    0x0013u, 'a','n','d',' ','p','l','u','g','i','n',' ','m','e','n','u','.', 0u
+};
+
+static void ui_select_manual_strings(uint8_t lang, const uint16_t **out_title, const uint16_t **out_desc) {
+    if (lang == S1_OSD_LANG_ZH_SC) {
+        *out_title = k_osd_man_title_sc;
+        *out_desc  = k_osd_man_desc_sc;
+    } else if (lang == S1_OSD_LANG_ZH_TC) {
+        *out_title = k_osd_man_title_tc;
+        *out_desc  = k_osd_man_desc_tc;
+    } else {
+        *out_title = k_osd_man_title_en;
+        *out_desc  = k_osd_man_desc_en;
+    }
+}
+
+#ifdef S1_HOST_TEST
+void s1_ui_host_sync_stock_labels(uint8_t lang, uintptr_t *tbl_entry_title, uintptr_t *tbl_entry_desc) {
+    if (!tbl_entry_title || !tbl_entry_desc || *tbl_entry_title == 0u || *tbl_entry_desc == 0u)
+        return;
+    const uint16_t *t = 0, *d = 0;
+    ui_select_manual_strings(lang, &t, &d);
+    *tbl_entry_title = (uintptr_t)t;
+    *tbl_entry_desc  = (uintptr_t)d;
+}
+#endif
+
+void s1_ui_sync_stock_labels(void) {
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint32_t *)(uintptr_t)S1_DOMAIN_PB1_BASE != S1_DOMAIN_PB1_MAGIC)
+        return;
+    if (*(const volatile uint32_t *)(uintptr_t)S1_OSD_STR_READY_VA == 0u)
+        return;
+    uint8_t lang = *(const volatile uint8_t *)(uintptr_t)S1_OSD_CUR_LANG_VA;
+    if (lang >= S1_OSD_LANG_COUNT)
+        return;
+    uint32_t tbl_va = *(const volatile uint32_t *)(uintptr_t)(S1_OSD_STR_TBL_PTRS_VA + (uint32_t)lang * 4u);
+    if (tbl_va != S1_OSD_STR_TBL_RAM_VA)
+        return;
+    volatile uint32_t *tbl = (volatile uint32_t *)(uintptr_t)tbl_va;
+    uint32_t cur_t = tbl[S1_OSD_STR_ID_MANUAL_TITLE];
+    uint32_t cur_d = tbl[S1_OSD_STR_ID_MANUAL_DESC];
+    if (cur_t == 0u || cur_d == 0u)
+        return;
+    const uint16_t *want_t_ptr = 0, *want_d_ptr = 0;
+    ui_select_manual_strings(lang, &want_t_ptr, &want_d_ptr);
+    uint32_t want_t = (uint32_t)(uintptr_t)want_t_ptr;
+    uint32_t want_d = (uint32_t)(uintptr_t)want_d_ptr;
+    if (cur_t != want_t) tbl[S1_OSD_STR_ID_MANUAL_TITLE] = want_t;
+    if (cur_d != want_d) tbl[S1_OSD_STR_ID_MANUAL_DESC]  = want_d;
+#endif
 }
 
 void s1_ui_set_loading_owner(int32_t slot, const char *file_name) {

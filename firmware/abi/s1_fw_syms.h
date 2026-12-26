@@ -405,4 +405,17 @@
 #define S1_FW_TEXT_DRAW_AT         0x00F738D8u
 #define S1_FW_FDL_CLOSE_FONT       0x00F7E36Eu
 
+/* --- Native Stock OSD UTF-16LE String Table (05_postboot1.bin @ 0x01032B40 / 0x01032B0E) ---
+ * Both GetOsdString(0x01032B40) and GetOsdChar(0x01032B0E) natively return any table entry
+ * < 0x0F000000 as a direct const uint16_t * CPU pointer (8,971 stock strings use this path!). */
+#define S1_OSD_CUR_LANG_VA         0x0480CD58u /* uint8_t: 0..28 (1=EN, 6=ZH-SC, 7=ZH-TC) */
+#define S1_OSD_STR_READY_VA        0x0480CD5Cu /* uint32_t: non-zero once 0x05B38800 loaded */
+#define S1_OSD_STR_TBL_PTRS_VA     0x01152EECu /* uint32_t[29]: all point to 0x05B38800 */
+#define S1_OSD_STR_TBL_RAM_VA      0x05B38800u /* Active language 12358-entry (0x3046) ptr table */
+#define S1_OSD_LANG_COUNT          29u
+#define S1_OSD_LANG_ZH_SC          6u
+#define S1_OSD_LANG_ZH_TC          7u
+#define S1_OSD_STR_ID_MANUAL_TITLE 0x084Fu     /* "在线使用手册" / "線上手冊" / "Online Manual" */
+#define S1_OSD_STR_ID_MANUAL_DESC  0x0850u     /* Setup menu description for Online Manual */
+
 #endif /* S1_FW_SYMS_H */

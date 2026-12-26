@@ -551,6 +551,18 @@ static void test_toast_wrap_and_touch_ui(void) {
         s1_ui_show_toast("LOW", (uint8_t)(S1_UI_TOAST_INFO | S1_UI_TOAST_FLAG_LOW_PRI));
         assert(strcmp(s1_ui_get_toast(&tk), "HIGH") == 0 && tk == S1_UI_TOAST_WARN);
     }
+    /* Stock OSD "Online Manual" (0x084F/0x0850) label override (SC / TC / EN) */
+    {
+        extern void s1_ui_host_sync_stock_labels(uint8_t lang, uintptr_t *t, uintptr_t *d);
+        uintptr_t et = 0x0F7F4480u, ed = 0x0F7F448Eu;
+        s1_ui_host_sync_stock_labels(S1_OSD_LANG_ZH_SC, &et, &ed);
+        const uint16_t *t_sc = (const uint16_t *)et;
+        assert(t_sc[0] == 'L' && t_sc[8] == ' ' && t_sc[9] == 0x8BBEu && t_sc[10] == 0x7F6Eu && t_sc[11] == 0u);
+        et = 0x0F530D14u; ed = 0x0F530D30u;
+        s1_ui_host_sync_stock_labels(1u, &et, &ed);
+        const uint16_t *t_en = (const uint16_t *)et;
+        assert(t_en[0] == 'L' && t_en[9] == 'S' && t_en[16] == 's' && t_en[17] == 0u);
+    }
 
     /* 2. Main Menu Touch Support + 100% Zero-Passthrough */
     mock_fs_reset();

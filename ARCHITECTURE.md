@@ -20,8 +20,8 @@ flowchart TD
     LUT["LUT.S1P (Slot 0 @ 0x00E50000)<br/>AVIO 9³ 实时预览 + 3C SMP 17³/33³ JPEG 烘焙"]
     UNL["UNLOCK.S1P (Slot 1 @ 0x00E60000)<br/>视频录制不限时 / 规格解锁 + Slot 2 SD 总线修复"]
     TLS["TOOLS.S1P (Slot 2 @ 0x00E70000)<br/>关机机械快门帘保护 + MF 陷阱对焦"]
-    REM["REMOTE.S1P (Slot 4 @ 0x00E90000)<br/>纯内存 Linux 伴侣桥接 + S1_WEB.ELF"]
-    BAK["BACKUP.S1P (Slot 3 @ 0x00E80000)<br/>原厂只读加密/数据安全备份"]
+    REM["REMOTE.S1P (Slot 3 @ 0x00E80000)<br/>纯内存 Linux 伴侣桥接 + S1_WEB.ELF"]
+    BAK["BACKUP.S1P (Slot 4 @ 0x00E90000)<br/>原厂只读加密/数据安全备份"]
     SLEEP["dram_sleep 电源卸载钩子<br/>0x00384BC4 (%4==0 BL 0x0038730C)"]
 
     NAND -->|"开机探测 A: -> B:<br/>CRC32 + SHA-256 双校验"| STAGE2
@@ -62,7 +62,7 @@ flowchart TD
 | `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 45.9 KiB payload (`47,048 B`) + 62.4 KiB `.bss` (`63,848 B`) = 108.2 KiB（余量 ~148 KiB） |
 | `0x00E41000..0x00E41FFF` | 4 KiB | `S1CoreState` | 核心遥测、16 槽位状态与 1 KiB 环形日志 |
 | `0x00E42000..0x00E43FFF` | 8 KiB | Dynamic Trampoline Pool | 256 × 32 B 单调递增跳板池（永不复用，杜绝跨核 UAF） |
-| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `BACKUP.S1P` (`0x00E80000`)；Slot 4 = `REMOTE.S1P` (`0x00E90000`) |
+| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `REMOTE.S1P` (`0x00E80000`)；Slot 4 = `BACKUP.S1P` (`0x00E90000`) |
 | `0x00F50000..0x013CFFFF` | ~4.5 MiB | 原厂 `05_postboot1.bin` | OpenVG/EGL UI、FDL 字库、触摸映射（需检查 `*[0x00F50000] == "LOAD"`） |
 | `0x013F0000..0x018AFFFF` | ~4.75 MiB | 原厂 `07_postboot3.bin` | `.text/.rodata` 止于 `0x01890304`，其后原为 `.data` LMA |
 | `0x018B0000..0x01BBFFFF` | **3.06 MiB** | **`s1_heap` 回收大内存池** | `07_postboot3` `.data` 拷贝至 `0x049E2000` 后回收的连续 RW RAM（需校验 `*[0x049E200C] == 0x80801000`） |
@@ -115,7 +115,7 @@ flowchart TD
 
 ### 3.4 Cine Rail UI 管理器与 OpenVG 1.1 渲染器 (`s1_ui_mgr.c` + `s1_ui_render.c`)
 
-- **原生零改 NAND 入口**：挂钩原厂「设置 → 其他 → 在线使用手册」调用点 `0x005CAFD4`（`%4 == 0` `BL 0x006550C6`）。
+- **原生零改 NAND 入口与名称同步**：挂钩原厂「设置 → 其他 → 在线使用手册」调用点 `0x005CAFD4`（`%4 == 0` `BL 0x006550C6`），并利用 PB1 字符串查询函数（`0x01032B40` / `0x01032B0E`）原生支持 `< 0x0F000000` 静态指针的特性，零 Hook 直接在 `0x05B38800` 内存指针表中将 `0x084F` / `0x0850` 指向 `S1_DK.BIN` `.rodata` 的多语言 UTF-16LE 文案（`Lutista+ 设置` / `Lutista+ 設定` / `Lutista+ Settings`），切换语言自动同步。
 - **OpenVG 1.1 渲染安全四重门禁**：
   1. 挂钩 `05_postboot1.bin` 的两个 `eglSwapBuffers` 调用点（`0x00F6B2DC`, `0x00F72698`）及 `eglTerminate` / `eglDestroyContext`（维护 `egl_epoch` 防止休眠/切换显示后使用悬空 `VGPaint` 句柄）；
   2. 校验 `eglQueryAPI() == EGL_OPENVG_API`、`eglGetCurrentContext() != 0`、`eglGetCurrentSurface(EGL_DRAW) == surf`；
@@ -144,7 +144,7 @@ flowchart TD
    - DC-S1 V2.40 每个 DAG Stage 步长为 **`0x110` (272 B)**（区别于 S5 的 `0xE0`）。
    - 为避免 CDU 就地改写主图 YUV 时与并行的 Resizer 产生读写竞态，为共享同一 `y_addr` 的 `Resizer(kind=1)` → `CDU(kind=4/5)` 注入依赖边；
    - **原子超节点归并**：保留 `0x0025DD4E`（`stage+0x04 == 2/3` 相邻触发）与 `0x0026785C`（`kind==1 && stage+0x40 != 0` 成对 Resizer）的相邻耦合块，以稳定 Kahn 拓扑排序确保 `dep_mask` 严格满足原厂单遍前向扫描不变式（`bit < i`），并仅重映射 `ctx->cfg` 的 `0x1D8..0x1F0`（绝不误改 `0x1F4` 位标志）。
-3. **CH1 160×120 EXIF 缩略图无锁快速跳过**：直接放行不抢锁，避免连拍时 CH0/CH1 锁抖动。
+3. **双通道 CDU 分流（主图 `s_lane_main` + 照片缩略图 `s_lane_tiny`）与视频上下文严格过滤**：`< 1024×1024` 照片 EXIF/回放网格缩略图（如 160×120 / 320×212 / 800×600）走独立 `s_lane_tiny` 通道与单核烘焙，绝不阻塞 CH0 主图连拍；同时通过 `caller_lr ∈ [0x013F0000, 0x01890300)`（`07_postboot3` `VclCduJpegControlEnc`）、RTOS 录像三字标志与回放态 `disp_mode == 2`（含 `0x004BC3A4` 入口锁存）彻底排除视频文件、单张大封面与网格缩略图。
 4. **公平 RTOS 让出票据锁 + 8 槽 LRU Exact-Once 规划器**：精确识别 Pass-1 全幅估测（`is_est=1, decimated=0`，Pass-2 跳重）、Pass-1 降采样估测（`decimated=1`）+ Pass-2 余量补全（`skip_step > 1`），保证每个像素在整张照片生命周期内**严格仅烘焙一次**。
 
 ### 3.7 统一 `uiTSK` 调度器与 LIFO 卸载注册表 (`s1_sched.c`, ABI v2.3)
@@ -224,7 +224,7 @@ flowchart TD
 
 ## 7. `REMOTE.S1P` + `S1_WEB.ELF` 架构：零改 NAND 纯内存 RTOS↔Linux 桥接 (`ABI v2.5`)
 
-为实现机内高速无线导片、相册缩略图、远程插件操控与星级写入，同时**严格不修改机内 NAND / `30_rootfs1.bin` / `31_rootfs2.bin`**，`REMOTE.S1P`（Slot 4 @ `0x00E90000`）采用纯 RAM 按需自举方案（开机阶段 100% 只读，不触碰 Linux 内存）。
+为实现机内高速无线导片、相册缩略图、远程插件操控与星级写入，同时**严格不修改机内 NAND / `30_rootfs1.bin` / `31_rootfs2.bin`**，`REMOTE.S1P`（Slot 3 @ `0x00E80000`）采用纯 RAM 按需自举方案（开机阶段 100% 只读，不触碰 Linux 内存）。
 
 ### 7.1 物理共享内存与零修改 Linux 内核自举 (`firmware/linux/s1_kstub.c`)
 - **RTOS 物理直映视角**：RTOS 将 `0x80000000..0x8FFFFFFF` 以 `L1 attr 0x00011C02`（Non-Cacheable）1:1 映射。

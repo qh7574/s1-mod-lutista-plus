@@ -13,7 +13,7 @@ Do **not** reflash NAND just because a card fails to open Lutista+.
 
 1. Check **MENU → 设置（扳手）→ 其他 → 版本显示** and record model + firmware version.
    - Version number alone cannot distinguish stock V2.40 from Stage-1 V2.40 (nor can SFU activation status).
-2. If you have a previously working Lutista+ card: power OFF, insert **only** that card, power ON, and open **设置 → 其他 → 在线使用手册**.
+2. If you have a previously working Lutista+ card: power OFF, insert **only** that card, power ON, and open **设置 → 其他 → Lutista+ 设置** (or stock **在线使用手册** if older Core).
    - If the **Lutista+ menu** opens, Phase 1 is already installed — **skip the rest of Phase 1** and go straight to [phase2-sd-card.md](./phase2-sd-card.md).
 3. If the camera shows the stock Panasonic help page and you have no installation record, check the card layout first ([phase2-sd-card.md](./phase2-sd-card.md)). If you cannot confirm whether Stage-1 is installed, ask the original installer before writing anything.
 

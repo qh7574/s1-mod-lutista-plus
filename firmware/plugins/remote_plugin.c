@@ -1,4 +1,4 @@
-/* REMOTE.S1P (Slot 4 @ 0x00E90000): Lutista+ Wi-Fi Remote & High-Speed File Bridge.
+/* REMOTE.S1P (Slot 3 @ 0x00E80000): Lutista+ Wi-Fi Remote & High-Speed File Bridge.
  *
  * Boot behavior: 100% READ-ONLY against Linux RAM (zero writes, zero hooks, zero NAND).
  * On-demand Wi-Fi modes:

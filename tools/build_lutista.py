@@ -492,31 +492,31 @@ def main() -> None:
         out_file=SD_OUT / "TOOLS.S1P",
     )
 
-    build_blob(
-        name="BACKUP",
-        sources=[PLUG_DIR / "backup_plugin.c"],
-        base_va=S1_PLUGIN_ARENA_VA + 3 * S1_PLUGIN_SLOT_SIZE,
-        max_size=S1_PLUGIN_SLOT_SIZE,
-        entry_section=".text.plugin_init",
-        entry_sym="plugin_init",
-        hdr_magic=S1_PLUGIN_HDR_MAGIC,
-        abi_minor=1,
-        out_file=SD_OUT / "BACKUP.S1P",
-    )
-
     build_linux_kstub()
     build_linux_web_elf(SD_OUT / "S1_WEB.ELF")
 
     build_blob(
         name="REMOTE",
         sources=[PLUG_DIR / "remote_plugin.c"],
-        base_va=S1_PLUGIN_ARENA_VA + 4 * S1_PLUGIN_SLOT_SIZE,
+        base_va=S1_PLUGIN_ARENA_VA + 3 * S1_PLUGIN_SLOT_SIZE,
         max_size=S1_PLUGIN_SLOT_SIZE,
         entry_section=".text.plugin_init",
         entry_sym="plugin_init",
         hdr_magic=S1_PLUGIN_HDR_MAGIC,
         abi_minor=5,
         out_file=SD_OUT / "REMOTE.S1P",
+    )
+
+    build_blob(
+        name="BACKUP",
+        sources=[PLUG_DIR / "backup_plugin.c"],
+        base_va=S1_PLUGIN_ARENA_VA + 4 * S1_PLUGIN_SLOT_SIZE,
+        max_size=S1_PLUGIN_SLOT_SIZE,
+        entry_section=".text.plugin_init",
+        entry_sym="plugin_init",
+        hdr_magic=S1_PLUGIN_HDR_MAGIC,
+        abi_minor=1,
+        out_file=SD_OUT / "BACKUP.S1P",
     )
 
     (SD_OUT / "S1_PLUG.LST").write_bytes(
