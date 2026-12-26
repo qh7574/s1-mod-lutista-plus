@@ -77,6 +77,25 @@
 | **[`USER_GUIDE.md`](USER_GUIDE.md)**<br/>实机部署与操作指南 | **实机用户** | 日常拍摄与插件操作手册：存储卡目录与 `LIST.TXT` 规范、机内建缓存 vs PC 离线 `.S1L` 对比、照片格调自动识别标签、**按键 / 拨轮 / 触摸完整对照表**、`LUT` 遥测字段解读、**`UNLOCK` 视频不限时 / 视频规格解锁与 SD 总线修复说明**及纯原厂回滚步骤。 |
 | **[`ARCHITECTURE.md`](ARCHITECTURE.md)**<br/>系统架构与底层技术全景 | **开发者 / 逆向研究者** | 深入理解内部实现时查阅：三层解耦架构图、开机探测与 `dram_sleep` 卸载生命周期、`03_program` 尾部 RWX 内存布局与 `07_postboot3` 3.06 MiB 堆回收、MC892 DMA→CPU VA MMU 映射表、七大核心子系统（Hook/KV/按键触摸/OpenVG UI & EVF 120fps/Still-DAG/`s1_sched`）、`LUT.S1P` 与 `UNLOCK.S1P`（含 DC-S1 Linux `dfs`/`sdd.ko` 双核存储边界）。 |
 | **[`MAINTENANCE.md`](MAINTENANCE.md)**<br/>工程维护、开发规范与排障手册 | **项目维护者 / 插件作者** | 修改代码、新增 `.S1P` 插件或排查实机异常时必读：依赖工具链与构建/栈深审计命令、**编译期自动门禁与运行时安全红线**（Zero-FPU / Zero-ARM-BLX / `.su <= 1024 B` / `%4==0` Hook）、DC-S1 V2.40 全量固件 Hook 与原子补丁台账、新插件最小开发骨架、历次真机踩坑根因复盘及装卡 SHA-256 核验流程。 |
+| **[`deploy-lutista-plus`](.agents/skills/deploy-lutista-plus/SKILL.md)**<br/>AI Agent 实机部署 Skill | **AI Coding Agent / 自助装机用户** | 拉取仓库后可直接让支持 `SKILL.md` 的 Agent 按步骤引导部署：覆盖 Phase 1 NAND 底座确认/刷写、Phase 2 存储卡 8 文件部署、原厂蓝牙前置检查、回滚排障，并内置零依赖校验脚本（`verify_sd_card.py`、`verify_backup.py`）。 |
+
+### 使用内置 AI Agent 部署 Skill
+
+仓库内置了面向 Windows（PowerShell + WSL2）的实机部署 Skill：[`.agents/skills/deploy-lutista-plus/SKILL.md`](.agents/skills/deploy-lutista-plus/SKILL.md)。拉取仓库后，支持 `.agents/skills/` 自动发现的 Agent 可直接加载该 Skill，按交互式检查清单引导完成：
+
+- **Phase 1（NAND 底座）**：核对机身型号与 V2.40 版本、检查是否已刷入 Stage-1 ABI 2.0 底座、服务模式临时解锁与安全红线提醒（参考 [phase1-nand-base.md](.agents/skills/deploy-lutista-plus/references/phase1-nand-base.md)）；
+- **Phase 2（存储卡端）**：8 文件卡根目录部署、`S1_BAK.BIN` 备份校验、`LUT\LIST.TXT` 配置、`REMOTE` 原厂蓝牙开启提示及日常换卡升级（参考 [phase2-sd-card.md](.agents/skills/deploy-lutista-plus/references/phase2-sd-card.md)）；
+- **排障与回退**：常见故障对照、双卡优先级与拔卡冷启动回退纯原厂（参考 [troubleshooting.md](.agents/skills/deploy-lutista-plus/references/troubleshooting.md)）。
+
+也可以直接手动运行随 Skill 附带的两个零依赖 Python 校验脚本：
+
+```powershell
+# 核对存储卡根目录 8 个核心文件与 SHA256SUMS.txt（将 F:\ 改为实际卡盘符）
+python .agents\skills\deploy-lutista-plus\scripts\verify_sd_card.py F:\
+
+# 只读校验本机导出的 512 KiB EEPROM 备份 S1_BAK.BIN（S1BK v2 + CRC32 + SHA-256）
+python .agents\skills\deploy-lutista-plus\scripts\verify_backup.py F:\S1_BAK.BIN
+```
 
 ---
 
@@ -174,6 +193,9 @@ s1-mod-lutista-plus/
 ├── MAINTENANCE.md       # 维护规范、安全门禁红线、全量 Hook 台账、新插件模板与排障库
 ├── LICENSE            # GNU General Public License v2.0 or later (GPL-2.0-or-later)
 ├── assets/            # README 嵌入的 QEMU LCD 实录截图与伴侣网页端截图
+├── .agents/
+│   └── skills/
+│       └── deploy-lutista-plus/  # AI Agent 实机部署 Skill（SKILL.md + references/ + scripts/）
 ├── firmware/
 │   ├── abi/           # Stage-1/SDK/FW-Syms/KV/Key/UI/FS/Heap/Style/Photo/Sched/LinuxBridge 头文件
 │   ├── core/          # S1_DK.BIN 核心运行时源码 (100% Zero-FPU)
