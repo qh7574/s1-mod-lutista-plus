@@ -12,6 +12,7 @@ extern int  s1_ui_init(void);
 extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
 extern int  s1_ui_render_init(void);
 extern void s1_photo_shutdown(void);
+extern void s1_kv_shutdown(void);
 
 typedef int32_t (*fw_vfs_open64_fn)(void *handle_28b, const char *path, uint32_t disp, uint32_t mode);
 typedef int32_t (*fw_vfs_read64_fn)(void *handle_28b, void *buf, uint32_t len);
@@ -44,6 +45,7 @@ static uint32_t hook_dram_sleep_teardown(void) {
         s1_deinit_run_all(S1_DEINIT_POWER_OFF);
         s1_sched_shutdown();
         s1_photo_shutdown();
+        s1_kv_shutdown();
         s1_hook_remove_all();
         if (g_boot_env && g_boot_env->magic == S1_DK_ENV_MAGIC) {
             g_boot_env->loaded          = 0u;

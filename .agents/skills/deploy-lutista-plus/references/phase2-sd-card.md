@@ -122,7 +122,10 @@ Require:
      KODAK23.S1L
      ```
    - `A:` and `B:` `LUT\` folders are merged and deduplicated (up to 128 total; `A:` wins on duplicate names).
-3. **Quick-access float menu**: In Live View, default long-press is **Exposure Compensation** (short-press passes through to stock). Full key/dial/touch mapping is in `USER_GUIDE.md` at the repo root.
+3. **Using `REMOTE` Wi-Fi companion (Bluetooth prerequisite)**:
+   - Before toggling **相机热点 (AP + Web)** or **连接外部热点 (5G + Web)**, keep the camera's stock **Bluetooth ON** (`MENU → 设置（扳手）→ 蓝牙 → 蓝牙功能 → ON`; no phone pairing needed) and **Airplane Mode OFF**.
+   - Reason: when stock Bluetooth is OFF and stock Wi-Fi is closed, DC-S1 unloads the MT6630 kernel driver and removes `/dev/wmtWifi`, causing `REMOTE` Wi-Fi startup to fail (`请检查蓝牙是否开启`).
+4. **Quick-access float menu**: In Live View, default long-press is **Exposure Compensation** (short-press passes through to stock). Full key/dial/touch mapping is in `USER_GUIDE.md` at the repo root.
 
 ---
 

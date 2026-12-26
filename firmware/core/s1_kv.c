@@ -66,6 +66,53 @@ static uint8_t          s_pool[S1_KV_POOL_BYTES];
 static uint32_t         s_pool_used = 0u;
 static char             s_loading_owner[S1_KV_NAME_MAX];
 static uint8_t          s_wire_buf[S1_KV_WIRE_BUF_BYTES] __attribute__((aligned(64)));
+#ifndef S1_HOST_TEST
+static uint8_t         *s_kv_uc_io  = 0;
+static uint32_t         s_kv_uc_hnd = 0xFFFFFFFFu;
+
+__attribute__((noinline))
+static uint8_t *kv_get_uncached_io(void) {
+    if (!s_kv_uc_io) {
+        typedef uint32_t (*fw_dram_alloc_fn)(uint32_t size, uint32_t tag, uint32_t flags);
+        typedef void     (*fw_dram_free_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dram_get_addr_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dram_get_size_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dma_to_va_fn)(uint32_t dma_addr);
+        fw_dram_alloc_fn    fn_alloc = (fw_dram_alloc_fn)(uintptr_t)(S1_FW_DRAM_ALLOC | 1u);
+        fw_dram_free_fn     fn_free  = (fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u);
+        fw_dram_get_addr_fn fn_addr  = (fw_dram_get_addr_fn)(uintptr_t)(S1_FW_DRAM_GET_ADDR | 1u);
+        fw_dram_get_size_fn fn_size  = (fw_dram_get_size_fn)(uintptr_t)(S1_FW_DRAM_GET_SIZE | 1u);
+        fw_dma_to_va_fn     fn_tova  = (fw_dma_to_va_fn)(uintptr_t)(S1_FW_DMA_TO_CPU_VA | 1u);
+
+        uint32_t h = fn_alloc(8192u, 1u, 0x0800u);
+        if (h < 0xFFFF0000u) {
+            uint32_t dma = fn_addr(h);
+            uint32_t va  = fn_tova(dma);
+            uint32_t sz  = fn_size(h);
+            if (((va >= 0x16100000u && va < 0x70000000u) ||
+                 (va >= 0x82000000u && va < 0xF0000000u)) &&
+                sz >= 8192u && (va & 63u) == 0u) {
+                s_kv_uc_io  = (uint8_t *)(uintptr_t)va;
+                s_kv_uc_hnd = h;
+            } else {
+                fn_free(h);
+            }
+        }
+    }
+    return s_kv_uc_io;
+}
+#endif
+
+void s1_kv_shutdown(void) {
+#ifndef S1_HOST_TEST
+    if (s_kv_uc_hnd < 0xFFFF0000u) {
+        typedef void (*fw_dram_free_fn)(uint32_t hnd);
+        ((fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u))(s_kv_uc_hnd);
+        s_kv_uc_hnd = 0xFFFFFFFFu;
+        s_kv_uc_io  = 0;
+    }
+#endif
+}
 
 /* --- Byte helpers (strictly unaligned-safe) --- */
 static uint16_t rd_le16(const uint8_t *p) {
@@ -159,6 +206,7 @@ static int kv_io_read_file(const char *path, uint8_t *buf, uint32_t max_len, uin
     return s_host_read(path, buf, max_len, out_len);
 #else
     volatile S1BootstrapEnv *env = (volatile S1BootstrapEnv *)(uintptr_t)S1_BOOT_ENV_VA;
+    uint8_t *uc_io = kv_get_uncached_io();
     uint32_t handle[8];
     if (FW_VFS_OPEN64(handle, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_ONLY) != 0)
         return -1;
@@ -167,12 +215,20 @@ static int kv_io_read_file(const char *path, uint8_t *buf, uint32_t max_len, uin
     while (total < max_len) {
         uint32_t chunk = max_len - total;
         if (chunk > 8192u) chunk = 8192u;
-        if (env->magic == S1_DK_ENV_MAGIC && env->dcache_clean_inv)
-            env->dcache_clean_inv((uint32_t)(uintptr_t)(buf + total), chunk);
-        int32_t got = FW_VFS_READ64(handle, buf + total, chunk);
-        if (env->magic == S1_DK_ENV_MAGIC && env->dcache_clean_inv)
-            env->dcache_clean_inv((uint32_t)(uintptr_t)(buf + total), chunk);
+        uint8_t *dst = uc_io ? uc_io : (buf + total);
+        if (!uc_io && env->magic == S1_DK_ENV_MAGIC && env->dcache_clean_inv)
+            env->dcache_clean_inv((uint32_t)(uintptr_t)dst, chunk);
+#if defined(__arm__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        int32_t got = FW_VFS_READ64(handle, dst, chunk);
+        if (!uc_io && env->magic == S1_DK_ENV_MAGIC && env->dcache_clean_inv)
+            env->dcache_clean_inv((uint32_t)(uintptr_t)dst, chunk);
+#if defined(__arm__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
         if (got <= 0) break;
+        if (uc_io) kv_copy(buf + total, uc_io, (uint32_t)got);
         total += (uint32_t)got;
         if ((uint32_t)got < chunk) break;
     }
@@ -188,11 +244,12 @@ static int kv_io_write_file(const char *path, const uint8_t *buf, uint32_t len) 
     return s_host_write(path, buf, len);
 #else
     volatile S1BootstrapEnv *env = (volatile S1BootstrapEnv *)(uintptr_t)S1_BOOT_ENV_VA;
+    uint8_t *uc_io = kv_get_uncached_io();
     uint32_t handle[8];
     if (FW_VFS_OPEN64(handle, path, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0)
         return -1;
 
-    if (env->magic == S1_DK_ENV_MAGIC && env->dcache_clean)
+    if (!uc_io && env->magic == S1_DK_ENV_MAGIC && env->dcache_clean)
         env->dcache_clean((uint32_t)(uintptr_t)buf, len);
 
     uint32_t done = 0u;
@@ -200,7 +257,15 @@ static int kv_io_write_file(const char *path, const uint8_t *buf, uint32_t len) 
     while (done < len) {
         uint32_t chunk = len - done;
         if (chunk > 8192u) chunk = 8192u;
-        int32_t w = FW_VFS_WRITE64(handle, buf + done, chunk);
+        const uint8_t *src = buf + done;
+        if (uc_io) {
+            kv_copy(uc_io, buf + done, chunk);
+            src = uc_io;
+        }
+#if defined(__arm__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        int32_t w = FW_VFS_WRITE64(handle, src, chunk);
         if (w <= 0) { ok = 0; break; }
         done += (uint32_t)w;
     }

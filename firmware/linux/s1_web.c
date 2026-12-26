@@ -24,6 +24,7 @@
 #define __NR_close       6
 #define __NR_execve      11
 #define __NR_getpid      20
+#define __NR_access      33
 #define __NR_kill        37
 #define __NR_ioctl       54
 #define __NR_setsid      66
@@ -378,6 +379,10 @@ static const char k_wifi_stop_cmd[] =
     "ifconfig ap0 down 2>/dev/null; ifconfig wlan0 down 2>/dev/null; "
     "echo 0 > /dev/wmtWifi 2>/dev/null";
 
+static int wmt_wifi_ready(void) {
+    return sc2(__NR_access, (long)"/dev/wmtWifi", 0) == 0;
+}
+
 static void handle_wifi_control(void) {
     if (!g_ctrl) return;
     uint32_t want = g_ctrl->want_wifi;
@@ -386,10 +391,17 @@ static void handle_wifi_control(void) {
 
     if (want == S1_WIFI_CMD_START_AP) {
         g_ctrl->wifi_state = S1_WIFI_ST_STARTING;
+        if (!wmt_wifi_ready()) {
+            cstr_to_vol(g_ctrl->ip_str, sizeof(g_ctrl->ip_str), "");
+            g_ctrl->linux_last_err = -19; /* -ENODEV: /dev/wmtWifi absent (camera Bluetooth OFF) */
+            g_ctrl->wifi_state = S1_WIFI_ST_ERR;
+            return;
+        }
+        g_ctrl->linux_last_err = 0;
         char ssid[32], pass[32], conf[512];
         vol_to_cstr(ssid, sizeof(ssid), g_ctrl->ap_ssid);
         vol_to_cstr(pass, sizeof(pass), g_ctrl->ap_pass);
-        if (!ssid[0]) { const char *d = "Lumix-S1-Mod"; for (int i = 0; d[i] || (ssid[i]='\0',0); ++i) ssid[i] = d[i]; }
+        if (!ssid[0]) { const char *d = "S1-Lutista+"; for (int i = 0; d[i] || (ssid[i]='\0',0); ++i) ssid[i] = d[i]; }
         StrBuf b = { conf, 0u, sizeof(conf) };
         sb_puts(&b, "interface=ap0\ndriver=nl80211\nssid="); sb_puts(&b, ssid);
         sb_puts(&b, "\ncountry_code=CN\nhw_mode=g\nchannel=6\nieee80211n=1\nwmm_enabled=1\nht_capab=[SHORT-GI-20]\nauth_algs=1\n");
@@ -404,9 +416,17 @@ static void handle_wifi_control(void) {
         write_tmp_file("/tmp/s1_dhcpd.conf", k_dhcp, sizeof(k_dhcp) - 1u);
         int rc = run_sh_cmd(k_ap_run_cmd);
         refresh_ip_str();
+        if (rc != 0) g_ctrl->linux_last_err = rc;
         g_ctrl->wifi_state = (rc == 0) ? S1_WIFI_ST_AP_UP : S1_WIFI_ST_ERR;
     } else if (want == S1_WIFI_CMD_START_STA) {
         g_ctrl->wifi_state = S1_WIFI_ST_STARTING;
+        if (!wmt_wifi_ready()) {
+            cstr_to_vol(g_ctrl->ip_str, sizeof(g_ctrl->ip_str), "");
+            g_ctrl->linux_last_err = -19; /* -ENODEV: /dev/wmtWifi absent (camera Bluetooth OFF) */
+            g_ctrl->wifi_state = S1_WIFI_ST_ERR;
+            return;
+        }
+        g_ctrl->linux_last_err = 0;
         char ssid[32], pass[32], conf[512];
         vol_to_cstr(ssid, sizeof(ssid), g_ctrl->sta_ssid);
         vol_to_cstr(pass, sizeof(pass), g_ctrl->sta_pass);

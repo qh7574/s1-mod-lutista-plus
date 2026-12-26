@@ -2,7 +2,7 @@
  *
  * Boot behavior: 100% READ-ONLY against Linux RAM (zero writes, zero hooks, zero NAND).
  * On-demand Wi-Fi modes:
- *   - Camera AP mode (2.4 GHz, custom SSID/password, default Lumix-S1-Mod / 12345678)
+ *   - Camera AP mode (2.4 GHz, custom SSID/password, default S1-Lutista+ / 12345678)
  *   - External Wi-Fi STA mode (supports 5 GHz phone hotspot / router for fast video export)
  * High-speed file streaming:
  *   - 256 KiB shared-memory transfer window (0x81010000..0x8104FFFF)
@@ -50,10 +50,13 @@ static uint8_t s_raw_buf[S1_MAX_LOG_DUMP]  __attribute__((aligned(64)));
 static char    s_txt_buf[S1_TXT_BUF_CAP]   __attribute__((aligned(64)));
 static uint8_t s_io_chunk[S1_IO_CHUNK_SIZE] __attribute__((aligned(64)));
 
-/* High-speed 512 KiB DMA buffer (from s1_heap) + cached sequential read & prefetch */
-static uint8_t *s_dma_buf = 0;
-static uint32_t s_dma_cap = 0u;
-static uint8_t  s_rc_open = 0u;
+/* High-speed Pool 1 Uncached DMA buffer (avoids NVMe prp1=0x00xxxxxx SCT=0/SC=4 on SanDisk CFE) */
+static uint8_t *s_dma_buf       = 0;
+static uint32_t s_dma_cap       = 0u;
+static uint32_t s_dma_pool1_hnd = 0xFFFFFFFFu;
+static uint8_t  s_dma_is_uc     = 0u;
+static uint8_t  s_dma_from_heap = 0u;
+static uint8_t  s_rc_open       = 0u;
 static uint32_t s_rc_handle[8];
 static char     s_rc_path[128];
 static uint32_t s_rc_pos  = 0u;
@@ -64,7 +67,7 @@ static uint32_t s_pf_off   = 0u;
 static uint32_t s_pf_len   = 0u;
 
 /* Persistent Wi-Fi credentials (KV-backed, editable on LCD & Web) */
-static char g_ap_ssid[32]  = "Lumix-S1-Mod";
+static char g_ap_ssid[32]  = "S1-Lutista+";
 static char g_ap_pass[32]  = "12345678";
 static char g_sta_ssid[32] = "";
 static char g_sta_pass[32] = "";
@@ -281,13 +284,80 @@ static void rcache_close(void) {
     s_pf_len   = 0u;
 }
 
+__attribute__((noinline))
+static uint8_t *ensure_io_dma_buf(const S1SdkApi *api, uint32_t *out_cap, uint8_t *out_is_uc) {
+    if (!s_dma_buf) {
+        typedef uint32_t (*fw_dram_alloc_fn)(uint32_t size, uint32_t tag, uint32_t flags);
+        typedef void     (*fw_dram_free_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dram_get_addr_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dram_get_size_fn)(uint32_t hnd);
+        typedef uint32_t (*fw_dma_to_va_fn)(uint32_t dma_addr);
+        fw_dram_alloc_fn    fn_alloc = (fw_dram_alloc_fn)(uintptr_t)(S1_FW_DRAM_ALLOC | 1u);
+        fw_dram_free_fn     fn_free  = (fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u);
+        fw_dram_get_addr_fn fn_addr  = (fw_dram_get_addr_fn)(uintptr_t)(S1_FW_DRAM_GET_ADDR | 1u);
+        fw_dram_get_size_fn fn_size  = (fw_dram_get_size_fn)(uintptr_t)(S1_FW_DRAM_GET_SIZE | 1u);
+        fw_dma_to_va_fn     fn_tova  = (fw_dma_to_va_fn)(uintptr_t)(S1_FW_DMA_TO_CPU_VA | 1u);
+
+        static const uint32_t k_try_sizes[4] = { S1_FAST_BUF_MAX_SIZE, S1_BRIDGE_DATA_SIZE, 0x00010000u, 0x00004000u };
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            uint32_t req = k_try_sizes[i];
+            uint32_t h = fn_alloc(req, 1u, 0x0800u);
+            if (h < 0xFFFF0000u) {
+                uint32_t dma = fn_addr(h);
+                uint32_t va  = fn_tova(dma);
+                uint32_t sz  = fn_size(h);
+                if (((va >= 0x16100000u && va < 0x70000000u) ||
+                     (va >= 0x82000000u && va < 0xF0000000u)) &&
+                    sz >= req && (va & 63u) == 0u) {
+                    s_dma_buf       = (uint8_t *)(uintptr_t)va;
+                    s_dma_cap       = req;
+                    s_dma_pool1_hnd = h;
+                    s_dma_is_uc     = 1u;
+                    s_dma_from_heap = 0u;
+                    break;
+                }
+                fn_free(h);
+            }
+        }
+        if (!s_dma_buf && api && api->heap_alloc) {
+            s_dma_buf = (uint8_t *)api->heap_alloc(S1_FAST_BUF_MAX_SIZE, 64u);
+            if (s_dma_buf) {
+                s_dma_cap = S1_FAST_BUF_MAX_SIZE;
+                s_dma_from_heap = 1u;
+            } else {
+                s_dma_buf = (uint8_t *)api->heap_alloc(S1_BRIDGE_DATA_SIZE, 64u);
+                s_dma_cap = s_dma_buf ? S1_BRIDGE_DATA_SIZE : 0u;
+                s_dma_from_heap = s_dma_buf ? 1u : 0u;
+            }
+            s_dma_is_uc = 0u;
+        }
+    }
+    if (s_dma_buf) {
+        if (out_cap) *out_cap = s_dma_cap;
+        if (out_is_uc) *out_is_uc = s_dma_is_uc;
+        return s_dma_buf;
+    }
+    if (out_cap) *out_cap = S1_IO_CHUNK_SIZE;
+    if (out_is_uc) *out_is_uc = 0u;
+    return s_io_chunk;
+}
+
 static uint32_t rcache_read_into_dma(uint32_t want) {
-    uint8_t *buf = s_dma_buf ? s_dma_buf : s_io_chunk;
-    uint32_t cap = s_dma_buf ? s_dma_cap : S1_IO_CHUNK_SIZE;
+    uint32_t cap = 0u;
+    uint8_t  is_uc = 0u;
+    uint8_t *buf = ensure_io_dma_buf(g_api, &cap, &is_uc);
     if (want > cap) want = cap;
-    g_api->dcache_clean_inv((uint32_t)(uintptr_t)buf, want);
+    if (!is_uc && g_api->dcache_clean_inv)
+        g_api->dcache_clean_inv((uint32_t)(uintptr_t)buf, want);
+#if defined(__arm__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
     int32_t n = g_api->vfs_read64(s_rc_handle, buf, want);
-    g_api->dcache_clean_inv((uint32_t)(uintptr_t)buf, want);
+    if (!is_uc && g_api->dcache_clean_inv)
+        g_api->dcache_clean_inv((uint32_t)(uintptr_t)buf, want);
+#if defined(__arm__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
     return (n > 0) ? (uint32_t)n : 0u;
 }
 
@@ -340,13 +410,24 @@ static int write_file_exact(const S1SdkApi *api, const char *filename, const uin
     while (*filename && p + 1u < sizeof(path)) path[p++] = *filename++;
     path[p] = '\0';
 
+    uint32_t io_cap = 0u;
+    uint8_t  is_uc  = 0u;
+    uint8_t *io_buf = ensure_io_dma_buf(api, &io_cap, &is_uc);
+
     uint32_t h[8];
     if (api->vfs_open64(h, path, S1_VFS_DISP_CREATE_ALWAYS, S1_VFS_MODE_WRITE_ONLY) != 0) return -1;
-    api->dcache_clean((uint32_t)(uintptr_t)data, len);
     uint32_t done = 0u;
     int ok = 1;
     while (done < len) {
-        int32_t w = FW_VFS_WRITE64(h, data + done, len - done);
+        uint32_t chunk = len - done;
+        if (chunk > io_cap) chunk = io_cap;
+        for (uint32_t i = 0u; i < chunk; ++i) io_buf[i] = data[done + i];
+        if (!is_uc && api->dcache_clean)
+            api->dcache_clean((uint32_t)(uintptr_t)io_buf, chunk);
+#if defined(__arm__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        int32_t w = FW_VFS_WRITE64(h, io_buf, chunk);
         if (w <= 0) { ok = 0; break; }
         done += (uint32_t)w;
     }
@@ -482,15 +563,20 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
             if (g_api->vfs_open64(h, path, disp, S1_VFS_MODE_WRITE_ONLY) == 0) {
                 if (off > 0u && g_api->vfs_seek64)
                     (void)g_api->vfs_seek64(h, (int64_t)off, S1_FS_SEEK_SET);
-                uint8_t *wbuf = s_dma_buf ? s_dma_buf : s_io_chunk;
-                uint32_t wcap = s_dma_buf ? s_dma_cap : S1_IO_CHUNK_SIZE;
+                uint32_t wcap = 0u;
+                uint8_t  is_uc = 0u;
+                uint8_t *wbuf = ensure_io_dma_buf(g_api, &wcap, &is_uc);
                 uint32_t done = 0u;
                 int ok = 1;
                 while (done < len) {
                     uint32_t chunk = len - done;
                     if (chunk > wcap) chunk = wcap;
                     burst_copy_from_vol(wbuf, data_buf + done, chunk);
-                    g_api->dcache_clean((uint32_t)(uintptr_t)wbuf, chunk);
+                    if (!is_uc && g_api->dcache_clean)
+                        g_api->dcache_clean((uint32_t)(uintptr_t)wbuf, chunk);
+#if defined(__arm__)
+                    __asm__ volatile("dsb sy" ::: "memory");
+#endif
                     int32_t w = FW_VFS_WRITE64(h, wbuf, chunk);
                     if (w <= 0) { ok = 0; break; }
                     done += (uint32_t)w;
@@ -538,7 +624,7 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
         copy_from_vol(g_ap_pass,  sizeof(g_ap_pass),  ctrl->ap_pass);
         copy_from_vol(g_sta_ssid, sizeof(g_sta_ssid), ctrl->sta_ssid);
         copy_from_vol(g_sta_pass, sizeof(g_sta_pass), ctrl->sta_pass);
-        if (!g_ap_ssid[0]) copy_str(g_ap_ssid, sizeof(g_ap_ssid), "Lumix-S1-Mod");
+        if (!g_ap_ssid[0]) copy_str(g_ap_ssid, sizeof(g_ap_ssid), "S1-Lutista+");
         save_wifi_cfg_kv();
         sync_wifi_cfg_to_ctrl(ctrl);
         st = S1_BR_OK;
@@ -550,8 +636,10 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
             rcache_close();
             uint32_t h[8];
             if (g_api->vfs_open64(h, path, S1_VFS_DISP_OPEN_EXISTING, S1_VFS_MODE_READ_WRITE) == 0) {
-                uint8_t *rbuf = s_dma_buf ? s_dma_buf : s_io_chunk;
-                uint32_t rcap = s_dma_buf ? ((s_dma_cap > 131072u) ? 131072u : s_dma_cap) : S1_IO_CHUNK_SIZE;
+                uint32_t rcap_raw = 0u;
+                uint8_t  is_uc = 0u;
+                uint8_t *rbuf = ensure_io_dma_buf(g_api, &rcap_raw, &is_uc);
+                uint32_t rcap = (rcap_raw > 131072u) ? 131072u : rcap_raw;
                 uint32_t hits[4];
                 uint32_t nhits = 0u;
                 uint32_t scan_off = 0u;
@@ -561,10 +649,18 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
                     uint32_t want = 131072u - scan_off;
                     if (want > rcap) want = rcap;
                     (void)g_api->vfs_seek64(h, (int64_t)scan_off, S1_FS_SEEK_SET);
-                    g_api->dcache_clean_inv((uint32_t)(uintptr_t)rbuf, want);
+                    if (!is_uc && g_api->dcache_clean_inv)
+                        g_api->dcache_clean_inv((uint32_t)(uintptr_t)rbuf, want);
+#if defined(__arm__)
+                    __asm__ volatile("dsb sy" ::: "memory");
+#endif
                     int32_t n = g_api->vfs_read64(h, rbuf, want);
                     if (n <= 25) break;
-                    g_api->dcache_clean_inv((uint32_t)(uintptr_t)rbuf, (uint32_t)n);
+                    if (!is_uc && g_api->dcache_clean_inv)
+                        g_api->dcache_clean_inv((uint32_t)(uintptr_t)rbuf, (uint32_t)n);
+#if defined(__arm__)
+                    __asm__ volatile("dsb sy" ::: "memory");
+#endif
                     uint32_t got = (uint32_t)n;
                     for (uint32_t p = 0u; p + 26u <= got && nhits < 4u; ++p) {
                         if (rbuf[p] == '<' && rbuf[p + 1u] == 'x' && rbuf[p + 4u] == ':' && rbuf[p + 5u] == 'R') {
@@ -586,10 +682,14 @@ static void service_bridge_rpc(volatile S1BridgeCtrl *ctrl) {
                 }
                 uint32_t patched = 0u;
                 for (uint32_t j = 0u; j < nhits; ++j) {
-                    s_io_chunk[0] = (uint8_t)('0' + new_r);
-                    g_api->dcache_clean((uint32_t)(uintptr_t)s_io_chunk, 64u);
+                    rbuf[0] = (uint8_t)('0' + new_r);
+                    if (!is_uc && g_api->dcache_clean)
+                        g_api->dcache_clean((uint32_t)(uintptr_t)rbuf, 64u);
+#if defined(__arm__)
+                    __asm__ volatile("dsb sy" ::: "memory");
+#endif
                     if (g_api->vfs_seek64(h, (int64_t)hits[j], S1_FS_SEEK_SET) >= 0 &&
-                        FW_VFS_WRITE64(h, s_io_chunk, 1u) == 1) {
+                        FW_VFS_WRITE64(h, rbuf, 1u) == 1) {
                         patched++;
                     }
                 }
@@ -670,7 +770,10 @@ static void bridge_sched_tick(void *ctx) {
             g_user_stopping = 0u;
             g_ap_on = 0; g_sta_on = 0;
             if (g_api->ui_show_toast) {
-                g_api->ui_show_toast("Wi-Fi 连接失败，请检查热点与密码|Wi-Fi Failed", S1_UI_TOAST_WARN);
+                if (ctrl->linux_last_err == -19)
+                    g_api->ui_show_toast("Wi-Fi 启动失败，请检查蓝牙是否开启|Wi-Fi Failed: Check Bluetooth", S1_UI_TOAST_WARN);
+                else
+                    g_api->ui_show_toast("Wi-Fi 失败，请检查蓝牙是否开启与热点密码|Wi-Fi Failed: Check BT & Pass", S1_UI_TOAST_WARN);
             }
         }
         if (g_api->ui_invalidate) g_api->ui_invalidate();
@@ -711,9 +814,18 @@ static void remote_deinit_cb(void *ctx, uint32_t reason) {
         g_api->sched_del_timer(g_sched_id);
         g_sched_id = S1_SCHED_INVALID_ID;
     }
-    if (s_dma_buf && g_api && g_api->heap_free) {
+    if (s_dma_pool1_hnd < 0xFFFF0000u) {
+        typedef void (*fw_dram_free_fn)(uint32_t hnd);
+        ((fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u))(s_dma_pool1_hnd);
+        s_dma_pool1_hnd = 0xFFFFFFFFu;
+        s_dma_buf = 0;
+        s_dma_cap = 0u;
+        s_dma_is_uc = 0u;
+    } else if (s_dma_buf && s_dma_from_heap && g_api && g_api->heap_free) {
         g_api->heap_free(s_dma_buf);
         s_dma_buf = 0;
+        s_dma_cap = 0u;
+        s_dma_from_heap = 0u;
     }
 }
 
@@ -726,15 +838,9 @@ static int ensure_web_and_wifi(const S1SdkApi *api, uint32_t wifi_cmd) {
         return -1;
     }
 
-    if (!s_dma_buf && api->heap_alloc) {
-        s_dma_buf = (uint8_t *)api->heap_alloc(S1_FAST_BUF_MAX_SIZE, 64u);
-        if (s_dma_buf) {
-            s_dma_cap = S1_FAST_BUF_MAX_SIZE;
-        } else {
-            s_dma_buf = (uint8_t *)api->heap_alloc(S1_BRIDGE_DATA_SIZE, 64u);
-            s_dma_cap = s_dma_buf ? S1_BRIDGE_DATA_SIZE : 0u;
-        }
-    }
+    uint32_t io_cap = 0u;
+    uint8_t  is_uc  = 0u;
+    uint8_t *io_buf = ensure_io_dma_buf(api, &io_cap, &is_uc);
 
     volatile S1BridgeCtrl *ctrl = (volatile S1BridgeCtrl *)(uintptr_t)S1_BRIDGE_CTRL_PA;
     uint32_t stale_pid = 0u;
@@ -775,22 +881,41 @@ static int ensure_web_and_wifi(const S1SdkApi *api, uint32_t wifi_cmd) {
         return -3;
     }
 
+    int64_t fsz = api->vfs_size64 ? api->vfs_size64(h) : -1;
+    uint32_t expected_sz = (fsz > 0 && fsz <= (int64_t)S1_ELF_STAGE_MAX_SIZE) ? (uint32_t)fsz : 0u;
+    uint32_t max_read = expected_sz ? expected_sz : S1_ELF_STAGE_MAX_SIZE;
+
     volatile uint8_t *stage_buf = (volatile uint8_t *)(uintptr_t)S1_ELF_STAGE_BUF_PA;
     uint32_t total = 0u;
-    while (total < S1_ELF_STAGE_MAX_SIZE) {
-        uint32_t chunk = S1_ELF_STAGE_MAX_SIZE - total;
-        if (chunk > S1_IO_CHUNK_SIZE) chunk = S1_IO_CHUNK_SIZE;
-        api->dcache_clean_inv((uint32_t)(uintptr_t)s_io_chunk, chunk);
-        int32_t n = api->vfs_read64(h, s_io_chunk, chunk);
-        api->dcache_clean_inv((uint32_t)(uintptr_t)s_io_chunk, chunk);
-        if (n <= 0) break;
-        for (uint32_t i = 0u; i < (uint32_t)n; ++i) stage_buf[total + i] = s_io_chunk[i];
+    int32_t  read_err = 0;
+    while (total < max_read) {
+        uint32_t chunk = max_read - total;
+        if (chunk > io_cap) chunk = io_cap;
+        if (!is_uc && api->dcache_clean_inv)
+            api->dcache_clean_inv((uint32_t)(uintptr_t)io_buf, chunk);
+#if defined(__arm__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        int32_t n = api->vfs_read64(h, io_buf, chunk);
+        if (!is_uc && api->dcache_clean_inv)
+            api->dcache_clean_inv((uint32_t)(uintptr_t)io_buf, chunk);
+#if defined(__arm__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#endif
+        if (n < 0) { read_err = n; break; }
+        if (n == 0) break;
+        for (uint32_t i = 0u; i < (uint32_t)n; ++i) stage_buf[total + i] = io_buf[i];
         total += (uint32_t)n;
         if ((uint32_t)n < chunk) break;
     }
     api->vfs_close64(h);
 
-    if (total < 64u || stage_buf[0] != 0x7Fu || stage_buf[1] != 'E' ||
+    if (read_err < 0) {
+        g_launch_err = -5;
+        return -5;
+    }
+    if (total < 64u || (expected_sz > 0u && total != expected_sz) ||
+        stage_buf[0] != 0x7Fu || stage_buf[1] != 'E' ||
         stage_buf[2] != 'L' || stage_buf[3] != 'F') {
         g_launch_err = -4;
         return -4;
@@ -917,6 +1042,7 @@ static int export_linux_dmesg(const S1SdkApi *api) {
 static void fmt_web_status(char *buf, uint32_t cap) {
     if (!g_bridge_active) {
         if (g_launch_err == -3) copy_str(buf, cap, "缺少 S1_WEB.ELF|Missing S1_WEB.ELF");
+        else if (g_launch_err == -5) copy_str(buf, cap, "读取 ELF 失败|ELF Read Err");
         else if (g_launch_err < 0) copy_str(buf, cap, "启动校验失败|Launch Err");
         else copy_str(buf, cap, "未启动|Stopped");
         return;
@@ -928,7 +1054,9 @@ static void fmt_web_status(char *buf, uint32_t cap) {
         if (ctrl->wifi_state == S1_WIFI_ST_AP_UP) tw_puts(&tw, "AP ");
         else if (ctrl->wifi_state == S1_WIFI_ST_STA_UP) tw_puts(&tw, "5G ");
         else if (ctrl->wifi_state == S1_WIFI_ST_STARTING) tw_puts(&tw, "连接中 ");
-        else if (ctrl->wifi_state == S1_WIFI_ST_ERR) tw_puts(&tw, "失败 ");
+        else if (ctrl->wifi_state == S1_WIFI_ST_ERR) {
+            tw_puts(&tw, (ctrl->linux_last_err == -19) ? "请开启蓝牙 " : "失败(查蓝牙) ");
+        }
         if (ip[0]) { tw_puts(&tw, ip); tw_puts(&tw, ":8080"); }
         else { tw_puts(&tw, ":8080 H"); tw_u32(&tw, ctrl->linux_heartbeat); }
     } else {

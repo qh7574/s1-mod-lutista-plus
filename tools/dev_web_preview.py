@@ -149,7 +149,7 @@ MOCK_DIRS = {
 }
 
 MOCK_WIFI = {
-    "ap_ssid": "Lumix-S1-Mod", "ap_pass": "12345678",
+    "ap_ssid": "S1-Lutista+", "ap_pass": "12345678",
     "sta_ssid": "iPhone-5G", "sta_pass": "********",
     "ip": "192.168.43.128", "wifi_state": 3,
 }

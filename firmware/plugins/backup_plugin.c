@@ -52,13 +52,53 @@ static uint32_t crc32_update(uint32_t crc, const uint8_t *buf, uint32_t len) {
     return crc;
 }
 
-static int write_exact(const S1SdkApi *api, void *handle, const uint8_t *dma_buf, uint32_t len) {
-    api->dcache_clean((uint32_t)(uintptr_t)dma_buf, len);
+static int write_exact(const S1SdkApi *api, void *handle, uint8_t *io_buf, uint8_t is_uc,
+                       const uint8_t *src, uint32_t len) {
+    const uint8_t *dma_buf = src;
+    if (is_uc && io_buf) {
+        for (uint32_t i = 0u; i < len; ++i) io_buf[i] = src[i];
+        dma_buf = io_buf;
+    } else {
+        api->dcache_clean((uint32_t)(uintptr_t)dma_buf, len);
+    }
+#if defined(__arm__)
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
     uint32_t done = 0u;
     while (done < len) {
         int32_t w = FW_VFS_WRITE64(handle, dma_buf + done, len - done);
         if (w <= 0) return -1;
         done += (uint32_t)w;
+    }
+    return 0;
+}
+
+__attribute__((noinline))
+static uint8_t *alloc_backup_uc_buf(uint32_t *out_hnd) {
+    *out_hnd = 0xFFFFFFFFu;
+    typedef uint32_t (*fw_dram_alloc_fn)(uint32_t size, uint32_t tag, uint32_t flags);
+    typedef void     (*fw_dram_free_fn)(uint32_t hnd);
+    typedef uint32_t (*fw_dram_get_addr_fn)(uint32_t hnd);
+    typedef uint32_t (*fw_dram_get_size_fn)(uint32_t hnd);
+    typedef uint32_t (*fw_dma_to_va_fn)(uint32_t dma_addr);
+    fw_dram_alloc_fn    fn_alloc = (fw_dram_alloc_fn)(uintptr_t)(S1_FW_DRAM_ALLOC | 1u);
+    fw_dram_free_fn     fn_free  = (fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u);
+    fw_dram_get_addr_fn fn_addr  = (fw_dram_get_addr_fn)(uintptr_t)(S1_FW_DRAM_GET_ADDR | 1u);
+    fw_dram_get_size_fn fn_size  = (fw_dram_get_size_fn)(uintptr_t)(S1_FW_DRAM_GET_SIZE | 1u);
+    fw_dma_to_va_fn     fn_tova  = (fw_dma_to_va_fn)(uintptr_t)(S1_FW_DMA_TO_CPU_VA | 1u);
+
+    uint32_t h = fn_alloc(S1_BAK_CHUNK_SIZE, 1u, 0x0800u);
+    if (h < 0xFFFF0000u) {
+        uint32_t dma = fn_addr(h);
+        uint32_t va  = fn_tova(dma);
+        uint32_t sz  = fn_size(h);
+        if (((va >= 0x16100000u && va < 0x70000000u) ||
+             (va >= 0x82000000u && va < 0xF0000000u)) &&
+            sz >= S1_BAK_CHUNK_SIZE && (va & 63u) == 0u) {
+            *out_hnd = h;
+            return (uint8_t *)(uintptr_t)va;
+        }
+        fn_free(h);
     }
     return 0;
 }
@@ -86,6 +126,10 @@ static int run_backup(const S1SdkApi *api) {
         return -2;
     }
 
+    uint32_t uc_hnd = 0xFFFFFFFFu;
+    uint8_t *uc_buf = alloc_backup_uc_buf(&uc_hnd);
+    uint8_t  is_uc  = uc_buf ? 1u : 0u;
+
     uint32_t sha_ctx[28];
     FW_SHA256_INIT(sha_ctx);
     uint32_t crc = 0xFFFFFFFFu;
@@ -95,7 +139,7 @@ static int run_backup(const S1SdkApi *api) {
         for (uint32_t i = 0u; i < S1_BAK_CHUNK_SIZE; ++i) s_chunk[i] = cal[off + i];
         crc = crc32_update(crc, s_chunk, S1_BAK_CHUNK_SIZE);
         FW_SHA256_UPD(sha_ctx, s_chunk, S1_BAK_CHUNK_SIZE);
-        if (write_exact(api, handle, s_chunk, S1_BAK_CHUNK_SIZE) != 0) { ok = 0; break; }
+        if (write_exact(api, handle, uc_buf, is_uc, s_chunk, S1_BAK_CHUNK_SIZE) != 0) { ok = 0; break; }
     }
 
     if (ok) {
@@ -115,7 +159,12 @@ static int run_backup(const S1SdkApi *api) {
 
         const uint8_t *fp = (const uint8_t *)&ftr;
         for (uint32_t i = 0u; i < sizeof(ftr); ++i) s_chunk[i] = fp[i];
-        if (write_exact(api, handle, s_chunk, (uint32_t)sizeof(ftr)) != 0) ok = 0;
+        if (write_exact(api, handle, uc_buf, is_uc, s_chunk, (uint32_t)sizeof(ftr)) != 0) ok = 0;
+    }
+
+    if (uc_hnd < 0xFFFF0000u) {
+        typedef void (*fw_dram_free_fn)(uint32_t hnd);
+        ((fw_dram_free_fn)(uintptr_t)(S1_FW_DRAM_FREE | 1u))(uc_hnd);
     }
 
     api->vfs_close64(handle);
