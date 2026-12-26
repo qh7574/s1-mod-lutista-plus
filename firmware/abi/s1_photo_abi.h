@@ -107,7 +107,10 @@ void          s1_photo_yield_ms(uint32_t ms);
 typedef uint32_t (*s1_photo_host_fp_fn)(void *ctx, int do_inv);
 void     s1_photo_test_reset(void);
 void     s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx);
+void     s1_photo_test_set_rec_active(int active);
+void     s1_photo_test_lock_main_lane(int lock);
 void     s1_photo_test_dispatch_cdu(void *param);
+void     s1_photo_test_dispatch_cdu_lr(void *param, uint32_t caller_lr);
 uint32_t s1_photo_test_dag_add_edges(uint32_t *dep_arr, const uint8_t *kind_arr,
                                      const uint32_t *y_arr, uint32_t count);
 int      s1_photo_test_dag_topo_order(uint32_t *dep_arr, uint32_t count,

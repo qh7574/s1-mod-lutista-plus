@@ -1155,19 +1155,15 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
     }
 }
 
-/* Static job descriptor (serialized under Core s_cdu_lock) so workers can never
- * dereference a popped stack frame even in an extreme RTOS join timeout. */
+/* Static job descriptors serialized under Core s_lane_main.lock & s_lane_tiny.lock so
+ * workers can never dereference a popped stack frame and Lane 0 / Lane 1 never contend. */
 static S1LutBakeJob s_lut_bake_job;
+static S1LutBakeJob s_lut_tiny_job;
 
-static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
-                                    S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
-                                    uint8_t dither_mode,
-                                    const uint8_t *y17, const uint32_t *lut4,
-                                    S1BakeBounce bounce_3x[3]) {
-    if (!pass || !lut4 || (grid != 17u && grid != 33u) || pass->slice_count == 0u)
-        return;
-
-    S1LutBakeJob *job = &s_lut_bake_job;
+static inline uint32_t s1_lut_bake_init_job(S1LutBakeJob *job, const S1PhotoPass *pass,
+                                            uint8_t grid, uint8_t is_mono, uint8_t dither_mode,
+                                            const uint8_t *y17, const uint32_t *lut4,
+                                            S1BakeBounce *bounce) {
     job->slices      = pass->slices;
     job->slice_count = (pass->slice_count <= S1_PHOTO_MAX_SLICES) ? pass->slice_count : S1_PHOTO_MAX_SLICES;
     job->w           = pass->w;
@@ -1180,7 +1176,7 @@ static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
     job->dither_mode = dither_mode;
     job->y17         = y17;
     job->lut4        = lut4;
-    job->bounce      = bounce_3x;
+    job->bounce      = bounce;
 
     uint32_t total_strips = 0u;
     for (uint32_t si = 0u; si < job->slice_count; ++si) {
@@ -1193,10 +1189,40 @@ static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
         }
         job->strip_end[si] = total_strips;
     }
+    return total_strips;
+}
+
+static inline void s1_lut_bake_pass(S1SmpPool *smp, const S1SdkApi *api,
+                                    S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
+                                    uint8_t dither_mode,
+                                    const uint8_t *y17, const uint32_t *lut4,
+                                    S1BakeBounce bounce_3x[3]) {
+    if (!pass || !lut4 || (grid != 17u && grid != 33u) || pass->slice_count == 0u)
+        return;
+
+    uint32_t total_strips = s1_lut_bake_init_job(&s_lut_bake_job, pass, grid, is_mono,
+                                                 dither_mode, y17, lut4, bounce_3x);
     if (total_strips > 0u) {
         /* ONE single SMP launch & dormancy join across ALL slices (0 mid-frame barriers!) */
-        s1_smp_pool_run(smp, api, total_strips, 1u, 4u, s1_bake_strip_worker, job);
+        s1_smp_pool_run(smp, api, total_strips, 1u, 4u, s1_bake_strip_worker, &s_lut_bake_job);
     }
+    pass->modified        = 1u;
+    pass->touched_partial = 0u;
+}
+
+/* Single-core lock-free-vs-CH0 thumbnail baker (Core s_lane_tiny): runs directly on CH1's
+ * core with its own 1x bounce tile (zero s_smp, zero s_lut_bake_job, zero CH0 lock wait!). */
+static inline void s1_lut_bake_pass_single(S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
+                                           uint8_t dither_mode,
+                                           const uint8_t *y17, const uint32_t *lut4,
+                                           S1BakeBounce *bounce_1x) {
+    if (!pass || !lut4 || (grid != 17u && grid != 33u) || pass->slice_count == 0u)
+        return;
+
+    uint32_t total_strips = s1_lut_bake_init_job(&s_lut_tiny_job, pass, grid, is_mono,
+                                                 dither_mode, y17, lut4, bounce_1x);
+    if (total_strips > 0u)
+        s1_bake_strip_worker(&s_lut_tiny_job, 0u, total_strips, 0u);
     pass->modified        = 1u;
     pass->touched_partial = 0u;
 }

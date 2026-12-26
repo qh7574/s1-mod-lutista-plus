@@ -1404,12 +1404,267 @@ static void test_zero_blocking_live_switch(const char *sample_sd_root) {
     printf("[PASS] test_zero_blocking_live_switch\n");
 }
 
+static void test_tiny_thumb_lane_and_video_cover_filter(void) {
+    PlannerTrack pt;
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x42424242u;
+
+    s1_photo_test_reset();
+    s1_photo_test_set_fp_cb(host_fp_cb, &pt);
+    S1PhotoEffectSpec spec;
+    spec.plugin_fourcc = 0x4C555450u;
+    spec.flags         = S1_PHOTO_FLAG_DECIMATED_NV16 | S1_PHOTO_FLAG_NV12 | S1_PHOTO_FLAG_HIGHRES_JPEG;
+    spec.min_w         = 64u;
+    spec.min_h         = 48u;
+    spec.ctx           = &pt;
+    spec.process       = planner_record_cb;
+    S1PhotoHandle h = s1_photo_register(&spec);
+    assert(h >= 0 && s1_photo_set_active(h, 1) == 0);
+
+    uint8_t p[0xD0];
+
+    /* 1. Video cover thumbnails from 07_postboot3.bin VclCduJpegControlEnc (LR = 0x014FE510)
+     *    MUST be rejected unconditionally (both large 1920x1080 cover AND small 160x120 thumb,
+     *    NV16 & NV12, even when REC flags are already 0 during REC stop / split / overwrite!). */
+    fill_cdu_param(p, 0x97000000u, 0x97400000u, 1920u, 1080u, 1920u, 1920u, 0u, 1000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x014FE510u);
+    fill_cdu_param(p, 0x97000000u, 0x97400000u, 1920u, 1080u, 1920u, 1920u, 1u, 1000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x014FE510u);
+    fill_cdu_param(p, 0x9E000000u, 0x9E010000u, 160u, 120u, 256u, 256u, 0u, 32768u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x014FE510u);
+    assert(pt.call_cnt == 0u);
+
+    /* 2. Belt-and-suspenders: while movie REC flags are active, even 03_program.bin callers
+     *    (Path A 0x0059D803 / Path B 0x0065E059) MUST be skipped cleanly! */
+    s1_photo_test_set_rec_active(1);
+    fill_cdu_param(p, 0x97000000u, 0x97400000u, 1920u, 1080u, 1920u, 1920u, 1u, 1000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0059D803u);
+    fill_cdu_param(p, 0x9E000000u, 0x9E010000u, 160u, 120u, 256u, 256u, 1u, 32768u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0065E059u);
+    assert(pt.call_cnt == 0u);
+    s1_photo_test_set_rec_active(0);
+
+    /* 3. Small Still EXIF / Playback-Grid thumbnails (160x120, 320x212, 320x118, 798x532, 800x600)
+     *    route to independent s_lane_tiny: MUST bake EVEN WHILE CH0 holds s_lane_main.lock! */
+    s1_photo_test_lock_main_lane(1);
+
+    /* 3a. 160x120 EXIF thumbnail (2-pass estimate + final retry -> exact-once via tiny LRU!) */
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x16012000u;
+    fill_cdu_param(p, 0x9E000000u, 0x9E010000u, 160u, 120u, 256u, 256u, 1u, 0xFFFFFFFFu);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0065E059u);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < 120u; ++r) assert(pt.visit[r] == 1u);
+    /* Final encode pass on same 160x120 buffer -> SKIP_DUP (zero double-bake!) */
+    fill_cdu_param(p, 0x9E000000u, 0x9E010000u, 160u, 120u, 256u, 256u, 1u, 32768u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0065E07Fu);
+    assert(pt.call_cnt == 1u);
+
+    /* 3b. 320x212 NV12 & 798x532 NV16 grid/medium thumbnails while Main Lane is STILL locked! */
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x32021200u;
+    fill_cdu_param(p, 0x9E100000u, 0x9E120000u, 320u, 212u, 384u, 384u, 0u, 65536u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0059D803u);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < 212u; ++r) assert(pt.visit[r] == 1u);
+
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x79853200u;
+    fill_cdu_param(p, 0x9E200000u, 0x9E300000u, 798u, 532u, 896u, 896u, 1u, 262144u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0059D803u);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < 532u; ++r) assert(pt.visit[r] == 1u);
+
+    s1_photo_test_lock_main_lane(0);
+
+    /* 4. Normal Still Main JPEG (6000x4000) still runs cleanly on s_lane_main! */
+    memset(&pt, 0, sizeof(pt));
+    pt.fp_val = 0x60004000u;
+    const uint32_t YS = 6016u;
+    fill_cdu_param(p, 0x97000000u, 0x97000000u + 4000u * YS, 6000u, 4000u, YS, YS, 1u, 8000000u);
+    s1_photo_test_dispatch_cdu_lr(p, 0x0059D803u);
+    assert(pt.call_cnt == 1u);
+    for (uint32_t r = 0u; r < 4000u; ++r) assert(pt.visit[r] == 1u);
+
+    /* 5. Bit-exact pixel check for s1_lut_bake_pass_single on 160x120 (NV16 & NV12) and 798x532 */
+    static uint32_t lut17[S1L_YCBCR17_NODES];
+    static uint8_t  y17[S1L_YCBCR17_NODES];
+    for (uint32_t i = 0u; i < S1L_YCBCR17_NODES; ++i) {
+        uint32_t y  = ((i % 17u) * 15u + 12u); if (y > 255u) y = 255u;
+        uint32_t cb = ((((i / 17u) % 17u) * 14u) + 16u) & 0xFFu;
+        uint32_t cr = ((((i / 289u) % 17u) * 14u) + 16u) & 0xFFu;
+        lut17[i] = y | (cb << 8) | (cr << 16);
+        y17[i]   = (uint8_t)y;
+    }
+    static uint8_t y_sing[256u * 120u], y_ref[256u * 120u];
+    static int8_t  c_sing[256u * 120u], c_ref[256u * 120u];
+    static S1BakeBounce tiny_bb;
+    for (uint32_t nv16 = 0u; nv16 <= 1u; ++nv16) {
+        for (uint32_t r = 0u; r < 120u; ++r) {
+            for (uint32_t x = 0u; x < 160u; ++x) {
+                y_ref[r * 256u + x] = (uint8_t)((r * 9u + x * 3u) & 0xFFu);
+                c_ref[r * 256u + x] = (int8_t)((((r * 5u + x * 7u) & 0x7Fu) - 64));
+            }
+        }
+        memcpy(y_sing, y_ref, sizeof(y_sing));
+        memcpy(c_sing, c_ref, sizeof(c_sing));
+        s1_lut_bake_host_slice(y_ref, c_ref, 160u, 120u, 256u, 256u, 0u, 1u,
+                               (uint8_t)nv16, 17u, 0u, S1_LUT_DITHER_STD, y17, lut17);
+        S1PhotoPass tpass;
+        memset(&tpass, 0, sizeof(tpass));
+        tpass.w           = 160u;
+        tpass.h           = 120u;
+        tpass.bake_h      = 120u;
+        tpass.phys_h      = 120u;
+        tpass.row_span    = 160u;
+        tpass.y_stride    = 256u;
+        tpass.c_stride    = 256u;
+        tpass.is_nv16     = (uint8_t)nv16;
+        tpass.slice_count = 1u;
+        /* Host helper s1_bake_va() casts uint32_t -> void* only on 32-bit; test host path directly via
+         * s1_lut_bake_pass_single when pointers fit 32-bit, or verify strip-worker parity via s1_lut_bake_host_slice. */
+        if ((uintptr_t)y_sing <= 0xFFFFFFFFu && (uintptr_t)c_sing <= 0xFFFFFFFFu) {
+            tpass.slices[0].y_va      = (uint32_t)(uintptr_t)y_sing;
+            tpass.slices[0].c_va      = (uint32_t)(uintptr_t)c_sing;
+            tpass.slices[0].h         = 120u;
+            tpass.slices[0].ys        = 256u;
+            tpass.slices[0].cs        = 256u;
+            tpass.slices[0].phys_row0 = 0u;
+            tpass.slices[0].phys_step = 1u;
+            s1_lut_bake_pass_single(&tpass, 17u, 0u, S1_LUT_DITHER_STD, y17, lut17, &tiny_bb);
+            assert(tpass.modified == 1u && tpass.touched_partial == 0u);
+            assert(memcmp(y_sing, y_ref, sizeof(y_sing)) == 0);
+            assert(memcmp(c_sing, c_ref, sizeof(c_sing)) == 0);
+        }
+    }
+
+    S1PhotoStats pst;
+    s1_photo_get_stats(&pst);
+    assert(pst.bakes_run == 4u && pst.skip_dup == 1u);
+    assert(pst.err_addr == 0u && pst.err_geom == 0u);
+    printf("[PASS] test_tiny_thumb_lane_and_video_cover_filter\n");
+}
+
+static uint32_t s_mock_hw_push_calls = 0u;
+static uint32_t s_mock_hw_last_out   = 0xFFu;
+static uint32_t s_mock_hw_last_layer = 0xFFu;
+static uint32_t s_mock_hw_last_type  = 0xFFu;
+
+static uint32_t mock_hw_push_cb(uint32_t output, uint32_t layer, const void *cfg68) {
+    s_mock_hw_push_calls++;
+    s_mock_hw_last_out   = output;
+    s_mock_hw_last_layer = layer;
+    s_mock_hw_last_type  = cfg68 ? *(const uint32_t *)cfg68 : 0xEEu;
+    return 0u;
+}
+
+static void test_avio_playback_hw_gate_and_tick(void) {
+    static uint16_t beef[S1L_BEEF9_WORDS];
+    beef[0] = 0xBEEFu;
+    beef[1] = 1u;
+
+    S1LvMockHw hw;
+    memset(&hw, 0, sizeof(hw));
+    hw.slot_ptrs[1]    = 0u; /* Stock slot 1 may be 0u when user has no native LUT registered! */
+    hw.direct_apply_fn = mock_lv_apply_cb;
+
+    S1LvAvioState st;
+    s1_lv_avio_init(&st, 0, beef);
+    st.mock_hw = &hw;
+
+    /* 1. Live View enable: binds ptrs[1], saves 0u with saved_valid=1, pushes (1,1,1) */
+    s_mock_apply_calls = 0u;
+    s1_lv_avio_sync(&st, 1);
+    assert(st.saved_valid == 1u && st.saved_slot1 == 0u);
+    assert(hw.slot_ptrs[1] == (uint32_t)(uintptr_t)beef);
+    assert(st.applied == 1u && s_mock_apply_calls == 1u);
+    assert(s_mock_last_slot == 1u && s_mock_last_lcd == 1u && s_mock_last_hdmi == 1u);
+
+    /* Simulate AVIO HW push succeeding in Live View (sets hw_lut_on = 1) */
+    uint32_t cfg_vlog[17];
+    memset(cfg_vlog, 0, sizeof(cfg_vlog));
+    cfg_vlog[0] = 1u; /* V-Log / custom 3D-LUT */
+    s_mock_hw_push_calls = 0u;
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 1, mock_hw_push_cb) == 0u);
+    assert(s_mock_hw_push_calls == 1u && s_mock_hw_last_type == 1u);
+    assert(st.hw_lut_on == 1u);
+
+    /* 2. Enter Playback WITHOUT lv_lut_update_all() (mirrors 0x004BC3AA -> set_disp_mode(2)):
+     *    s1_lv_avio_tick MUST restore ptrs[1]=0u, set force_repush[0..1]=1, and force (0,0,0)! */
+    hw.disp_mode       = 2u;
+    hw.lcd_force       = 0u; hw.hdmi_force = 0u;
+    hw.force_repush[0] = 0u; hw.force_repush[1] = 0u;
+    s_mock_apply_calls = 0u;
+    s1_lv_avio_tick(&st, 1);
+    assert(hw.slot_ptrs[1] == 0u);
+    assert(st.applied == 0u && st.hw_lut_on == 0u && st.pending_dirty == 1u);
+    assert(hw.lcd_force == 1u && hw.hdmi_force == 1u);
+    assert(hw.force_repush[0] == 1u && hw.force_repush[1] == 1u);
+    assert(s_mock_apply_calls == 1u);
+    assert(s_mock_last_slot == 0u && s_mock_last_lcd == 0u && s_mock_last_hdmi == 0u);
+
+    /* Subsequent Playback ticks with clean cache are pure no-ops (0 FW calls) */
+    s1_lv_avio_tick(&st, 1);
+    assert(s_mock_apply_calls == 1u);
+
+    /* 3. Plane-switch repush (0x004D4136 -> 0x0056C558) during 1-up Video Playback:
+     *    s1_lv_avio_on_hw_push MUST block cfg[0]==1 and force cfg[0]==0 OFF! */
+    s_mock_hw_push_calls = 0u;
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 1, mock_hw_push_cb) == 0u);
+    assert(s_mock_hw_push_calls == 1u && s_mock_hw_last_type == 0u);
+    assert(st.hw_lut_on == 0u && hw.slot_ptrs[1] == 0u);
+
+    /* s1_lv_avio_sync(&st, 1) during Playback (disp_mode == 2) MUST NEVER bind ptrs[1] to our_beef! */
+    hw.disp_mode = 2u;
+    s1_lv_avio_sync(&st, 1);
+    assert(hw.slot_ptrs[1] == 0u && st.applied == 0u && st.pending_dirty == 1u);
+
+    /* HLG (cfg[0]==2) and want_enable==0 pass through 0x0056C558 completely untouched! */
+    uint32_t cfg_hlg[17];
+    memset(cfg_hlg, 0, sizeof(cfg_hlg));
+    cfg_hlg[0] = 2u;
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_hlg, 1, mock_hw_push_cb) == 0u);
+    assert(s_mock_hw_last_type == 2u);
+    assert(s1_lv_avio_on_hw_push(&st, 0u, 1u, cfg_vlog, 0, mock_hw_push_cb) == 0u);
+    assert(s_mock_hw_last_type == 1u);
+
+    /* 4. Return to Live View (disp_mode == 1, even if UI route == 2 in Stock Menu!):
+     *    tick seamlessly re-binds ptrs[1] and re-applies (1,1,1)! */
+    hw.disp_mode = 1u;
+    hw.is_playback_screen = 1u; /* Route=2 in Stock Menu must NOT disable Live View LUT */
+    s_mock_apply_calls = 0u;
+    s1_lv_avio_tick(&st, 1);
+    assert(hw.slot_ptrs[1] == (uint32_t)(uintptr_t)beef);
+    assert(st.applied == 1u && st.pending_dirty == 0u);
+    assert(s_mock_apply_calls == 1u);
+    assert(s_mock_last_slot == 1u && s_mock_last_lcd == 1u && s_mock_last_hdmi == 1u);
+
+    /* 5. Synchronous Playback-entry hook (0x004BC3A4) tears down AVIO LUT BEFORE set_disp_mode(2)
+     *    even while disp_mode is still 1 and suppress == 1! */
+    hw.disp_mode       = 1u;
+    hw.suppress        = 1u;
+    hw.lcd_force       = 0u; hw.hdmi_force = 0u;
+    hw.force_repush[0] = 0u; hw.force_repush[1] = 0u;
+    s_mock_apply_calls = 0u;
+    s1_lv_avio_on_pb_enter(&st, 1);
+    assert(hw.slot_ptrs[1] == 0u);
+    assert(st.applied == 0u && st.hw_lut_on == 0u && st.pending_dirty == 1u);
+    assert(hw.lcd_force == 1u && hw.hdmi_force == 1u);
+    assert(hw.force_repush[0] == 1u && hw.force_repush[1] == 1u);
+    assert(s_mock_apply_calls == 1u);
+    assert(s_mock_last_slot == 0u && s_mock_last_lcd == 0u && s_mock_last_hdmi == 0u);
+
+    printf("[PASS] test_avio_playback_hw_gate_and_tick\n");
+}
+
 int main(int argc, char **argv) {
     assert(argc >= 2);
     test_lut_math_and_dual_compose();
     test_lut_plugin_e2e_and_linkage(argv[1]);
     test_still_dag_and_mmu();
     test_cdu_lru_exact_once_planner();
+    test_tiny_thumb_lane_and_video_cover_filter();
+    test_avio_playback_hw_gate_and_tick();
     test_jpeg_bake_17_33_nv16_nv12_bayer();
     test_exfat_manifest_list_txt(argv[1]);
     test_smp_pri_and_avio_pingpong();

@@ -29,6 +29,8 @@
 #define S1_CDU_REGULAR_MAX_H        6144u
 #define S1_CDU_REGULAR_PLANE_BYTES  (256u * 1024u * 1024u)
 #define S1_CDU_HIGHRES_EST_STEP     3u
+#define S1_CDU_LARGE_MIN_W          1024u
+#define S1_CDU_LARGE_MIN_H          512u
 
 typedef uint32_t (*s1_cdu_enc_fn)(void *param);
 typedef void     (*s1_dag_build_fn)(void *ctx, uint32_t *out_count);
@@ -966,12 +968,58 @@ static s1_dag_build_fn   s_next_dag_alt3  = 0;
 static s1_dag_build_fn   s_next_dag_alt4  = 0;
 #endif
 
-static S1CduLock         s_cdu_lock;
-static S1CduTracker      s_cdu_tracker;
-static S1CduRawInfo      s_cdu_raw;
-static S1CduFrame        s_cdu_fr;
-static S1CduPlan         s_cdu_plan;
-static S1PhotoPass       s_pass;
+/* Dual-lane scratch state (.bss under per-lane lock -> tiny RTOS stack!):
+ *   - s_lane_main: >= 1024x512 Main JPEG, High-Res, MPF & RW2 Screen-nail (SMP 3-core)
+ *   - s_lane_tiny: < 1024x1024 Still EXIF/Grid thumbnails (160x120 / 320x212 / 800x600)
+ *                  with an independent lock & LRU tracker so CH1 NEVER waits behind
+ *                  CH0's 24MP Main JPEG bake during burst shooting! */
+typedef struct {
+    S1CduLock    lock;
+    S1CduTracker tracker;
+    S1CduRawInfo raw;
+    S1CduFrame   fr;
+    S1CduPlan    plan;
+    S1PhotoPass  pass;
+} S1PhotoLane;
+
+static S1PhotoLane s_lane_main;
+static S1PhotoLane s_lane_tiny;
+
+#ifdef S1_HOST_TEST
+static int s_host_rec_active = 0;
+#endif
+
+static void photo_locks_acquire_all(void) {
+    cdu_lock_acquire(&s_lane_main.lock);
+    cdu_lock_acquire(&s_lane_tiny.lock);
+}
+
+static void photo_locks_release_all(void) {
+    cdu_lock_release(&s_lane_tiny.lock);
+    cdu_lock_release(&s_lane_main.lock);
+}
+
+/* Strictly exclude MovieSoft video cover / poster thumbnail encodes:
+ *   1. Verified 07_postboot3.bin @ 0x014FE50C (VclCduJpegControlEnc::... -> blx 0x005E00E0):
+ *      ONLY MovieSoft video codec caller in 07_postboot3.bin (0x013F0000..0x01890300).
+ *      Because s1_hook_inline patches 0x005E00E0 via B.W + LDR PC, caller LR is 100% preserved!
+ *   2. Belt-and-suspenders: never process any CDU encode while movie REC is active
+ *      (verified 3-word RTOS movie-recorder flags S1_RAM_REC_FLAG_A/B/STATE). */
+static int cdu_is_video_context(uint32_t caller_lr) {
+    uint32_t lr = caller_lr & ~1u;
+    if (lr >= S1_DOMAIN_PB3_BASE && lr < S1_PB3_CODE_END)
+        return 1;
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_A != 0u ||
+        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_B != 0u ||
+        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_STATE  != 0u)
+        return 1;
+#else
+    if (s_host_rec_active)
+        return 1;
+#endif
+    return 0;
+}
 
 static void recalc_counts_locked(void) {
     uint32_t act = 0u, dag = 0u, min_w = 0xFFFFu, min_h = 0xFFFFu, any_nv12 = 0u;
@@ -996,27 +1044,8 @@ static void recalc_counts_locked(void) {
     photo_dmb();
 }
 
-static void photo_dispatch_cdu(void *param) {
-    s_cdu_calls++;
-    if (!param || s_active_count == 0u)
-        return;
-
-    /* Lock-free fast-filter BEFORE s_cdu_lock:
-     * CH1 160x120 EXIF thumbnails & small/unsupported passes MUST return immediately
-     * without waiting behind CH0's 24MP Main JPEG bake (prevents .RW2 writer timeout
-     * / 0-byte .RW2 corruption during burst shooting!). */
-    {
-        const uint8_t *rp = (const uint8_t *)param;
-        uint32_t rw      = photo_rd_u32le(rp + 0x20u);
-        uint32_t rh      = photo_rd_u32le(rp + 0x24u);
-        uint32_t rpacked = photo_rd_u32le(rp + 0x3Cu);
-        uint32_t rfmt48  = photo_rd_u32le(rp + 0x48u);
-        if (rpacked != 0u || rw < s_eff_min_w || rh < s_eff_min_h ||
-            (rfmt48 == 0u && s_eff_any_nv12 == 0u))
-            return;
-    }
-
-    cdu_lock_acquire(&s_cdu_lock);
+static void photo_dispatch_lane(void *param, S1PhotoLane *lane, int tiny_lane) {
+    cdu_lock_acquire(&lane->lock);
 
     uint32_t eff_min_w = 0xFFFFu;
     uint32_t eff_min_h = 0xFFFFu;
@@ -1032,82 +1061,83 @@ static void photo_dispatch_cdu(void *param) {
         if (mh < eff_min_h) eff_min_h = mh;
         if ((sl->spec.flags & S1_PHOTO_FLAG_DECIMATED_NV16) != 0u) any_dec16 = 1;
         if ((sl->spec.flags & S1_PHOTO_FLAG_NV12) != 0u)           any_nv12  = 1;
-        if ((sl->spec.flags & S1_PHOTO_FLAG_HIGHRES_JPEG) != 0u)   any_hires = 1;
+        if (!tiny_lane && (sl->spec.flags & S1_PHOTO_FLAG_HIGHRES_JPEG) != 0u) any_hires = 1;
     }
     if (!any_active) {
-        cdu_lock_release(&s_cdu_lock);
+        cdu_lock_release(&lane->lock);
         return;
     }
 
-    cdu_decode_raw(param, &s_cdu_raw, any_hires);
-    if (!s_cdu_raw.is_nv16 && !any_nv12) {
-        cdu_lock_release(&s_cdu_lock);
+    cdu_decode_raw(param, &lane->raw, any_hires);
+    if (!lane->raw.is_nv16 && !any_nv12) {
+        cdu_lock_release(&lane->lock);
         return;
     }
-    int map_rc = cdu_validate_and_map(&s_cdu_raw, eff_min_w, eff_min_h, any_hires, &s_cdu_fr);
+    int map_rc = cdu_validate_and_map(&lane->raw, eff_min_w, eff_min_h, any_hires, &lane->fr);
     if (map_rc != 0) {
-        /* Never wipe LRU history on 160x120 EXIF thumbnails or non-still geometry! */
+        /* Never wipe LRU history on unsupported/non-still geometry! */
         if (map_rc == 4) {
-            s_err_addr++;
-            s_last_err_y_dma = s_cdu_raw.y_addr;
-            s_last_err_w     = (uint16_t)s_cdu_raw.w;
-            s_last_err_h     = (uint16_t)s_cdu_raw.h;
-        } else if (map_rc == 3 && s_cdu_raw.w >= eff_min_w) {
-            s_err_geom++;
-            s_last_err_y_dma = s_cdu_raw.y_addr;
-            s_last_err_w     = (uint16_t)s_cdu_raw.w;
-            s_last_err_h     = (uint16_t)s_cdu_raw.h;
+            (void)photo_atomic_fetch_add(&s_err_addr, 1u);
+            s_last_err_y_dma = lane->raw.y_addr;
+            s_last_err_w     = (uint16_t)lane->raw.w;
+            s_last_err_h     = (uint16_t)lane->raw.h;
+        } else if (map_rc == 3 && lane->raw.w >= eff_min_w) {
+            (void)photo_atomic_fetch_add(&s_err_geom, 1u);
+            s_last_err_y_dma = lane->raw.y_addr;
+            s_last_err_w     = (uint16_t)lane->raw.w;
+            s_last_err_h     = (uint16_t)lane->raw.h;
         }
-        cdu_lock_release(&s_cdu_lock);
+        cdu_lock_release(&lane->lock);
         return;
     }
 
     uint32_t gen = s_cfg_gen;
-    cdu_plan_pass(&s_cdu_tracker, &s_cdu_fr, gen, any_dec16, &s_cdu_plan);
-    if (s_cdu_plan.action == S1_CDU_ACT_SKIP_DUP ||
-        s_cdu_plan.action == S1_CDU_ACT_SKIP_EST ||
-        s_cdu_plan.slice_count == 0u) {
-        if (s_cdu_plan.action == S1_CDU_ACT_SKIP_DUP) s_skip_dup++;
-        else if (s_cdu_plan.action == S1_CDU_ACT_SKIP_EST) s_skip_est++;
-        cdu_lock_release(&s_cdu_lock);
+    cdu_plan_pass(&lane->tracker, &lane->fr, gen, any_dec16, &lane->plan);
+    if (lane->plan.action == S1_CDU_ACT_SKIP_DUP ||
+        lane->plan.action == S1_CDU_ACT_SKIP_EST ||
+        lane->plan.slice_count == 0u) {
+        if (lane->plan.action == S1_CDU_ACT_SKIP_DUP) (void)photo_atomic_fetch_add(&s_skip_dup, 1u);
+        else if (lane->plan.action == S1_CDU_ACT_SKIP_EST) (void)photo_atomic_fetch_add(&s_skip_est, 1u);
+        cdu_lock_release(&lane->lock);
         return;
     }
 
-    s_pass.w               = s_cdu_fr.raw.w;
-    s_pass.h               = s_cdu_fr.raw.h;
-    s_pass.bake_h          = s_cdu_fr.bake_h;
-    s_pass.phys_h          = s_cdu_plan.phys_h;
-    s_pass.row_span        = s_cdu_fr.row_span;
-    s_pass.y_va            = s_cdu_fr.y_va;
-    s_pass.c_va            = s_cdu_fr.c_va;
-    s_pass.y_stride        = s_cdu_fr.raw.y_stride;
-    s_pass.c_stride        = s_cdu_fr.raw.c_stride;
-    s_pass.y_cached        = s_cdu_fr.y_cached;
-    s_pass.c_cached        = s_cdu_fr.c_cached;
-    s_pass.is_nv16         = s_cdu_fr.raw.is_nv16;
-    s_pass.is_est          = s_cdu_fr.raw.is_est;
-    s_pass.decimated       = s_cdu_fr.raw.decimated;
-    s_pass.ch              = (uint8_t)s_cdu_fr.raw.ch;
-    s_pass.est_k           = s_cdu_plan.est_k;
-    s_pass.skip_step       = s_cdu_plan.skip_step;
+    S1PhotoPass *ps = &lane->pass;
+    ps->w               = lane->fr.raw.w;
+    ps->h               = lane->fr.raw.h;
+    ps->bake_h          = lane->fr.bake_h;
+    ps->phys_h          = lane->plan.phys_h;
+    ps->row_span        = lane->fr.row_span;
+    ps->y_va            = lane->fr.y_va;
+    ps->c_va            = lane->fr.c_va;
+    ps->y_stride        = lane->fr.raw.y_stride;
+    ps->c_stride        = lane->fr.raw.c_stride;
+    ps->y_cached        = lane->fr.y_cached;
+    ps->c_cached        = lane->fr.c_cached;
+    ps->is_nv16         = lane->fr.raw.is_nv16;
+    ps->is_est          = lane->fr.raw.is_est;
+    ps->decimated       = lane->fr.raw.decimated;
+    ps->ch              = (uint8_t)lane->fr.raw.ch;
+    ps->est_k           = lane->plan.est_k;
+    ps->skip_step       = lane->plan.skip_step;
 #ifdef S1_HOST_TEST
-    s_pass.photo_style_raw = 0u;
+    ps->photo_style_raw = 0u;
 #else
-    s_pass.photo_style_raw = *(const volatile uint8_t *)(uintptr_t)S1_RAM_PHOTO_STYLE;
+    ps->photo_style_raw = *(const volatile uint8_t *)(uintptr_t)S1_RAM_PHOTO_STYLE;
 #endif
-    s_pass.modified        = 0u;
-    s_pass.touched_partial = 0u;
-    s_pass.slice_count     = s_cdu_plan.slice_count;
-    for (uint32_t i = 0u; i < s_cdu_plan.slice_count; ++i) {
-        s_pass.slices[i].y_va      = s_cdu_plan.slices[i].y_va;
-        s_pass.slices[i].c_va      = s_cdu_plan.slices[i].c_va;
-        s_pass.slices[i].h         = s_cdu_plan.slices[i].h;
-        s_pass.slices[i].ys        = s_cdu_plan.slices[i].ys;
-        s_pass.slices[i].cs        = s_cdu_plan.slices[i].cs;
-        s_pass.slices[i].dith_mul  = s_cdu_plan.slices[i].dith_mul;
-        s_pass.slices[i].dith_add  = s_cdu_plan.slices[i].dith_add;
-        s_pass.slices[i].phys_row0 = s_cdu_plan.slices[i].phys_row0;
-        s_pass.slices[i].phys_step = s_cdu_plan.slices[i].phys_step;
+    ps->modified        = 0u;
+    ps->touched_partial = 0u;
+    ps->slice_count     = lane->plan.slice_count;
+    for (uint32_t i = 0u; i < lane->plan.slice_count; ++i) {
+        ps->slices[i].y_va      = lane->plan.slices[i].y_va;
+        ps->slices[i].c_va      = lane->plan.slices[i].c_va;
+        ps->slices[i].h         = lane->plan.slices[i].h;
+        ps->slices[i].ys        = lane->plan.slices[i].ys;
+        ps->slices[i].cs        = lane->plan.slices[i].cs;
+        ps->slices[i].dith_mul  = lane->plan.slices[i].dith_mul;
+        ps->slices[i].dith_add  = lane->plan.slices[i].dith_add;
+        ps->slices[i].phys_row0 = lane->plan.slices[i].phys_row0;
+        ps->slices[i].phys_step = lane->plan.slices[i].phys_step;
     }
 
     int any_mod = 0;
@@ -1117,35 +1147,64 @@ static void photo_dispatch_cdu(void *param) {
         if (!sl->used || !sl->active || !sl->spec.process) continue;
         uint32_t mw = sl->spec.min_w ? (uint32_t)sl->spec.min_w : 1024u;
         uint32_t mh = sl->spec.min_h ? (uint32_t)sl->spec.min_h : 512u;
-        if (s_pass.w < mw || s_pass.bake_h < mh) continue;
-        if (!s_pass.is_nv16 && (sl->spec.flags & S1_PHOTO_FLAG_NV12) == 0u) continue;
-        if (s_pass.decimated && (sl->spec.flags & S1_PHOTO_FLAG_DECIMATED_NV16) == 0u) continue;
-        if (s_cdu_fr.raw.hires_step != 0u && (sl->spec.flags & S1_PHOTO_FLAG_HIGHRES_JPEG) == 0u) continue;
+        if (ps->w < mw || ps->bake_h < mh) continue;
+        if (!ps->is_nv16 && (sl->spec.flags & S1_PHOTO_FLAG_NV12) == 0u) continue;
+        if (ps->decimated && (sl->spec.flags & S1_PHOTO_FLAG_DECIMATED_NV16) == 0u) continue;
+        if (lane->fr.raw.hires_step != 0u && (sl->spec.flags & S1_PHOTO_FLAG_HIGHRES_JPEG) == 0u) continue;
 
-        s_pass.modified        = 0u;
-        s_pass.touched_partial = 0u;
-        sl->spec.process(sl->spec.ctx, &s_pass);
-        if (s_pass.modified) {
+        ps->modified        = 0u;
+        ps->touched_partial = 0u;
+        sl->spec.process(sl->spec.ctx, ps);
+        if (ps->modified) {
             any_mod = 1;
-            if (!s_pass.touched_partial) any_full_row0 = 1;
+            if (!ps->touched_partial) any_full_row0 = 1;
         }
     }
 
     if (any_mod) {
         photo_dsb();
-        int need_inv = (!any_full_row0 || s_cdu_plan.skip_step > 1u) ? 1 : 0;
-        uint32_t post_fp = get_row0_fp(&s_cdu_fr, need_inv);
-        cdu_commit_pass(&s_cdu_tracker, &s_cdu_fr, &s_cdu_plan, gen, post_fp);
-        s_bakes_run++;
+        int need_inv = (!any_full_row0 || lane->plan.skip_step > 1u) ? 1 : 0;
+        uint32_t post_fp = get_row0_fp(&lane->fr, need_inv);
+        cdu_commit_pass(&lane->tracker, &lane->fr, &lane->plan, gen, post_fp);
+        (void)photo_atomic_fetch_add(&s_bakes_run, 1u);
     }
 
-    cdu_lock_release(&s_cdu_lock);
+    cdu_lock_release(&lane->lock);
+}
+
+static void photo_dispatch_cdu_ex(void *param, uint32_t caller_lr) {
+    (void)photo_atomic_fetch_add(&s_cdu_calls, 1u);
+    if (!param || s_active_count == 0u || cdu_is_video_context(caller_lr))
+        return;
+
+    /* Lock-free fast-filter & lane routing BEFORE acquiring any lock:
+     *   - Small Still EXIF/Grid thumbnails (< 1024x1024, e.g. 160x120 / 320x212 / 800x600)
+     *     route to independent s_lane_tiny so CH1 NEVER stalls behind CH0's 24MP bake
+     *     (prevents .RW2 writer timeout / 0-byte .RW2 corruption during burst shooting!).
+     *   - Large Still frames (>= 1024x512, Main / High-Res / MPF / RW2 Screen-nail)
+     *     route to s_lane_main (unchanged!). */
+    const uint8_t *rp = (const uint8_t *)param;
+    uint32_t rw      = photo_rd_u32le(rp + 0x20u);
+    uint32_t rh      = photo_rd_u32le(rp + 0x24u);
+    uint32_t rpacked = photo_rd_u32le(rp + 0x3Cu);
+    uint32_t rfmt48  = photo_rd_u32le(rp + 0x48u);
+    if (rpacked != 0u || rw < s_eff_min_w || rh < s_eff_min_h ||
+        (rfmt48 == 0u && s_eff_any_nv12 == 0u))
+        return;
+
+    if (rw < S1_CDU_LARGE_MIN_W && rh < S1_CDU_LARGE_MIN_W) {
+        photo_dispatch_lane(param, &s_lane_tiny, 1);
+    } else if (rw >= S1_CDU_LARGE_MIN_W && rh >= S1_CDU_LARGE_MIN_H) {
+        photo_dispatch_lane(param, &s_lane_main, 0);
+    }
 }
 
 #ifndef S1_HOST_TEST
 static uint32_t hook_cdu_jpeg_enc(void *param) {
-    if (s_active_count != 0u)
-        photo_dispatch_cdu(param);
+    if (s_active_count != 0u) {
+        uint32_t caller_lr = (uint32_t)(uintptr_t)__builtin_return_address(0);
+        photo_dispatch_cdu_ex(param, caller_lr);
+    }
     return s_next_cdu ? s_next_cdu(param) : 0x12Fu;
 }
 
@@ -1214,11 +1273,16 @@ int s1_photo_init(void) {
         s_slots[i].active = 0u;
         s_slots[i].owner_slot = -1;
     }
-    for (uint32_t i = 0u; i < S1_CDU_PREV_SLOTS; ++i)
-        s_cdu_tracker.slots[i].y_va = 0u;
-    s_cdu_tracker.seq = 0u;
-    s_cdu_lock.next = 0u;
-    s_cdu_lock.now  = 0u;
+    for (uint32_t i = 0u; i < S1_CDU_PREV_SLOTS; ++i) {
+        s_lane_main.tracker.slots[i].y_va = 0u;
+        s_lane_tiny.tracker.slots[i].y_va = 0u;
+    }
+    s_lane_main.tracker.seq = 0u;
+    s_lane_tiny.tracker.seq = 0u;
+    s_lane_main.lock.next   = 0u;
+    s_lane_main.lock.now    = 0u;
+    s_lane_tiny.lock.next   = 0u;
+    s_lane_tiny.lock.now    = 0u;
     s_active_count  = 0u;
     s_dag_refcount  = 0u;
     s_eff_min_w     = 1024u;
@@ -1245,7 +1309,7 @@ void s1_photo_set_loading_owner(int32_t owner_slot) {
 }
 
 void s1_photo_remove_owner(int32_t owner_slot) {
-    cdu_lock_acquire(&s_cdu_lock);
+    photo_locks_acquire_all();
     for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
         if (s_slots[i].used && s_slots[i].owner_slot == (int8_t)owner_slot) {
             s_slots[i].used = 0u;
@@ -1254,7 +1318,7 @@ void s1_photo_remove_owner(int32_t owner_slot) {
         }
     }
     recalc_counts_locked();
-    cdu_lock_release(&s_cdu_lock);
+    photo_locks_release_all();
 }
 
 S1PhotoHandle s1_photo_register(const S1PhotoEffectSpec *spec) {
@@ -1263,7 +1327,7 @@ S1PhotoHandle s1_photo_register(const S1PhotoEffectSpec *spec) {
     if (photo_ensure_hooks_installed() != 0)
         return S1_PHOTO_INVALID_HANDLE;
 
-    cdu_lock_acquire(&s_cdu_lock);
+    photo_locks_acquire_all();
     S1PhotoHandle h = S1_PHOTO_INVALID_HANDLE;
     for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i) {
         if (!s_slots[i].used) {
@@ -1281,45 +1345,45 @@ S1PhotoHandle s1_photo_register(const S1PhotoEffectSpec *spec) {
         }
     }
     recalc_counts_locked();
-    cdu_lock_release(&s_cdu_lock);
+    photo_locks_release_all();
     return h;
 }
 
 int s1_photo_unregister(S1PhotoHandle h) {
     if (h < 0 || (uint32_t)h >= S1_PHOTO_MAX_EFFECTS)
         return -1;
-    cdu_lock_acquire(&s_cdu_lock);
+    photo_locks_acquire_all();
     s_slots[h].used = 0u;
     s_slots[h].active = 0u;
     s_slots[h].owner_slot = -1;
     recalc_counts_locked();
-    cdu_lock_release(&s_cdu_lock);
+    photo_locks_release_all();
     return 0;
 }
 
 int s1_photo_set_active(S1PhotoHandle h, int active) {
     if (h < 0 || (uint32_t)h >= S1_PHOTO_MAX_EFFECTS)
         return -1;
-    cdu_lock_acquire(&s_cdu_lock);
+    photo_locks_acquire_all();
     if (!s_slots[h].used) {
-        cdu_lock_release(&s_cdu_lock);
+        photo_locks_release_all();
         return -1;
     }
     s_slots[h].active = active ? 1u : 0u;
     recalc_counts_locked();
-    cdu_lock_release(&s_cdu_lock);
+    photo_locks_release_all();
     return 0;
 }
 
 void s1_photo_shutdown(void) {
-    cdu_lock_acquire(&s_cdu_lock);
+    photo_locks_acquire_all();
     for (uint32_t i = 0u; i < S1_PHOTO_MAX_EFFECTS; ++i)
         s_slots[i].active = 0u;
     s_active_count    = 0u;
     s_dag_refcount    = 0u;
     s_hooks_installed = 0u;
     photo_dmb();
-    cdu_lock_release(&s_cdu_lock);
+    photo_locks_release_all();
 }
 
 void s1_photo_bump_cfg_gen(void) {
@@ -1347,8 +1411,9 @@ void s1_photo_get_stats(S1PhotoStats *out) {
 #ifdef S1_HOST_TEST
 void s1_photo_test_reset(void) {
     (void)s1_photo_init();
-    s_host_fp_cb  = 0;
-    s_host_fp_ctx = 0;
+    s_host_fp_cb      = 0;
+    s_host_fp_ctx     = 0;
+    s_host_rec_active = 0;
 }
 
 void s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx) {
@@ -1356,8 +1421,21 @@ void s1_photo_test_set_fp_cb(s1_photo_host_fp_fn cb, void *ctx) {
     s_host_fp_ctx = ctx;
 }
 
+void s1_photo_test_set_rec_active(int active) {
+    s_host_rec_active = active ? 1 : 0;
+}
+
+void s1_photo_test_lock_main_lane(int lock) {
+    if (lock) cdu_lock_acquire(&s_lane_main.lock);
+    else      cdu_lock_release(&s_lane_main.lock);
+}
+
+void s1_photo_test_dispatch_cdu_lr(void *param, uint32_t caller_lr) {
+    photo_dispatch_cdu_ex(param, caller_lr);
+}
+
 void s1_photo_test_dispatch_cdu(void *param) {
-    photo_dispatch_cdu(param);
+    photo_dispatch_cdu_ex(param, 0x0059D803u); /* Simulated 03_program.bin Still caller */
 }
 
 uint32_t s1_photo_test_dag_add_edges(uint32_t *dep_arr, const uint8_t *kind_arr,

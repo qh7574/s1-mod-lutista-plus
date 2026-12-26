@@ -62,6 +62,7 @@ typedef struct S1LutHeapMem {
     uint32_t          comp_ycbcr17[S1L_YCBCR17_NODES]; /* Simultaneous 17^3 sub-grid for 17^3 Fast & preview fast path */
     uint8_t           y17_hot[S1L_YCBCR17_NODES]       __attribute__((aligned(64)));
     S1BakeBounce      bounce[3]                        __attribute__((aligned(64))); /* 3x3 KiB Cached L1 burst tiles */
+    S1BakeBounce      bounce_tiny                      __attribute__((aligned(64))); /* 1x3 KiB dedicated CH1 tiny-thumb tile */
     uint32_t          smp_stk[2][2048]                 __attribute__((aligned(64))); /* 2x8 KiB shared SMP & Batch stacks */
     S1LutCatalogEntry catalog[LUT_MAX_CATALOG];
 } S1LutHeapMem;
@@ -91,8 +92,14 @@ static char            s_batch_msg[96];
 static S1LvAvioState   s_lv;
 static s1_lv_style_fn  s_next_style_gate = 0;
 static s1_lv_apply_fn  s_next_lv_apply   = 0;
+static s1_lv_hw_push_fn s_next_hw_lut    = 0;
+static s1_pb_enter_fn  s_next_pb_enter   = 0;
 static S1HookId        s_hid_style_gate  = S1_HOOK_INVALID_ID;
 static S1HookId        s_hid_lv_apply    = S1_HOOK_INVALID_ID;
+static S1HookId        s_hid_hw_lut      = S1_HOOK_INVALID_ID;
+static S1HookId        s_hid_pb_enter    = S1_HOOK_INVALID_ID;
+static volatile uint32_t s_pb_cdu_skips  = 0u;
+static volatile uint8_t  s_pb_entering   = 0u;
 
 typedef void (*s1_ui_hb_fn)(void);
 static s1_ui_hb_fn     s_next_ui_hb      = 0;
@@ -600,6 +607,14 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     (void)ctx;
     if (!pass || !s_enabled || !s_comp_ready || !s_mem)
         return;
+#ifndef S1_HOST_TEST
+    /* Never bake any CDU pass while in Playback mode (disp_mode == 2, sole write @ 0x4A4C18
+     * from 0x4BC3AA; restored to 1 @ 0x4BC2F0 on exit) or during 0x4BC3A4->0x4BC3AA entry! */
+    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE == 2u || s_pb_entering != 0u) {
+        s_pb_cdu_skips++;
+        return;
+    }
+#endif
     uint8_t dmode = S1_LUT_DITHER_OFF;
     if (s_dither) {
         /* Auto-select STRONG 5:6:5 Bayer on DC-S1 V-Log (0x0A / 0x24) */
@@ -608,12 +623,22 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     }
     uint8_t         bake_grid = (uint8_t)s_comp_grid;
     const uint32_t *bake_lut  = s_mem->comp_ycbcr;
-    /* Scheme 3: Even in 33^3 Fine mode, bake RW2 (1920x1280) & MPF (1620x1080) preview
-     * passes (w < 2560) using the L1-hot 17^3 sub-grid (0 perceptible loss, faster write-out!). */
+    /* Scheme 3: Even in 33^3 Fine mode, bake RW2 (1920x1280), MPF (1620x1080) & EXIF/grid
+     * thumbnail passes (w < 2560) using the L1-hot 17^3 sub-grid (0 perceptible loss, faster write-out!). */
     if (bake_grid == 33u && pass->w < 2560u) {
         bake_grid = 17u;
         bake_lut  = s_mem->comp_ycbcr17;
     }
+
+    /* Dedicated single-core fast lane for small EXIF / Playback-Grid thumbnails (< 1024x1024,
+     * e.g. 160x120 / 320x212 / 800x600): runs on CH1's core with dedicated bounce_tiny so it
+     * NEVER touches s_smp, s_lut_bake_job, CH0's bounce[0..2], or shared timing stats! */
+    if (pass->w < 1024u && pass->bake_h < 1024u) {
+        s1_lut_bake_pass_single(pass, bake_grid, s_comp_is_mono,
+                                dmode, s_mem->y17_hot, bake_lut, &s_mem->bounce_tiny);
+        return;
+    }
+
     uint32_t t0 = lut_bake_now_ms();
     s1_lut_bake_pass(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
                      dmode, s_mem->y17_hot, bake_lut, s_mem->bounce);
@@ -785,10 +810,17 @@ static void lut_flush_deferred(void) {
 
 static void lut_heartbeat_tick(void) {
     if (s_batch_busy) return;
+    if (s1_lv_is_playback(&s_lv)) {
+        s_pb_entering = 0u;
+    } else if (s_pb_entering > 0u) {
+        s_pb_entering--;
+    }
     if (s_deferred_uitsk_sync) {
         s_deferred_uitsk_sync = 0u;
         lut_apply_style_linkage();
-        s1_lv_avio_sync(&s_lv, lv_want_enable());
+        s1_lv_avio_sync(&s_lv, (s_pb_entering == 0u) ? lv_want_enable() : 0);
+    } else if (s_pb_entering == 0u) {
+        s1_lv_avio_tick(&s_lv, lv_want_enable());
     }
     if (s_defer_apply) {
         s_defer_hb_ticks++;
@@ -816,6 +848,16 @@ static int hook_lv_style_gate(uint32_t style) {
 
 static void hook_lv_lut_apply(uint32_t slot, uint32_t lcd_en, uint32_t hdmi_en) {
     s1_lv_avio_on_apply(&s_lv, slot, lcd_en, hdmi_en, lv_want_enable(), s_next_lv_apply);
+}
+
+static uint32_t hook_avio_hw_lut(uint32_t output, uint32_t layer, const void *cfg68) {
+    return s1_lv_avio_on_hw_push(&s_lv, output, layer, cfg68, lv_want_enable(), s_next_hw_lut);
+}
+
+static void hook_pb_enter(uint32_t arg) {
+    s_pb_entering = 16u; /* ~200ms safety latch across 0x4BC3A4 -> 0x4BC3AA set_disp_mode(2) */
+    s1_lv_avio_on_pb_enter(&s_lv, lv_want_enable());
+    if (s_next_pb_enter) s_next_pb_enter(arg);
 }
 
 /* --- KV Persistence (A/B Ping-Pong) --- */
@@ -1294,9 +1336,14 @@ static void lut_prepare_active_from_worker(void) {
 
     s_beef_idx = next_idx;
     s1_lv_avio_set_buf(&s_lv, next_beef);
-    s1_lv_bind_slot1(&s_lv);
+    if (!s1_lv_is_playback(&s_lv)) {
+        s1_lv_bind_slot1(&s_lv);
+        s_lv.applied = 1u;
+    } else {
+        s1_lv_restore_slot1(&s_lv);
+        s_lv.applied = 0u;
+    }
     s_lv.pending_disable = 0u;
-    s_lv.applied         = 1u;
     s_lv.pending_dirty   = 1u;
     s1_lv_mark_force_dirty(&s_lv);
     s_comp_ready = 1u;
@@ -1586,6 +1633,10 @@ static void fmt_lut_status(char *buf, uint32_t cap) {
         if (s_comp_is_mono) p = append_str(buf, p, cap, "M");
         p = append_str(buf, p, cap, " SH:");
         p = append_u32(buf, p, cap, s_baked_shots);
+        if (s_pb_cdu_skips > 0u) {
+            p = append_str(buf, p, cap, " PB:");
+            p = append_u32(buf, p, cap, s_pb_cdu_skips);
+        }
         if (s_api && s_api->photo_get_stats) {
             S1PhotoStats pst;
             s_api->photo_get_stats(&pst);
@@ -1923,6 +1974,10 @@ int plugin_init(const S1SdkApi *api) {
                            &s_hid_style_gate, (void **)&s_next_style_gate);
         (void)api->hook_bl(S1_SITE_LV_LUT_APPLY, (void *)hook_lv_lut_apply,
                            &s_hid_lv_apply, (void **)&s_next_lv_apply);
+        (void)api->hook_bl(S1_SITE_AVIO_HW_LUT_PUSH, (void *)hook_avio_hw_lut,
+                           &s_hid_hw_lut, (void **)&s_next_hw_lut);
+        (void)api->hook_bl(S1_SITE_PLAYBACK_ENTER, (void *)hook_pb_enter,
+                           &s_hid_pb_enter, (void **)&s_next_pb_enter);
     }
     if (api->abi_minor >= 3u && api->sched_add_timer) {
         s_sched_hb_id = api->sched_add_timer(0u, lut_sched_hb_cb, 0);
@@ -1962,8 +2017,8 @@ int plugin_init(const S1SdkApi *api) {
         S1PhotoEffectSpec pspec;
         pspec.plugin_fourcc = 0x4C555450u; /* "LUTP" */
         pspec.flags         = S1_PHOTO_FLAG_DECIMATED_NV16 | S1_PHOTO_FLAG_NV12 | S1_PHOTO_FLAG_HIGHRES_JPEG;
-        pspec.min_w         = 1024u;
-        pspec.min_h         = 512u;
+        pspec.min_w         = 64u;
+        pspec.min_h         = 48u;
         pspec.ctx           = 0;
         pspec.process       = lut_on_photo_pass;
         s_photo_h = api->photo_register(&pspec);
