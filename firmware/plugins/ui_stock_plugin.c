@@ -71,18 +71,60 @@ static uint8_t ui_module(uint8_t tab) {
     return UI_GENERIC;
 }
 
-/* Group by source index, never by localized labels or filtered positions. */
-static uint8_t source_group(uint8_t mod, unsigned i, unsigned count) {
+/* Compact legacy descriptors started with the curtain picker. Keep their
+ * original source layout; main_count includes hidden rows. */
+static int legacy_tools(const S1UiPluginDesc *d) {
+    unsigned n = d->main_count;
+    return (n == 4 || n == 6 || n == 8 || n == 9 || n == 10) &&
+           d->main_items[0].type == S1_UI_PICKER && d->main_items[0].persist_id == 1;
+}
+
+/* EI and Guides put their persisted switches (11 and 6) first inside
+ * the page. Use raw descriptors, not labels or visible row numbers. */
+static uint16_t tools_source_id(const S1UiItem *it) {
+    if (it->flags & S1_UI_FLAG_PERSIST) return it->persist_id;
+    if (it->type == S1_UI_SUBPAGE && it->u.subpage.page) {
+        const S1UiPage *p = it->u.subpage.page;
+        if (!p->items) return 0;
+        for (unsigned j = 0; j < p->count; ++j)
+            if ((p->items[j].flags & S1_UI_FLAG_PERSIST) && p->items[j].persist_id)
+                return p->items[j].persist_id;
+    }
+    return 0;
+}
+
+/* The first saved control can be trim (30), the former shortcut
+ * (27) or the original quick-float toggle (26). Keep all in Exposure. */
+static int is_ambient_setting(unsigned id) { return id == 26 || id == 27 || id == 30; }
+
+static uint8_t tools_group(const S1UiPluginDesc *d, unsigned i) {
+    if (legacy_tools(d))
+        return i < 2 ? CURTAIN : i < 4 ? FOCUS : i < 6 ? GUIDES :
+               i < 8 || d->main_count != 10 ? MONITOR : FALSE_COLOR;
+
+    const S1UiItem *it = &d->main_items[i];
+    const S1UiItem *prev = i ? it - 1 : 0;
+    unsigned id = tools_source_id(it);
+    /* Only a page with no key of its own or in its children can be the
+     * optional Flash row. Never absorb Guides if the slot is omitted. */
+    if (!id && prev && it->type == S1_UI_SUBPAGE && prev->type == S1_UI_SUBPAGE &&
+        is_ambient_setting(tools_source_id(prev))) return MONITOR;
+    if (id == 28 && it->type == S1_UI_PICKER) return QUICK;
+    if (id == 1 || (prev && it->type == S1_UI_INFO && prev->persist_id == 1)) return CURTAIN;
+    if ((id >= 2 && id <= 5) || (id >= 40 && id <= 43) || (id >= 50 && id <= 57)) return FOCUS;
+    if ((id >= 6 && id <= 10) || (id >= 20 && id <= 25)) return GUIDES;
+    if ((id >= 11 && id <= 18) || is_ambient_setting(id)) return MONITOR;
+    return GENERAL;
+}
+
+static uint8_t source_group(uint8_t mod, unsigned i, const S1UiPluginDesc *d) {
     static const uint8_t lut[] = {BASIC,   BASIC,   FREE,    FREE,   FREE,   FREE,   FREE,
                                   PRESETS, PRESETS, PRESETS, PRESETS, FILM,   FILM,   OUTPUT,
                                   OUTPUT,  OUTPUT,  OUTPUT,  OUTPUT,  CATALOG, CATALOG, CATALOG};
+    unsigned count = d->main_count;
     if (mod == UI_LUT && count == sizeof(lut)) return lut[i];
     if (mod == UI_UNLOCK && count == 8) return i < 2 || i == 7 ? VIDEO : CARDS;
-    if (mod == UI_TOOLS && count == 10)
-        return i < 2 ? CURTAIN : i < 4 ? FOCUS : i < 6 ? GUIDES : i < 8 ? MONITOR : FALSE_COLOR;
-    if (mod == UI_TOOLS && (count == 8 || count == 9)) return i < 2 ? CURTAIN : i < 4 ? FOCUS : i < 6 ? GUIDES : MONITOR;
-    if (mod == UI_TOOLS && count == 6) return i < 2 ? CURTAIN : i < 4 ? FOCUS : GUIDES;
-    if (mod == UI_TOOLS && count == 4) return i < 2 ? CURTAIN : FOCUS;
+    if (mod == UI_TOOLS) return tools_group(d, i);
     if (mod == UI_BACKUP && count == 3) return EXPORT;
     if (mod == UI_CORE) return i < 2 ? CONFIG : SYSTEM;
     return GENERAL;
@@ -104,8 +146,12 @@ static void ui_project(UiMenu *m) {
     m->parent = 0;
     for (unsigned i = 0; i < n; ++i)
         if (!(d->main_items[i].flags & S1_UI_FLAG_HIDDEN))
-            available |= 1u << source_group(mod, i, n);
-    for (unsigned g = GENERAL; g <= QUICK && m->group_count < UI_GROUPS; ++g) {
+            available |= 1u << source_group(mod, i, d);
+    static const uint8_t tools_order[] = {MONITOR, GUIDES, FOCUS, CURTAIN, GENERAL, QUICK};
+    int ordered = mod == UI_TOOLS && !legacy_tools(d);
+    unsigned group_limit = ordered ? sizeof(tools_order) : QUICK + 1;
+    for (unsigned j = 0; j < group_limit && m->group_count < UI_GROUPS; ++j) {
+        unsigned g = ordered ? tools_order[j] : j;
         if (!(available & (1u << g))) continue;
         if (s_group[tab] == g) m->group = m->group_count;
         m->groups[m->group_count++] = g;
@@ -123,7 +169,7 @@ static void ui_project(UiMenu *m) {
         if (it == selected) found = 1;
         if (!host->state->nav_depth) {
             while (src < n && &d->main_items[src] != it) ++src;
-            if ((src < n ? source_group(mod, src, n) : QUICK) != m->groups[m->group]) continue;
+            if ((src < n ? source_group(mod, src, d) : QUICK) != m->groups[m->group]) continue;
         }
         if (it == selected || (!selected && flat == cur)) m->row = m->count;
         m->flat[m->count] = flat;
@@ -449,7 +495,7 @@ static void stock_mode(uint8_t mode) {
             const S1UiPluginDesc *d = host->module(tab, 0);
             unsigned i = 0;
             while (i < d->main_count && root != &d->main_items[i]) ++i;
-            s_group[tab] = i < d->main_count ? source_group(ui_module(tab), i, d->main_count) : QUICK;
+            s_group[tab] = i < d->main_count ? source_group(ui_module(tab), i, d) : QUICK;
         }
         s_focus = tab_focus ? UI_MODULE : (depth || s_focus == UI_MODULE ? UI_ITEM : s_focus);
         s_picker_count = host->count(host->picker(0));

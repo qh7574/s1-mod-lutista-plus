@@ -6,6 +6,7 @@
 
 #include "s1_sdk_abi.h"
 #include "s1_ui_skin_abi.h"
+#include "s1_ui_skin.h"
 #include "s1_guides.h"
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
@@ -184,11 +185,11 @@ static void reset_hw(void) {
 
 static S1UiSkinSdk g_tools_skin_sdk;
 
-static void boot_tools(S1SdkApi *api) {
+static void boot_tools_sdk(S1SdkApi *api, uint32_t sdk_size, int pose_api) {
     memset(api, 0, sizeof(*api));
     api->abi_major          = 2u;
     api->abi_minor          = 5u;
-    api->struct_size        = (uint32_t)sizeof(S1UiSkinSdk);
+    api->struct_size        = sdk_size;
     api->hook_bl            = mock_hook_bl;
     api->hook_remove        = mock_hook_remove;
     api->ui_register_plugin = s1_ui_register_plugin;
@@ -215,6 +216,8 @@ static void boot_tools(S1SdkApi *api) {
     g_tools_skin_sdk.avio_unregister      = s1_avio_unregister;
     g_tools_skin_sdk.avio_set_layer       = s1_avio_set_layer;
     g_tools_skin_sdk.avio_get_lower_table = s1_avio_get_lower_table;
+    g_tools_skin_sdk.ui_set_lv_pose       = pose_api ? s1_ui_set_lv_pose : 0;
+    g_tools_skin_sdk.ui_set_lv_pose_v2    = pose_api == 2 ? s1_ui_set_lv_pose_v2 : 0;
 
     (void)s1_sched_init();
     s1_avio_host_set_hw(1u, 0u);
@@ -228,6 +231,127 @@ static void boot_tools(S1SdkApi *api) {
     s1_avio_set_loading_owner(2);
     assert(plugin_init(&g_tools_skin_sdk.base) == 0);
     s1_avio_set_loading_owner(-1);
+}
+
+static void boot_tools(S1SdkApi *api) {
+    boot_tools_sdk(api, sizeof(S1UiSkinSdk), 0);
+}
+
+static void test_pose_kv_and_sdk_fallback(void) {
+    g_kv_a_len = g_kv_b_len = 0u;
+    reset_hw();
+    S1SdkApi api;
+    boot_tools_sdk(&api, sizeof(S1UiSkinSdk), 2);
+    const S1UiSkinHost *host = ui_skin_host();
+    const S1UiItem *items[32];
+    s1_ui_open_menu();
+    unsigned n = host->items(items, 32u);
+    const S1UiItem *entry = 0, *quick = 0;
+    for (unsigned i = 0; i < n; ++i) {
+        if (items[i]->type == S1_UI_SUBPAGE && items[i]->u.subpage.page == &s_pose_page) entry = items[i];
+        if (strcmp(items[i]->label, "快速浮窗呼出开关|Live View Quick Float") == 0) quick = items[i];
+    }
+    assert(n == 10u && entry && quick && items[3] == entry);
+    host->trigger(quick);
+    host->trigger(entry);
+    n = host->items(items, 32u);
+    assert(n == 9u && strcmp(items[1]->label, "自定义模板|Custom Templates") == 0);
+    static const struct { unsigned i, id; int32_t value; } saved[] = {
+        {8, 20, 1}, {2, 21, 1}, {3, 22, 2}, {4, 23, -35}, {5, 24, 50}, {6, 25, 68},
+    };
+    assert(!items[0]->persist_id && !s_pose_card_items[2].persist_id);
+    for (unsigned i = 0; i < sizeof(saved)/sizeof(saved[0]); ++i) {
+        const S1UiItem *it = items[saved[i].i];
+        assert((it->flags & S1_UI_FLAG_PERSIST) && it->persist_id == saved[i].id);
+        if (it->type == S1_UI_TOGGLE) host->trigger(it);
+        else if (it->type == S1_UI_ENUM) host->commit(it, saved[i].value);
+        else {
+            assert(it->type == S1_UI_INT);
+            int dir = saved[i].value < *it->u.num.val ? -1 : 1;
+            while (*it->u.num.val != saved[i].value) host->adjust(it, dir, 0);
+        }
+    }
+    assert(!s1_ui_lv_pose_revision());
+    host->commit(items[0], 1);
+    s1_ui_close();
+    uint32_t route[22] = {0};
+    s1_key_process_packet(route, 10u, S1_KEY_SCOPE_LIVEVIEW);
+    S1LvPoseSnapshot active;
+    assert(s1_ui_read_lv_pose(&active, s1_ui_lv_pose_revision()) && active.pose.count &&
+           active.v2 && active.detail_at == POSE_STAND_DETAIL_AT &&
+           active.pose.mirror == 1u && active.pose.quarter_turn == 1 && active.pose.scale == 68u &&
+           active.pose.x == -35 && active.pose.y == 50);
+    s1_key_process_packet(route, 11u, S1_KEY_SCOPE_PLAYBACK);
+    assert(!s1_ui_lv_pose_revision());
+    s1_key_process_packet(route, 12u, S1_KEY_SCOPE_LIVEVIEW);
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    assert(!s1_ui_lv_pose_revision());
+
+    /* Legacy size with a nonnull function beyond its reported tail, then a
+     * full-size SDK without the callback. Neither exposes nor changes pose KV. */
+    for (unsigned i = 0; i < 2u; ++i) {
+        boot_tools_sdk(&api, i ? sizeof(S1UiSkinSdk) : offsetof(S1UiSkinSdk, ui_set_lv_pose), i == 0u);
+        assert(!s_pose_ready && !s_pose_page.count);
+        s1_ui_open_menu();
+        n = host->items(items, 32u);
+        for (unsigned j = 0; j < n; ++j) assert(items[j] != entry);
+        assert(s_pose_x == 0 && s_pose_y == 0 && s_pose_size == 84 && !s_pose_float);
+        s1_ui_close();
+        uint32_t pkt[22] = {0x02000000u, 0x02000000u};
+        s1_key_process_packet(pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+        memset(pkt, 0, sizeof(pkt)); pkt[0] = 0x02000000u;
+        s1_key_process_packet(pkt, 145u, S1_KEY_SCOPE_LIVEVIEW);
+        assert(host->state->mode == S1_UI_MODE_FLOAT && host->items(items, 32u) == 4u);
+        s1_ui_close();
+        s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    }
+
+    /* The installed legacy SDK ends after style_film, even if a pointer
+     * happens to be in the following storage. Built-ins still use v1. */
+    boot_tools_sdk(&api, offsetof(S1UiSkinSdk, ui_set_lv_pose_v2), 2);
+    assert(s_pose_ready && s_pose_float && s_pose_mirror && s_pose_turn == 2 &&
+           s_pose_x == -35 && s_pose_y == 50 && s_pose_size == 68);
+    assert(!s_pose_template && !s_pose_custom && !s_pose_float_template &&
+           s_pose_card == POSE_CARD_IDLE && !s1_ui_lv_pose_revision());
+    uint32_t pkt[22] = {0x02000000u, 0x02000000u};
+    s1_key_process_packet(pkt, 100u, S1_KEY_SCOPE_LIVEVIEW);
+    memset(pkt, 0, sizeof(pkt)); pkt[0] = 0x02000000u;
+    s1_key_process_packet(pkt, 145u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(host->state->mode == S1_UI_MODE_FLOAT && host->items(items, 32u) == 5u);
+    assert(strcmp(items[4]->label, "姿态模板|Pose Template") == 0 && !*items[4]->u.picker.val);
+    host->commit(items[4], 1);
+    s1_ui_close();
+    s1_key_process_packet(route, 146u, S1_KEY_SCOPE_LIVEVIEW);
+    assert(s1_ui_read_lv_pose(&active, s1_ui_lv_pose_revision()) &&
+           !active.v2 && !active.detail_at && active.pose.count == POSE_LEN(k_pose_stand));
+    g_kv_a_len = g_kv_b_len = 0u;
+    s1_deinit_run_all(S1_DEINIT_POWER_OFF);
+    printf("[PASS] test_pose_kv_and_sdk_fallback (v2, v1 tail, OFF reboot, 2 missing SDK variants)\n");
+}
+
+static void test_pose_v2_snapshot(void) {
+    uint32_t route[22] = {0};
+    s1_key_process_packet(route, 200u, S1_KEY_SCOPE_LIVEVIEW);
+    S1UiLvPoseV2 pose = {.base = {.scale = 100, .count = 5}, .detail_at = 3};
+    /* Bytes at an odd address are valid little-endian int16 pairs. */
+    uint8_t bytes[21] = {
+        0, 0x18,0xfc, 0,0, 0xe8,0x03, 0,0, 0,0x80, 0,0,
+        0xff,0xff, 0x01,0, 0x01,0, 0x02,0,
+    };
+    assert(s1_ui_set_lv_pose_v2(&pose, bytes + 1) == 0);
+    uint32_t rev = s1_ui_lv_pose_revision();
+    assert(rev && s1_ui_set_lv_pose_v2(&pose, bytes + 1) == 0 && s1_ui_lv_pose_revision() == rev);
+    S1LvPoseSnapshot snap;
+    bytes[1] = 0; /* Caller memory may be overwritten immediately. */
+    assert(s1_ui_read_lv_pose(&snap, rev) && snap.v2 && snap.detail_at == 3u &&
+           snap.xy[0][0] == -1000 && snap.xy[1][0] == 1000 && snap.xy[2][0] == -32768 &&
+           snap.xy[3][0] == -1 && snap.xy[4][1] == 2);
+    pose.detail_at = 2;
+    assert(s1_ui_set_lv_pose_v2(&pose, bytes + 1) == -1 && s1_ui_lv_pose_revision() == rev);
+    assert(s1_ui_read_lv_pose(&snap, rev) && snap.xy[0][0] == -1000);
+    assert(s1_ui_set_lv_pose(0, 0) == 0 && !s1_ui_lv_pose_revision() && !s1_ui_read_lv_pose(&snap, rev));
+    assert(s1_ui_set_lv_pose_v2(0, 0) == 0 && !s1_ui_read_lv_pose(&snap, 0));
+    printf("[PASS] test_pose_v2_snapshot (LE/unaligned copy, same-revision, rejection, cross-ABI clear)\n");
 }
 
 static void test_shutoff_state_machine_and_guards(void) {
@@ -379,7 +503,7 @@ static void test_merged_float_hotkey(void) {
         .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
     };
     static const S1UiPluginDesc tools11_desc = {
-        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 10u,
+        .tab_title = "TOOLS", .main_items = s_tools_menu_items, .main_count = 7u,
         .float_items = s_tools_float_items, .float_count = TOOLS_FI_COUNT,
         .default_hotkey = S1_UI_HOTKEY_EXPOSE, .default_float_en = 1u,
     };
@@ -925,7 +1049,7 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     S1UiLvGuides active;
     char sum[64];
     gd_fmt_settings_summary(sum, sizeof(sum));
-    assert(strcmp(sum, "未选|None") == 0);
+    assert(strcmp(sum, "关闭|OFF") == 0);
     assert(s1_ui_query_lv_guides(&active) == 0);
 
     /* Select 2.39:1 + Thirds + 90% Action while master OFF -> still inactive in Live View */
@@ -934,12 +1058,14 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     s_gd_safe  = 1; on_gd_param_chg(1);
     assert(s1_ui_query_lv_guides(&active) == 0);
     gd_fmt_settings_summary(sum, sizeof(sum));
-    assert(strstr(sum, "2.39:1") != 0 && strstr(sum, "三分线") != 0 && strstr(sum, "Thirds") != 0);
+    assert(strcmp(sum, "关闭|OFF") == 0);
 
     /* Master ON -> active ONLY in LIVEVIEW scope */
     uint32_t lv_pkt[22] = { 0 };
     s1_key_process_packet(lv_pkt, 10u, S1_KEY_SCOPE_LIVEVIEW);
     on_gd_enabled_chg(1);
+    gd_fmt_settings_summary(sum, sizeof(sum));
+    assert(strstr(sum, "2.39:1") != 0 && strstr(sum, "三分线") != 0 && strstr(sum, "Thirds") != 0);
     assert(s1_ui_query_lv_guides(&active) == 1);
     assert(active.frame == 1u && active.grid == 1u && active.safe == 1u);
 
@@ -968,7 +1094,7 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 12u); /* 10 TOOLS main items + 2 injected float items */
+    assert(m_cnt == 9u); /* visible TOOLS main items + 2 injected float items */
     *m_items[m_cnt - 2u]->u.toggle.val = 1; /* Enable TOOLS float */
     s1_ui_close();
 
@@ -1295,7 +1421,7 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     s1_ui_open_menu();
     const S1UiItem *m_items[16];
     uint16_t m_cnt = s1_ui_get_active_items(m_items, 16u);
-    assert(m_cnt == 12u);
+    assert(m_cnt == 9u);
     uint32_t nav_pkt[22] = { 0 };
     uint32_t tk = 20u;
     for (uint32_t step = 0u; step < (uint32_t)m_cnt - 1u; ++step) {
@@ -1360,7 +1486,12 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     printf("[PASS] test_avio_arbiter_and_exposure_monitor (exact 1-EV + V-Log/HLG/G22 + native ISO lock + FC + KV)\n");
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--portrait") == 0) {
+        test_pose_kv_and_sdk_fallback();
+        test_pose_v2_snapshot();
+        return 0;
+    }
     test_shutoff_state_machine_and_guards();
     test_merged_float_hotkey();
     test_trapfocus_gates_and_sharpness();
@@ -1370,6 +1501,8 @@ int main(void) {
     test_trapfocus_custom_thresh_and_hud_keepalive();
     test_guides_layout_kv_and_float_toggle();
     test_avio_arbiter_and_exposure_monitor();
+    test_pose_kv_and_sdk_fallback();
+    test_pose_v2_snapshot();
     printf("[ALL TOOLS.S1P HOST TESTS PASSED]\n");
     return 0;
 }

@@ -40,6 +40,9 @@ static fw_vfs_close64_fn FW_VFS_CLOSE64;
 
 static S1UiSkinSdk g_sdk;
 #define g_sdk_api (g_sdk.base)
+static int core_reserve_pose_ink(int enable) {
+    return s1_ui_reserve_lv_pose_v3(enable, s1_heap_alloc, s1_heap_free);
+}
 static volatile S1BootstrapEnv *g_boot_env = 0;
 static uint8_t s_list_buf[512];
 
@@ -459,6 +462,10 @@ int s1_core_main(volatile S1BootstrapEnv *env) {
     g_sdk.avio_unregister           = s1_avio_unregister;
     g_sdk.avio_set_layer            = s1_avio_set_layer;
     g_sdk.avio_get_lower_table      = s1_avio_get_lower_table;
+    g_sdk.ui_set_lv_pose             = s1_ui_set_lv_pose;
+    g_sdk.ui_set_lv_pose_v2          = s1_ui_set_lv_pose_v2;
+    g_sdk.ui_reserve_lv_pose_v3      = core_reserve_pose_ink;
+    g_sdk.ui_set_lv_pose_v3          = s1_ui_set_lv_pose_v3;
 
     core_log_str("LUTISTA_CORE_2_5");
 

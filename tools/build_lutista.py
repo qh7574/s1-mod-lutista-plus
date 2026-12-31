@@ -11,6 +11,7 @@ Enforces:
 """
 from __future__ import annotations
 
+import argparse
 import gzip
 import hashlib
 from pathlib import Path
@@ -137,6 +138,7 @@ def run_unlock_host_tests() -> None:
         str(CORE_DIR / "s1_kv.c"),
         str(CORE_DIR / "s1_key.c"),
         str(CORE_DIR / "s1_ui_mgr.c"),
+        str(CORE_DIR / "s1_photo.c"),
         str(CORE_DIR / "s1_sched.c"),
         str(TEST_DIR / "test_unlock_plugin_host.c"),
         "-o", str(bin_path),
@@ -155,6 +157,7 @@ def run_tools_host_tests() -> None:
         str(CORE_DIR / "s1_kv.c"),
         str(CORE_DIR / "s1_key.c"),
         str(CORE_DIR / "s1_ui_mgr.c"),
+        str(CORE_DIR / "s1_photo.c"),
         str(CORE_DIR / "s1_sched.c"),
         str(CORE_DIR / "s1_avio.c"),
         str(TEST_DIR / "test_tools_plugin_host.c"),
@@ -245,14 +248,19 @@ SECTIONS {{
         objs.append(str(obj))
         sus.append(obj.with_suffix(".su"))
 
-    run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", f"-T{ld_path}", *objs, "-o", str(elf_path)])
+    run([GCC, *cflags, "-nostdlib", "-Wl,--gc-sections", "-Xlinker", "-Map",
+         "-Xlinker", str(elf_path.with_suffix(".map")), f"-T{ld_path}", *objs, "-o", str(elf_path)])
     audit_elf_and_stack(elf_path, sus, max_stack=max_stack, allow_neon=allow_neon)
     run([OBJCOPY, "-O", "binary", str(elf_path), str(raw_path)])
 
     payload = raw_path.read_bytes()
     bss_size = get_bss_span(elf_path, base_va, len(payload))
-    if not payload or len(payload) + bss_size > max_size:
-        raise RuntimeError(f"{name}: size {len(payload)}+{bss_size} exceeds {max_size}")
+    limit = max_size
+    if hdr_magic == S1_PLUGIN_HDR_MAGIC:
+        limit = min(max_size - 1, 64240) if name == "LUT" else max_size - 1
+    if not payload or len(payload) + bss_size > limit:
+        raise RuntimeError(f"{name}: size {len(payload)}+{bss_size} exceeds {limit}")
+    elf_path.with_suffix(".nm").write_text(run([NM, "-S", "--size-sort", str(elf_path)]), encoding="utf-8")
 
     entry_va = get_symbol_va(elf_path, entry_sym) | 1
     crc = zlib.crc32(payload) & 0xFFFFFFFF
@@ -427,15 +435,22 @@ SECTIONS {
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Build Lutista+ ARM core, plug-ins and companion.")
+    parser.add_argument("--build-only", action="store_true",
+                        help="omit host test suites for focused QEMU work, retaining all binary audits")
+    args = parser.parse_args()
     BUILD_DIR.mkdir(parents=True, exist_ok=True)
     SD_OUT.mkdir(parents=True, exist_ok=True)
 
-    run_host_tests()
-    run_host_tests("test_ui_skin_host")
-    run_host_tests("test_ui_loader_host")
-    run_lut_host_tests()
-    run_unlock_host_tests()
-    run_tools_host_tests()
+    if args.build_only:
+        print("[BUILD ONLY] Host suites omitted. Run the affected QEMU scenes separately.")
+    else:
+        run_host_tests()
+        run_host_tests("test_ui_skin_host")
+        run_host_tests("test_ui_loader_host")
+        run_lut_host_tests()
+        run_unlock_host_tests()
+        run_tools_host_tests()
 
     build_blob(
         name="S1_DK",
@@ -507,7 +522,8 @@ def main() -> None:
     )
 
     build_linux_kstub()
-    run_host_tests("test_remote_plugin_host")
+    if not args.build_only:
+        run_host_tests("test_remote_plugin_host")
     build_linux_web_elf(LUTISTA_OUT / "S1_WEB.ELF")
 
     build_blob(

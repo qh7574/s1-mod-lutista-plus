@@ -12,9 +12,9 @@
  *        - Row 2 (concrete choices/value): UP / DOWN / REAR_DIAL / MENU-SET
  *        - DISP: temporary peek hide/restore
  *        - BACK: close float + flush KV
- *        - HALF shutter: instant close + PASS shutter to stock (zero capture delay!)
+ *        - HALF/FULL shutter: close and pass to stock without a config write
  *   5. Auto KV persistence via s1_kv for S1_UI_FLAG_PERSIST items + float settings
- *      + CORE global float master switch (flushed synchronously on close, NEVER in render!).
+ *      + CORE global float master switch (no save in shutter callbacks or rendering).
  */
 #include <stdint.h>
 #include "s1_ui_abi.h"
@@ -24,6 +24,7 @@
 #include "s1_fw_syms.h"
 #include "s1_hook.h"
 #include "s1_ui_skin.h"
+#include "s1_ui_pose_geometry.h"
 
 typedef struct {
     uint8_t               in_use;
@@ -89,6 +90,10 @@ static S1UiProgressState s_prog;
 static s1_ui_lv_hud_cb_fn s_lv_hud_cb = 0;
 static void              *s_lv_hud_ctx = 0;
 static S1UiLvGuides       s_lv_guides;
+static S1LvPoseSnapshot   s_lv_pose;
+static S1LvPoseInk       *s_lv_ink;
+static uint32_t           s_lv_pose_revision; /* Low bits: visible, v3 */
+static uint32_t           s_lv_pose_lock;
 static S1UiLvMonitorBar   s_lv_mon_bar;
 static S1KvHandle       s_core_kv = S1_KV_INVALID_HANDLE;
 static int32_t          s_global_float_en = 1;
@@ -155,6 +160,13 @@ static int32_t s_skin_owner = -1;
 static uint32_t s_skin_image_size;
 /* Consume only the repeat/release following a SET close. */
 static uint16_t s_set_tail;
+static uint8_t s_save_pending, s_save_queued, s_save_full_seen;
+static uint32_t s_save_epoch;
+static void ui_close(int from_shutter);
+static int ui_flush_all_kv(void);
+static int shutter_held(void);
+static int ui_lv_overlay_allowed(void);
+static void ui_disconnect_pose_bar(void);
 
 void ui_skin_set_image_size(uint32_t bytes) { s_skin_image_size = bytes; }
 
@@ -201,6 +213,7 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
 }
 
 void ui_unregister_skin(int32_t owner_slot) {
+    if (owner_slot == 2) ui_disconnect_pose_bar();
     if (owner_slot < 0 || owner_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
     ui_reset_touch_state();
@@ -208,6 +221,7 @@ void ui_unregister_skin(int32_t owner_slot) {
 }
 
 void ui_skin_shutdown(void) {
+    ui_disconnect_pose_bar();
     ui_unregister_skin(__atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE));
 }
 
@@ -337,7 +351,7 @@ static void fmt_core_tick(char *buf, uint32_t cap) {
 
 static int act_core_save(void *ctx) {
     (void)ctx;
-    int rc = s1_kv_flush();
+    int rc = shutter_held() ? S1_KV_ERR_IO : ui_flush_all_kv();
     s1_ui_show_toast(rc == S1_KV_OK ? "全部配置已写入 S1_UD_A/B.BIN" : "KV 写入失败",
                      rc == S1_KV_OK ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return rc;
@@ -379,6 +393,17 @@ static int32_t default_hotkey_to_opt_idx(uint8_t hk) {
         return (int32_t)(hk - S1_UI_HOTKEY_FN1);
     return 0;
 }
+
+static int ui_float_owns_key(int32_t hk) {
+    for (uint8_t i = 0; i < s_ui.plugin_count; ++i) {
+        const S1UiPluginRec *r = &s_plugins[i];
+        if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count &&
+            r->float_en && r->float_hotkey == hk) return 1;
+    }
+    return 0;
+}
+
+#include "s1_ui_pose_bar.h"
 
 static int ui_is_full_list_item(const S1UiItem *it) {
     if (!it) return 0;
@@ -655,11 +680,59 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     ui_persist_items_list(rec->kv, rec->desc->main_items, rec->desc->main_count, save, 0u);
 }
 
-static void ui_flush_all_kv(void) {
+static int ui_flush_all_kv(void) {
     if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
     for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
         ui_persist_plugin_items(&s_plugins[i], 1);
-    (void)s1_kv_flush();
+    int rc = s1_kv_flush();
+    if (rc == S1_KV_OK) {
+        s_save_pending = 0u;
+        s_save_full_seen = 0u;
+    }
+    return rc;
+}
+
+static int shutter_held(void) {
+    return s1_key_is_phys_held(S1_KEY_ID_SHUTTER_HALF) ||
+           s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL);
+}
+
+static void queue_shutter_save(void);
+
+static int shutter_save_window(void) {
+    if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
+#ifndef S1_HOST_TEST
+#define UI_WORD(va) (*(const volatile uint32_t *)(uintptr_t)(va))
+    if (UI_WORD(S1_FW_STORAGE_RPC_READY_VA) != 1u ||
+        UI_WORD(S1_VA_LOW_BATT_FLAG_U32) || UI_WORD(S1_VA_POFF_REASON_U32) ||
+        ((UI_WORD(S1_VA_SHUTTER_STATE_U32) | UI_WORD(S1_VA_LAST_HW_PKT_B0)) & 0x300u) ||
+        *(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u)
+        return 0;
+#undef UI_WORD
+#endif
+    return s1_photo_config_idle();
+}
+
+static void save_after_release(void *ctx) {
+    s_save_queued = 0u;
+    if (!s_save_pending || s_save_full_seen || s_prog.active ||
+        s_ui.mode != S1_UI_MODE_CLOSED || shutter_held()) return;
+    if ((uint32_t)(uintptr_t)ctx != s_save_epoch) {
+        queue_shutter_save();
+        return;
+    }
+    /* RPC ready is not an exposure, media-drain or flash-ready signal.
+     * No automatic write for a pending save touched by FULL; slow-sync,
+     * bulb and card activity cannot be inferred from elapsed time. */
+    if (shutter_save_window()) (void)ui_flush_all_kv();
+}
+
+static void queue_shutter_save(void) {
+    /* Existing UI scheduler, one outstanding job. No retry timer if busy,
+     * unknown, or queue full. The next release or normal save can re-evaluate. */
+    if (s_save_pending && !s_save_full_seen && !s_save_queued && !shutter_held())
+        s_save_queued = s1_sched_post_deferred(750u, save_after_release,
+                                             (void *)(uintptr_t)s_save_epoch) == 0;
 }
 
 static uint16_t ui_collect_merged_float(int32_t hk_idx, const S1UiItem **out_ptrs,
@@ -759,17 +832,41 @@ static void restore_float(int32_t hk_idx, const S1UiItem *const *items, uint16_t
 static int on_liveview_long_press(const S1KeyEventInfo *ev, void *ctx) {
     int32_t hk_idx = (int32_t)(intptr_t)ctx;
     if (ev->key_id == s_set_tail) return S1_KEY_CONSUME;
-    if (s_ui.mode != S1_UI_MODE_CLOSED) return S1_KEY_PASS;
+    if (hk_idx == s_pose_hk) {
+        if (!s_pose_armed) return S1_KEY_CONSUME;
+        s_pose_armed = 0;
+        if (ui_pose_active()) {
+            ui_close(0);
+            return S1_KEY_CONSUME;
+        }
+    }
+    /* Permit a direct swap only between the pose panel and a real quick
+     * bar. Do not run a close/save or change ordinary bar-to-bar behavior. */
+    if (s_ui.mode != S1_UI_MODE_CLOSED) {
+        if (s_ui.mode != S1_UI_MODE_FLOAT || (hk_idx != s_pose_hk &&
+            (!ui_pose_active() || !ui_collect_merged_float(hk_idx, 0, 0, 1u))))
+            return S1_KEY_PASS;
+    }
     if (!s_global_float_en) return S1_KEY_PASS;
     if (hk_idx < 0 || hk_idx >= (int32_t)S1_UI_HOTKEY_OPT_COUNT) return S1_KEY_PASS;
 
-    const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
-    uint16_t cnt = ui_collect_merged_float(hk_idx, items, 0, S1_UI_MAX_MERGED_ITEMS);
-    if (cnt == 0u) return S1_KEY_PASS;
-
-    s_active_float_hk = hk_idx;
-    restore_float(hk_idx, items, cnt);
-    ui_resolve_float_owner(s_float_hk_cursor[hk_idx]);
+    if (hk_idx == s_pose_hk && s_pose_bar) {
+        if (s_prog.active || shutter_held() || (ev->raw_b0_trig & 0x300u) || !ui_lv_overlay_allowed())
+            return S1_KEY_CONSUME;
+        if (s_ui.mode == S1_UI_MODE_FLOAT) remember_float();
+        s_float_row2_focus = 0;
+        s_pose_bar->open();
+        __atomic_store_n(&s_pose_paired, 1u, __ATOMIC_RELEASE);
+        s_active_float_hk = UI_POSE_FLOAT;
+        s_ui.active_float_idx = s_pose_tab;
+    } else {
+        const S1UiItem *items[S1_UI_MAX_MERGED_ITEMS];
+        uint16_t cnt = ui_collect_merged_float(hk_idx, items, 0, S1_UI_MAX_MERGED_ITEMS);
+        if (cnt == 0u) return S1_KEY_PASS;
+        s_active_float_hk = hk_idx;
+        restore_float(hk_idx, items, cnt);
+        ui_resolve_float_owner(s_float_hk_cursor[hk_idx]);
+    }
 
     s_ui.mode = S1_UI_MODE_FLOAT;
     s_ui.disp_peek = 0u;
@@ -787,7 +884,7 @@ static void ui_sync_long_press_bindings(void) {
      * When disabled (or global master OFF), NO hook is registered -> 100% native passthrough! */
     uint8_t need[S1_UI_HOTKEY_OPT_COUNT];
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) need[k] = 0u;
-    if (s_global_float_en) {
+    if (s_global_float_en || s_pose_hk >= 0) {
         for (uint8_t i = 0u; i < s_ui.plugin_count; ++i) {
             const S1UiPluginRec *r = &s_plugins[i];
             if (r->in_use && r->desc && r->desc->float_items && r->desc->float_count > 0u &&
@@ -795,9 +892,14 @@ static void ui_sync_long_press_bindings(void) {
                 need[r->float_hotkey] = 1u;
             }
         }
+        if (s_pose_hk >= 0) {
+            if (need[s_pose_hk]) ui_pose_unbind();
+            else need[s_pose_hk] = 1u;
+        }
     }
     s1_key_set_loading_owner(-1);
     for (int32_t hk = 0; hk < (int32_t)S1_UI_HOTKEY_OPT_COUNT; ++hk) {
+        if (!s_global_float_en) need[hk] = 0;
         if (need[hk] && s_lp_handles[hk] == S1_KEY_INVALID_HANDLE) {
             S1KeyHookSpec sp = {
                 .key_id = hotkey_enum_to_key_id(hk),
@@ -815,6 +917,8 @@ static void ui_sync_long_press_bindings(void) {
             s_lp_handles[hk] = S1_KEY_INVALID_HANDLE;
         }
     }
+    if (s_global_float_en && s_pose_hk >= 0 && s_lp_handles[s_pose_hk] == S1_KEY_INVALID_HANDLE)
+        ui_pose_unbind();
 }
 
 /* --- Active item resolution (includes core-injected float controls & dynamic hiding) --- */
@@ -1026,7 +1130,20 @@ static void skin_text_key(uint16_t k, int row, int col) {
 
 static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     (void)ctx;
+    uint16_t k = ev->key_id;
+    int shutter = k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL;
+    if (s_pose_hk >= 0 && s_global_float_en && ev->ev_type == S1_KEY_EV_PRESS)
+        ui_pose_press(k, shutter);
+    /* Observe FULL before the closed-mode early return, but only for a
+     * pending save or an overlay this press is about to close. */
+    if (k == S1_KEY_ID_SHUTTER_FULL && ev->ev_type == S1_KEY_EV_PRESS &&
+        (s_save_pending || (!s_prog.active && s_ui.mode != S1_UI_MODE_CLOSED && !ui_pose_active())))
+        s_save_full_seen = 1u;
     if (ev->ev_type == S1_KEY_EV_RELEASE) {
+        if (shutter && s_save_pending && !shutter_held()) {
+            ++s_save_epoch;
+            queue_shutter_save();
+        }
         if (ev->key_id != s_set_tail) return S1_KEY_PASS;
         if (!s1_key_is_phys_held(ev->key_id)) s_set_tail = 0;
         return S1_KEY_CONSUME;
@@ -1045,12 +1162,15 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         return S1_KEY_CONSUME_ALL;
     if (s_ui.mode == S1_UI_MODE_CLOSED) return S1_KEY_PASS;
 
-    uint16_t k = ev->key_id;
-    /* HALF/FULL shutter: close IMMEDIATELY and PASS to stock (zero capture delay!) */
-    if (k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL) {
-        s1_ui_close();
+    /* A co-key must not run a save/action first or clear the shutter bits. */
+    if (!shutter && (ev->raw_b0_trig & 0x300u)) return S1_KEY_CONSUME;
+    if (shutter) {
+        ui_close(1);
         return S1_KEY_PASS;
     }
+    if (s_ui.mode == S1_UI_MODE_FLOAT && s_pose_hk >= 0 && k == hotkey_enum_to_key_id(s_pose_hk))
+        return S1_KEY_PASS; /* Keep deferral and short-press reinjection in the key service. */
+    if (ui_pose_active()) return ui_pose_key(ev);
 
     if (k != S1_KEY_ID_CENTER && k != S1_KEY_ID_JOY_CENTER)
         s_confirm_item = 0;
@@ -1302,6 +1422,7 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
         ui_reset_touch_state();
         return 0;
     }
+    if (ui_pose_active()) return ui_pose_touch(raw_x, raw_y, state1, state2);
 
     const S1UiSkinOps *skin = ui_active_skin();
     if (skin) {
@@ -1741,7 +1862,10 @@ static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
 #endif
 
 int s1_ui_init(void) {
+    s_save_pending = s_save_queued = s_save_full_seen = 0u;
+    s_save_epoch = 0u;
     ui_skin_shutdown();
+    (void)s1_ui_set_lv_pose(0, 0);
     s_menu_position.valid = 0u;
     s_set_tail = 0;
     s_ui.magic = S1_UI_STATE_MAGIC;
@@ -2147,8 +2271,10 @@ void s1_ui_open_menu(void) {
     s1_ui_invalidate();
 }
 
-void s1_ui_close(void) {
+static void ui_close(int from_shutter) {
     if (s_ui.mode == S1_UI_MODE_CLOSED) return;
+    int pose_bar = ui_pose_active();
+    s_pose_armed = 0;
     if (s_ui.mode == S1_UI_MODE_MENU) {
         remember_menu();
         if (s_confirm_item) s_toast.active = 0u;
@@ -2171,8 +2297,24 @@ void s1_ui_close(void) {
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(s_prog.active ? 1u : 0u);
-    ui_flush_all_kv();
+    /* The standalone bar changes the live guide only. Let the next normal
+     * menu save persist placement, without scheduling I/O on a bar exit. */
+    if (pose_bar) {
+        s1_ui_invalidate();
+        return;
+    }
+    if (from_shutter || shutter_held()) {
+        s_save_pending = 1u;
+        /* A non-shutter close can also start a save while FULL is held. */
+        if (s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL)) s_save_full_seen = 1u;
+    } else {
+        (void)ui_flush_all_kv();
+    }
     s1_ui_invalidate();
+}
+
+void s1_ui_close(void) {
+    ui_close(0);
 }
 
 int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
@@ -2296,15 +2438,240 @@ int s1_ui_set_lv_guides(const S1UiLvGuides *g) {
     return 0;
 }
 
-int s1_ui_query_lv_guides(S1UiLvGuides *out) {
-    S1UiLvGuides snap = s_lv_guides;
-    if (!snap.frame && !snap.grid && !snap.safe) return 0;
+static int ui_lv_overlay_allowed(void) {
     if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
 #ifndef S1_HOST_TEST
     if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;
 #endif
+    return 1;
+}
+
+int s1_ui_query_lv_guides(S1UiLvGuides *out) {
+    S1UiLvGuides snap = s_lv_guides;
+    if ((!snap.frame && !snap.grid && !snap.safe) || !ui_lv_overlay_allowed()) return 0;
     if (out) *out = snap;
     return 1;
+}
+
+/* Publish copied geometry, never a plugin pointer. Writers only hold the lock
+ * for the copy; the render side tries it once on a changed revision. */
+static inline uint32_t lv_pose_irq_save(void) {
+    uint32_t cpsr = 0;
+#ifndef S1_HOST_TEST
+    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(cpsr) :: "memory");
+#endif
+    return cpsr;
+}
+
+static inline void lv_pose_irq_restore(uint32_t cpsr) {
+#ifndef S1_HOST_TEST
+    __asm__ volatile("msr cpsr_c, %0" :: "r"(cpsr) : "memory");
+#else
+    (void)cpsr;
+#endif
+}
+
+static uint32_t lv_pose_lock(void) {
+    for (;;) {
+        uint32_t cpsr = lv_pose_irq_save();
+        if (!__sync_lock_test_and_set(&s_lv_pose_lock, 1u)) return cpsr;
+        lv_pose_irq_restore(cpsr);
+    }
+}
+
+static void lv_pose_unlock(uint32_t cpsr) {
+    __sync_lock_release(&s_lv_pose_lock);
+    lv_pose_irq_restore(cpsr);
+}
+
+static void lv_pose_revision_store(uint32_t old, unsigned flags) {
+    if (!flags || !ui_pose_active()) __atomic_store_n(&s_pose_paired, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_lv_pose_revision, ((old + 4u) & ~3u) | flags, __ATOMIC_RELEASE);
+}
+
+static inline void lv_pose_copy_params(S1UiLvPose *dst, const S1UiLvPose *src) {
+    dst->x = src->x;
+    dst->y = src->y;
+    dst->quarter_turn = src->quarter_turn;
+    dst->mirror = src->mirror;
+    dst->scale = src->scale;
+    dst->count = src->count;
+}
+
+static int lv_pose_params_valid(const S1UiLvPose *pose) {
+    return pose->x >= -100 && pose->x <= 100 && pose->y >= -100 && pose->y <= 100 &&
+           pose->quarter_turn >= -1 && pose->quarter_turn <= 1 && pose->mirror <= 1u &&
+           pose->scale >= 40u && pose->scale <= 100u;
+}
+
+static int lv_pose_publish(const S1UiLvPose *pose, const uint8_t *xy, uint8_t detail_at, int v2) {
+    if (pose && (!lv_pose_params_valid(pose) ||
+                 !s1_pose_geometry_valid(xy, pose->count, detail_at, v2 ? 2u : 1u, 0))) return -1;
+
+    uint32_t cpsr = lv_pose_lock();
+    uint32_t revision = __atomic_load_n(&s_lv_pose_revision, __ATOMIC_RELAXED);
+    int changed = (revision & 3u) != (unsigned)(pose != 0);
+    /* A clear also cancels a v3 publication currently copying into a bank. */
+    if (!pose && s_lv_ink && s_lv_ink->writing != S1_POSE_INK_NONE) changed = 1;
+    if (pose) {
+        S1UiLvPose *old = &s_lv_pose.pose;
+        changed |= old->x != pose->x || old->y != pose->y || old->quarter_turn != pose->quarter_turn ||
+                   old->mirror != pose->mirror || old->scale != pose->scale || old->count != pose->count ||
+                   s_lv_pose.detail_at != detail_at || s_lv_pose.v2 != v2;
+        lv_pose_copy_params(old, pose);
+        s_lv_pose.detail_at = detail_at;
+        s_lv_pose.v2 = (uint8_t)v2;
+        for (unsigned i = 0; i < pose->count; ++i) {
+            int x = s1_pose_coord(xy, 2u*i, v2), y = s1_pose_coord(xy, 2u*i + 1u, v2);
+            changed |= s_lv_pose.xy[i][0] != x || s_lv_pose.xy[i][1] != y;
+            s_lv_pose.xy[i][0] = (int16_t)x;
+            s_lv_pose.xy[i][1] = (int16_t)y;
+        }
+    }
+    if (changed)
+        lv_pose_revision_store(revision, pose != 0);
+    lv_pose_unlock(cpsr);
+    if (changed) s1_ui_invalidate();
+    return 0;
+}
+
+int s1_ui_set_lv_pose(const S1UiLvPose *pose, const int8_t (*xy)[2]) {
+    return lv_pose_publish(pose, (const uint8_t *)xy, 0u, 0);
+}
+
+int s1_ui_set_lv_pose_v2(const S1UiLvPoseV2 *pose, const void *xy_le) {
+    return lv_pose_publish(pose ? &pose->base : 0, xy_le, pose ? pose->detail_at : 0u, 1);
+}
+
+/* No geometry copies or heap operations under the metadata lock. The three
+ * banks let one writer always find a bank other than the current and pinned
+ * ones. The single overlay renderer never waits for a writer or for teardown. */
+static void lv_ink_unref(S1LvPoseInk *ink) {
+    if (__atomic_sub_fetch(&ink->refs, 1u, __ATOMIC_ACQ_REL) == 0u) ink->free(ink);
+}
+
+int s1_ui_reserve_lv_pose_v3(int enable, void *(*alloc)(uint32_t, uint32_t), void (*free)(void *)) {
+    uint32_t cpsr = lv_pose_lock();
+    S1LvPoseInk *ink = s_lv_ink;
+    if (!enable) {
+        s_lv_ink = 0;
+        uint32_t revision = __atomic_load_n(&s_lv_pose_revision, __ATOMIC_RELAXED);
+        int changed = (revision & S1_POSE_REV_INK) != 0u;
+        if (changed) lv_pose_revision_store(revision, 0);
+        lv_pose_unlock(cpsr);
+        if (ink) lv_ink_unref(ink);
+        if (changed) s1_ui_invalidate();
+        return 0;
+    }
+    lv_pose_unlock(cpsr);
+    if (ink) return 0;
+    ink = alloc(sizeof(*ink), S1_HEAP_MIN_ALIGN);
+    if (!ink) return -1;
+    ink->free = free;
+    ink->refs = 1u;
+    ink->reading = ink->writing = ink->selected = S1_POSE_INK_NONE;
+    ink->path.revision = 0u;
+    cpsr = lv_pose_lock();
+    if (!s_lv_ink) {
+        s_lv_ink = ink;
+        ink = 0;
+    }
+    lv_pose_unlock(cpsr);
+    if (ink) lv_ink_unref(ink);
+    return 0;
+}
+
+int s1_ui_set_lv_pose_v3(const S1UiLvPoseV3 *pose, const void *xy_le) {
+    if (!pose || !lv_pose_params_valid(&pose->base) ||
+        !s1_pose_geometry_valid(xy_le, pose->count, pose->detail_at, 3u, 0)) return -1;
+
+    uint32_t cpsr = lv_pose_lock();
+    S1LvPoseInk *ink = s_lv_ink;
+    if (!ink || ink->writing != S1_POSE_INK_NONE) {
+        lv_pose_unlock(cpsr);
+        return -1;
+    }
+    uint32_t revision = __atomic_load_n(&s_lv_pose_revision, __ATOMIC_RELAXED);
+    unsigned reading = __atomic_load_n(&ink->reading, __ATOMIC_ACQUIRE), bank = 0;
+    while (bank == reading || bank == ink->selected) ++bank;
+    ink->writing = bank;
+    __atomic_add_fetch(&ink->refs, 1u, __ATOMIC_RELAXED);
+    lv_pose_unlock(cpsr);
+
+    S1LvPoseInkSnapshot *dst = &ink->snap[bank];
+    lv_pose_copy_params(&dst->pose.base, &pose->base);
+    dst->pose.count = pose->count;
+    dst->pose.detail_at = pose->detail_at;
+    for (unsigned i = 0; i < pose->count; ++i) {
+        dst->xy[i][0] = (int16_t)s1_pose_coord(xy_le, 2u*i, 1);
+        dst->xy[i][1] = (int16_t)s1_pose_coord(xy_le, 2u*i + 1u, 1);
+    }
+
+    cpsr = lv_pose_lock();
+    int current = s_lv_ink == ink &&
+                  revision == __atomic_load_n(&s_lv_pose_revision, __ATOMIC_RELAXED);
+    if (current) {
+        ink->selected = bank;
+        lv_pose_revision_store(revision, 1u | S1_POSE_REV_INK);
+    }
+    ink->writing = S1_POSE_INK_NONE;
+    lv_pose_unlock(cpsr);
+    lv_ink_unref(ink);
+    if (current) s1_ui_invalidate();
+    return current ? 0 : -1;
+}
+
+S1LvPoseInk *s1_ui_acquire_pose_ink(uint32_t revision, const S1LvPoseInkSnapshot **snap) {
+    if ((revision & 3u) != (1u | S1_POSE_REV_INK)) return 0;
+    uint32_t cpsr = lv_pose_irq_save();
+    if (__sync_lock_test_and_set(&s_lv_pose_lock, 1u)) {
+        lv_pose_irq_restore(cpsr);
+        return 0;
+    }
+    S1LvPoseInk *ink = s_lv_ink;
+    if (revision != __atomic_load_n(&s_lv_pose_revision, __ATOMIC_RELAXED) || !ink ||
+        __atomic_load_n(&ink->reading, __ATOMIC_RELAXED) != S1_POSE_INK_NONE) {
+        ink = 0;
+    } else {
+        __atomic_add_fetch(&ink->refs, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&ink->reading, ink->selected, __ATOMIC_RELAXED);
+        *snap = &ink->snap[ink->selected];
+    }
+    lv_pose_unlock(cpsr);
+    return ink;
+}
+
+void s1_ui_release_pose_ink(S1LvPoseInk *ink) {
+    __atomic_store_n(&ink->reading, S1_POSE_INK_NONE, __ATOMIC_RELEASE);
+    lv_ink_unref(ink);
+}
+
+uint32_t s1_ui_lv_pose_revision(void) {
+    uint32_t revision = __atomic_load_n(&s_lv_pose_revision, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&s_pose_paired, __ATOMIC_ACQUIRE) && !ui_pose_active()) return 0;
+    return (revision & 1u) && ui_lv_overlay_allowed() ? revision : 0u;
+}
+
+int s1_ui_read_lv_pose(S1LvPoseSnapshot *out, uint32_t revision) {
+    if ((revision & 3u) != 1u) return 0;
+    uint32_t cpsr = lv_pose_irq_save();
+    if (__sync_lock_test_and_set(&s_lv_pose_lock, 1u)) {
+        lv_pose_irq_restore(cpsr);
+        return 0;
+    }
+    int current = revision == __atomic_load_n(&s_lv_pose_revision, __ATOMIC_RELAXED);
+    if (current) {
+        lv_pose_copy_params(&out->pose, &s_lv_pose.pose);
+        out->detail_at = s_lv_pose.detail_at;
+        out->v2 = s_lv_pose.v2;
+        for (unsigned i = 0; i < out->pose.count; ++i) {
+            out->xy[i][0] = s_lv_pose.xy[i][0];
+            out->xy[i][1] = s_lv_pose.xy[i][1];
+        }
+    }
+    __sync_lock_release(&s_lv_pose_lock);
+    lv_pose_irq_restore(cpsr);
+    return current;
 }
 
 int s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar) {
@@ -2673,7 +3040,8 @@ const S1UiSkinHost *ui_skin_host(void) {
         .peek = skin_peek, .cancel_confirm = skin_cancel, .set_picker = skin_picker,
         .text_key = skin_text_key, .trigger = trigger_item, .adjust = adjust_item,
         .commit = skin_commit, .slider = touch_set_int_from_x,
-        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path
+        .invalidate = s1_ui_invalidate, .close = s1_ui_close, .menu_path = skin_menu_path,
+        .link_pose_bar = ui_link_pose_bar,
     };
     return &host;
 }

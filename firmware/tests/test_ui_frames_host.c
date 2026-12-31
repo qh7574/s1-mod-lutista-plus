@@ -413,7 +413,7 @@ static void group(int tab, int rank, int id, const char *indices, const char *id
         if (expected->type == S1_UI_SUBPAGE) {
             const S1UiPage *pg = expected->u.subpage.page;
             const char *sub = tab == 0 ? (id == OUTPUT ? "000000000" : "000000") : tab == 1 ? "6780"
-                            : id == MONITOR ? "CDHFG0" : id == GUIDES ? "789A" : "3400050";
+                            : id == MONITOR ? "BDCHFGI0" : id == GUIDES ? "6789A" : "3400050";
             key(2);
             UiMenu child;
             ui_project(&child);
@@ -474,12 +474,11 @@ static void inventory(void) {
     assert(s_work_mode == LUT_WORK_PRESET);
     group(1, 0, VIDEO, "017", "400");
     group(1, 1, CARDS, "23456", "23000");
-    group(2, 0, CURTAIN, "01", "10");
-    group(2, 1, FOCUS, "23", "20");
-    group(2, 2, GUIDES, "45", "60");
-    group(2, 3, MONITOR, "67", "B0");
-    group(2, 4, FALSE_COLOR, "89", "EI");
-    group(2, 5, QUICK, "01", "00");
+    group(2, 0, MONITOR, "01", "0E");
+    group(2, 1, GUIDES, "2", "0");
+    group(2, 2, FOCUS, "56", "20");
+    group(2, 3, CURTAIN, "78", "10");
+    group(2, 4, QUICK, "01", "00");
     group(3, 0, EXPORT, "012", "000");
     key(0x10);
     assert(!packet(0, 2, 0x10, 1) && !export_count);
@@ -493,8 +492,8 @@ static void inventory(void) {
     key(0x400);
     group(4, 0, CONFIG, "01", "10");
     group(4, 1, SYSTEM, "234", "000");
-    /* +1 new item: MI_EXIF (TOGGLE) */
-    static const int totals[] = {23, 12, 9, 11, 6, 13, 13};
+    /* Keep the control kinds and persistence IDs in sync with the descriptors. */
+    static const int totals[] = {22, 13, 9, 11, 6, 13, 13};
     assert(rows == 87 && pages == 6 && confirmations == 3 && persist == 25);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);

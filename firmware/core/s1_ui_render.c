@@ -61,6 +61,7 @@ extern void        s1_ui_close(void);
 
 #define VG_NON_ZERO            0x1901u
 #define VG_RENDERING_BETTER    0x1202u
+#define VG_JOIN_ROUND          0x1801u
 #define VG_BLEND_SRC_OVER      0x2001u
 #define VG_DRAW_IMAGE_NORMAL   0x1F00u
 #define VG_IMAGE_QUAL_BETTER   0x0004u
@@ -81,6 +82,9 @@ extern void        s1_ui_close(void);
 #define F32_1_0                0x3F800000u
 #define F32_NEG_1_0            0xBF800000u
 #define F32_2_0                0x40000000u
+#define F32_3_0                0x40400000u
+#define F32_4_0                0x40800000u
+#define F32_6_0                0x40C00000u
 
 /* Firmware Thumb function pointers (softfp float32 passed as uint32_t bit-patterns) */
 typedef uint32_t (*fn_u32_v)(void);
@@ -1460,20 +1464,224 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     }
 }
 
+/* Transform only on pose, frame or viewport changes. One multi-subpath DMP
+ * per stroke. Main and detail ranges share a static cache and one transform. */
+typedef struct {
+    uint8_t seg[S1_LV_POSE_V2_MAX_POINTS];
+    int16_t xy[S1_LV_POSE_V2_MAX_POINTS][2];
+    unsigned count, main_count;
+} S1PosePath;
+
+static unsigned layout_lv_pose(uint8_t *seg, int16_t (*xy)[2], unsigned *main_count,
+                               const S1UiLvPose *p, const int16_t (*in)[2],
+                               unsigned count, unsigned detail_at, int v2,
+                               int32_t surf_h, S1GuideRect frame) {
+    int lift = v2 ? S1_LV_POSE_V2_BREAK : S1_LV_POSE_BREAK;
+    int xmin = 1001, ymin = 1001, xmax = -1001, ymax = -1001;
+    int move = 1;
+    unsigned used = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        int x = in[i][0], y = in[i][1];
+        if (i == detail_at) *main_count = used;
+        if (x == lift) {
+            move = 1;
+            continue;
+        }
+        if (p->mirror) x = -x;
+        if (p->quarter_turn) {
+            int tx = -y * p->quarter_turn;
+            y = x * p->quarter_turn;
+            x = tx;
+        }
+        unsigned n = used++;
+        seg[n] = move ? SEG_MOVE_TO : SEG_LINE_TO;
+        xy[n][0] = (int16_t)x;
+        xy[n][1] = (int16_t)y;
+        move = 0;
+        if (x < xmin) xmin = x;
+        if (y < ymin) ymin = y;
+        if (x > xmax) xmax = x;
+        if (y > ymax) ymax = y;
+    }
+    if (!detail_at) *main_count = used;
+
+    int w = xmax - xmin, h = ymax - ymin;
+    /* Fit both layers into the inset frame. Travel is limited to the residual
+     * room, which keeps even the outside of the wide stroke off the border. */
+    int room_w = frame.w - 16, room_h = frame.h - 16;
+    if ((!w && !h) || (!v2 && (!w || !h)) || room_w <= 0 || room_h <= 0) return 0;
+    /* Q8 preserves v1 pixels; Q14 avoids scale quantization with permille
+     * coordinates. Frame bounds ensure products after the fit stay in i32. */
+    unsigned frac = v2 ? 14u : 8u;
+    int kx = w ? (room_w << frac) / w : INT32_MAX;
+    int ky = h ? (room_h << frac) / h : INT32_MAX;
+    int k = kx < ky ? kx : ky;
+    k = (k / 100) * p->scale + ((k % 100) * p->scale) / 100;
+    int cx = frame.x + frame.w / 2 + (room_w - ((w * k) >> frac)) * p->x / 200;
+    int cy = frame.y + frame.h / 2 + (room_h - ((h * k) >> frac)) * p->y / 200;
+    int div = 2 << frac;
+    for (unsigned i = 0; i < used; ++i) {
+        int x = xy[i][0], y = xy[i][1];
+        xy[i][0] = (int16_t)(cx + (2 * x - xmin - xmax) * k / div);
+        xy[i][1] = (int16_t)(surf_h - cy - (2 * y - ymin - ymax) * k / div);
+    }
+    return used;
+}
+
+static void lv_pose_ink_style(int hi, int detail, int light) {
+    if (light) {
+        FW_VG_SETF(VG_STROKE_LINE_WIDTH, detail ? (hi ? F32_2_0 : F32_1_0) : (hi ? F32_3_0 : F32_2_0));
+        set_paint_rgba(s_paint_stroke, ui_pose_rgb() | (detail ? 0xB0u : 0xD8u));
+    } else {
+        FW_VG_SETF(VG_STROKE_LINE_WIDTH, detail ? (hi ? F32_3_0 : F32_2_0) : (hi ? F32_6_0 : F32_4_0));
+        set_paint_rgba(s_paint_stroke, detail ? 0x10141B78u : 0x10141B9Cu);
+    }
+}
+
+static inline void draw_pose_dmp(const uint8_t *seg, const int16_t (*xy)[2], unsigned count) {
+    FW_VG_PATH_DMP(0u, VG_PATH_DATATYPE_S_16, F32_1_0, F32_0_0,
+                   (int32_t)count, seg, xy, VG_STROKE_PATH);
+}
+
+static void stroke_lv_pose(const S1PosePath *path, unsigned first, unsigned count, int hi, int detail) {
+    for (int light = 0; light < 2; ++light) {
+        lv_pose_ink_style(hi, detail, light);
+        draw_pose_dmp(path->seg + first, path->xy + first, count);
+    }
+}
+
+__attribute__((noinline))
+static int render_lv_pose(uint32_t revision, int32_t surf_h, S1GuideRect view, uint8_t frame,
+                           int32_t saved_join) {
+    static S1LvPoseSnapshot snap;
+    static S1PosePath path;
+    static uint32_t previous;
+    static int32_t sw, vh, sh;
+    static uint8_t fr;
+    if (revision != previous || sw != view.w || vh != view.h || sh != surf_h || frame != fr) {
+        if (revision != previous && !s1_ui_read_lv_pose(&snap, revision)) return 0;
+        S1GuideRect box;
+        if (surf_h > INT16_MAX || !s1_guide_frame(view, frame, &box)) return 0;
+        path.count = layout_lv_pose(path.seg, path.xy, &path.main_count, &snap.pose, snap.xy,
+                                    snap.pose.count, snap.detail_at, snap.v2, surf_h, box);
+        previous = revision;
+        sw = view.w; vh = view.h; sh = surf_h; fr = frame;
+    }
+    if (!path.count) return 0;
+    int hi = view.h >= 900;
+    FW_VG_SETI(VG_STROKE_JOIN_STYLE, (int32_t)VG_JOIN_ROUND);
+    /* Main line stays readable where an interior stroke meets the silhouette. */
+    if (path.main_count < path.count)
+        stroke_lv_pose(&path, path.main_count, path.count - path.main_count, hi, 1);
+    stroke_lv_pose(&path, 0u, path.main_count, hi, 0);
+    FW_VG_SETF(VG_STROKE_LINE_WIDTH, F32_2_0);
+    FW_VG_SETI(VG_STROKE_JOIN_STYLE, saved_join);
+    return 1;
+}
+
+/* Partition one weight independently. Prefer the last lift before the
+ * coordinate limit; for a continuous run, overlap the last coordinate.
+ * Adjacent batch sizes sum to more than the limit within each weight,
+ * so two weights still fit the fixed descriptor budget. */
+static int plan_pose_ink(S1LvPoseInkPath *p, unsigned first, unsigned end, unsigned *total) {
+    while (first < end) {
+        unsigned n = end - first, next = end;
+        if (n > S1_POSE_DMP_POINTS) {
+            unsigned cut = first + S1_POSE_DMP_POINTS;
+            while (cut > first && p->seg[cut] != SEG_MOVE_TO) --cut;
+            n = cut > first ? cut - first : S1_POSE_DMP_POINTS;
+            next = cut > first ? cut : first + n - 1u;
+        }
+        if (n < 2u || p->batches >= S1_POSE_INK_BATCHES || *total + n > S1_POSE_INK_VERTICES)
+            return 0;
+        p->batch[p->batches].first = (uint16_t)first;
+        p->batch[p->batches++].count = (uint16_t)n;
+        *total += n;
+        first = next;
+    }
+    return 1;
+}
+
+static void layout_pose_ink(S1LvPoseInkPath *p, const S1LvPoseInkSnapshot *s,
+                            int32_t surf_h, S1GuideRect frame) {
+    unsigned main = 0, total = 0;
+    unsigned count = layout_lv_pose(p->seg, p->xy, &main, &s->pose.base, s->xy,
+                                    s->pose.count, s->pose.detail_at, 1, surf_h, frame);
+    p->batches = 0;
+    if (!count || !plan_pose_ink(p, 0, main, &total)) goto invalid;
+    p->main_batches = p->batches;
+    if (!plan_pose_ink(p, main, count, &total)) goto invalid;
+    /* Expand in-place from the end, leaving an immutable MOVE_TO at every
+     * batch start. No per-swap stitching or buffer mutation is needed. */
+    for (unsigned i = p->batches; i-- > 0;) {
+        unsigned n = p->batch[i].count, first = p->batch[i].first;
+        total -= n;
+        for (unsigned j = n; j-- > 0;) {
+            p->xy[total+j][0] = p->xy[first+j][0];
+            p->xy[total+j][1] = p->xy[first+j][1];
+            p->seg[total+j] = j ? p->seg[first+j] : SEG_MOVE_TO;
+        }
+        p->batch[i].first = (uint16_t)total;
+    }
+    return;
+invalid:
+    p->batches = 0;
+}
+
+static void stroke_pose_ink(const S1LvPoseInkPath *p, unsigned begin, unsigned end, int hi, int detail) {
+    if (begin == end) return;
+    for (int light = 0; light < 2; ++light) {
+        lv_pose_ink_style(hi, detail, light);
+        for (unsigned i = begin; i < end; ++i) {
+            unsigned first = p->batch[i].first;
+            draw_pose_dmp(p->seg + first, p->xy + first, p->batch[i].count);
+        }
+    }
+}
+
+__attribute__((noinline))
+static int render_pose_ink(uint32_t revision, int32_t surf_h, S1GuideRect view, uint8_t frame,
+                            int32_t saved_join) {
+    const S1LvPoseInkSnapshot *s;
+    S1LvPoseInk *ink = s1_ui_acquire_pose_ink(revision, &s);
+    if (!ink) return 0;
+    S1LvPoseInkPath *p = &ink->path;
+    if (revision != p->revision || view.w != p->sw || view.h != p->vh || surf_h != p->sh || frame != p->frame) {
+        S1GuideRect box;
+        p->batches = 0;
+        if (surf_h <= INT16_MAX && s1_guide_frame(view, frame, &box))
+            layout_pose_ink(p, s, surf_h, box);
+        p->revision = revision;
+        p->sw = view.w; p->vh = view.h; p->sh = surf_h; p->frame = frame;
+    }
+    if (p->batches) {
+        int hi = view.h >= 900;
+        FW_VG_SETI(VG_STROKE_JOIN_STYLE, (int32_t)VG_JOIN_ROUND);
+        stroke_pose_ink(p, p->main_batches, p->batches, hi, 1);
+        stroke_pose_ink(p, 0, p->main_batches, hi, 0);
+        FW_VG_SETF(VG_STROKE_LINE_WIDTH, F32_2_0);
+        FW_VG_SETI(VG_STROKE_JOIN_STYLE, saved_join);
+    }
+    int drawn = p->batches != 0;
+    s1_ui_release_pose_ink(ink);
+    return drawn;
+}
+
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     const S1UiRuntimeState *st = s1_ui_get_state();
     S1UiLvHudBox lv_hud;
     S1UiLvGuides lv_guides;
     S1UiLvMonitorBar lv_mon;
     int has_prog   = s1_ui_get_progress(0);
-    int has_guides = (st && (st->mode == S1_UI_MODE_CLOSED || st->mode == S1_UI_MODE_FLOAT) && !has_prog)
-                     ? s1_ui_query_lv_guides(&lv_guides) : 0;
+    int lv = st && !has_prog && (st->mode == S1_UI_MODE_CLOSED || st->mode == S1_UI_MODE_FLOAT);
+    int has_guides = lv ? s1_ui_query_lv_guides(&lv_guides) : 0;
+    uint32_t lv_pose = lv && !st->disp_peek ? s1_ui_lv_pose_revision() : 0u;
     int has_mon    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
                      ? s1_ui_query_lv_monitor_bar(&lv_mon) : 0;
     int has_hud    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
                      ? s1_ui_query_lv_hud(&lv_hud) : 0;
     if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) &&
-                !has_prog && !has_hud && !has_guides && !has_mon))
+                !has_prog && !has_hud && !has_guides && !has_mon && !lv_pose))
         return;
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
         return;
@@ -1604,8 +1812,30 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
         } else {
             /* Guides render underneath Quick Float (instant live preview!) and Trap Focus HUD */
             if (has_guides) render_lv_guides(surf_h, vp_w, vp_h, &lv_guides);
+            int pose_drawn = 0;
+            if (lv_pose) {
+                S1GuideRect view = {0, 0, vp_w, vp_h};
+                uint8_t frame = has_guides ? lv_guides.frame : 0u;
+                /* Fit the selected guide inside both the camera crop and
+                 * the two strips, including when the saved scale is 100%.
+                 * All aspect guides and strips are centred in the LCD. */
+                if (ui_pose_active()) {
+                    int pad = (vp_h*S1_POSE_STRIP_HEIGHT + 681) / 682;
+                    S1GuideRect box;
+                    if (s1_guide_frame(view, frame, &box) && box.y < pad) {
+                        view = box;
+                        view.y = pad;
+                        view.h = vp_h - 2*pad;
+                        frame = 0;
+                    }
+                }
+                pose_drawn = (lv_pose & S1_POSE_REV_INK)
+                    ? render_pose_ink(lv_pose, surf_h, view, frame, sv_join)
+                    : render_lv_pose(lv_pose, surf_h, view, frame, sv_join);
+            }
             if (st->mode == S1_UI_MODE_FLOAT) {
-                if (!skin || !skin->render_quick_bar(&s_draw)) render_two_row_float(surf_h, vp_w, vp_h, st);
+                if (!ui_draw_pose_bar(&s_draw, pose_drawn) && (!skin || !skin->render_quick_bar(&s_draw)))
+                    render_two_row_float(surf_h, vp_w, vp_h, st);
             } else {
                 if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
                 if (has_mon) render_lv_monitor_bar(surf_h, vp_w, vp_h, &lv_mon);

@@ -154,14 +154,18 @@ static void test_menu_position(const S1UiSkinSdk *api, int stock) {
     uint16_t cursor = 0;
     assert(ui_skin_host()->picker(&cursor) == &leaf_rows[9] && cursor == 15);
     menu_key_packet(K_UP, 0);
-    menu_key_packet(K_HALF, K_HALF);
-    assert(ui_skin_host()->state->mode == S1_UI_MODE_CLOSED);
     unsigned old_writes = writes;
+    menu_key_packet(K_HALF, K_HALF);
+    assert(ui_skin_host()->state->mode == S1_UI_MODE_CLOSED && writes == old_writes);
     nav_tick += 100;
     open_bar(nav_tick);
     nav_tick += 100;
     menu_key_packet(K_DOWN, 0);
+    unsigned first_save = s1_kv_get_state()->active_slot == 0u;
     menu_key_packet(K_BACK, 0);
+    /* First save can now occur at explicit BACK, never on the prior HALF. */
+    assert(writes == old_writes + first_save);
+    old_writes = writes;
     choices = 12;
     middle_rows[0].flags = leaf_rows[0].flags = S1_UI_FLAG_HIDDEN;
     s1_ui_open_menu();
