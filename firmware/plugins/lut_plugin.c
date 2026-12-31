@@ -61,6 +61,18 @@ typedef struct S1LutPreset {
 
 /* Heap-allocated heavy buffers (~1.80 MiB in PB3 3.06 MiB tail RAM, freeing ~10 KiB in 64 KiB slot!) */
 typedef struct S1LutHeapMem {
+    /* Small hot/frequently-accessed fields at offset < 4096 -> Thumb-2 imm12 addressing (saves ~400 B .text!) */
+    S1SmpPool         smp                              __attribute__((aligned(64)));
+    char              loaded_l1[64];
+    char              loaded_l2[64];
+    char              batch_msg[96];
+    char              man_path[32];
+    uint32_t          man_hnd[8];
+    char              man_fname[64];
+    S1LutCatalogEntry man_tmp;
+    S1OpticsParams    preset_optics[LUT_MAX_PRESETS];
+    S1LutPreset       presets[LUT_MAX_PRESETS];
+    /* Large bulk buffers & tables */
     uint32_t          lut1_raw[S1L_YCBCR33_NODES];
     uint32_t          lut2_raw[S1L_YCBCR33_NODES];
     uint32_t          comp_ycbcr[S1L_YCBCR33_NODES];
@@ -76,8 +88,6 @@ typedef struct S1LutHeapMem {
     uint8_t           film_ini_buf[16384]              __attribute__((aligned(64)));
     S1OpticsHeap      optics                           __attribute__((aligned(64)));
     S1LutExifMem      exif                             __attribute__((aligned(64)));
-    S1LutPreset       presets[LUT_MAX_PRESETS];
-    S1OpticsParams    preset_optics[LUT_MAX_PRESETS];
     S1BlueNoise32     bn                               __attribute__((aligned(64)));
     S1DebandScratch   deband                           __attribute__((aligned(64)));
     S1LutParseScratch parse_scratch;
@@ -101,7 +111,7 @@ static volatile uint32_t s_reconfig_busy       = 0u;
 static volatile uint32_t s_batch_busy          = 0u;
 static volatile uint32_t s_deferred_uitsk_sync = 0u;
 static volatile uint32_t s_glow_busy           = 0u;
-static char            s_batch_msg[96];
+#define s_batch_msg (s_mem->batch_msg)
 
 static inline uint16_t *lut_beef_ptr(uint8_t idx) {
     return s_mem ? s_mem->beef_buf[idx & 1u] : 0;
@@ -136,7 +146,7 @@ static volatile uint32_t s_defer_last_ms  = 0u;
 
 static S1PhotoHandle   s_photo_h         = S1_PHOTO_INVALID_HANDLE;
 static S1PhotoHandle   s_photo_h_full    = S1_PHOTO_INVALID_HANDLE;
-static S1SmpPool       s_smp             __attribute__((aligned(64)));
+#define s_smp          (s_mem->smp)
 static uint32_t        s_baked_shots     = 0u;
 static uint32_t        s_grain_shot_seq  = 0x13579BDFu;
 
@@ -156,8 +166,8 @@ static uint8_t         s_comp_ready    = 0u;
 static uint8_t         s_comp_is_mono  = 0u;
 static uint8_t         s_beef_ready    = 0u;
 static int32_t         s_last_apply_rc = 0;
-static char            s_loaded_l1[64];
-static char            s_loaded_l2[64];
+#define s_loaded_l1 (s_mem->loaded_l1)
+#define s_loaded_l2 (s_mem->loaded_l2)
 
 /* Master & mode controls (all persisted in s_kv) */
 static int32_t         s_enabled       = 0; /* Master LUT switch (forces LV + SOOC together) */
@@ -202,6 +212,7 @@ static int32_t         s_opt_glow_mode    = 0;
 static int32_t         s_opt_glow_str     = 35;
 static int32_t         s_opt_glow_rad     = OPT_RAD_MED;
 static int32_t         s_opt_glow_thr     = 60;
+static int32_t         s_opt_glow_tint    = 1;
 static int32_t         s_opt_grain_mode   = 0;
 static int32_t         s_opt_grain_str    = 30;
 static int32_t         s_opt_grain_prof   = OPT_GPROF_NEG;
@@ -424,10 +435,10 @@ static void sort_catalog_range_alpha(uint32_t start_idx, uint32_t end_idx) {
  * (len <= 12, stem <= 8, ext <= 3), silently skipping .CUBE (4-char ext) and long filenames,
  * whereas vfs_open64 natively opens full 255-char exFAT filenames, spaces, and .CUBE!
  * Line syntax: "filename.cube" or "filename.cube|Custom UTF-8 Display Title". */
-static char              s_man_path[32];
-static uint32_t          s_man_hnd[8];
-static char              s_man_fname[64];
-static S1LutCatalogEntry s_man_tmp;
+#define s_man_path  (s_mem->man_path)
+#define s_man_hnd   (s_mem->man_hnd)
+#define s_man_fname (s_mem->man_fname)
+#define s_man_tmp   (s_mem->man_tmp)
 
 static void __attribute__((noinline)) lut_scan_manifest(uint8_t drv) {
     if (!s_api || !s_api->vfs_open64 || !s_api->vfs_read64 || !s_api->vfs_close64 || !s_mem)
@@ -605,8 +616,10 @@ static void get_active_recipe(const char **out_l1, int32_t *out_s1,
 
 static int has_active_lut_recipe(void) {
     if (s_work_mode == LUT_WORK_FILM) {
-        if (s_film_idx > 0 && (uint32_t)s_film_idx <= s_film_cnt && s_mem && s_film_str > 0)
-            return (s_mem->films[s_film_idx - 1].path[0] != '\0');
+        if (s_film_idx > 0 && (uint32_t)s_film_idx <= s_film_cnt && s_mem && s_film_str > 0) {
+            const S1FilmEntry *fe = &s_mem->films[s_film_idx - 1];
+            return (fe->path[0] != '\0' && (fe->src_kind != S1_FILM_SRC_S1F || fe->ycbcr_grid != 0u));
+        }
         return 0;
     }
     const char *l1, *l2;
@@ -648,6 +661,7 @@ static void sync_edit_and_float_mirrors(void) {
     s_opt_glow_str     = (int32_t)op->glow_str;
     s_opt_glow_rad     = (int32_t)op->glow_rad;
     s_opt_glow_thr     = (int32_t)op->glow_thr;
+    s_opt_glow_tint    = op->glow_no_tint ? 0 : 1;
     s_opt_grain_mode   = (int32_t)op->grain_mode;
     s_opt_grain_str    = (int32_t)op->grain_str;
     s_opt_grain_prof   = (int32_t)op->grain_profile;
@@ -763,11 +777,29 @@ static uint32_t lut_bake_now_ms(void) {
 }
 #endif
 
+static void glow_lock(void) {
+#ifndef S1_HOST_TEST
+    while (__sync_lock_test_and_set(&s_glow_busy, 1u) != 0u)
+        __asm__ volatile("yield" ::: "memory");
+#else
+    s_glow_busy = 1u;
+#endif
+}
+
+static void glow_unlock(void) {
+#ifndef S1_HOST_TEST
+    __sync_lock_release(&s_glow_busy);
+#else
+    s_glow_busy = 0u;
+#endif
+}
+
 static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
     (void)ctx;
     if (!pass || !s_enabled || !s_mem)
         return;
-    const S1OpticsParams *opt = get_active_optics_mut();
+    S1OpticsParams opt_snap = *get_active_optics_mut();
+    const S1OpticsParams *opt = &opt_snap;
     int do_glow  = s1_optics_glow_active(opt);
     int do_lut   = (s_comp_ready != 0u) ? 1 : 0;
     int do_grain = s1_optics_grain_active(opt);
@@ -807,7 +839,10 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
      * NEVER touches s_smp, glow_a/b/core, deband, CH0's bounce[0..2], or shared timing stats! */
     if (pass->w < 1024u && pass->bake_h < 1024u) {
         S1OpticsGrainCtx gctx_tiny;
-        int fuse_grain = (do_lut && do_grain && s1_optics_build_grain_ctx(&gctx_tiny, &s_mem->optics, opt, pass->w));
+        /* allow_rebuild = 0: tiny CH1 lane runs concurrently with CH0 main lane, so NEVER
+         * synthesize grain tiles (which use glow_a/b scratch) on this lane! */
+        int fuse_grain = (do_lut && do_grain &&
+                          s1_optics_build_grain_ctx_ex(&gctx_tiny, &s_mem->optics, opt, pass->w, 0));
         if (do_lut) {
             s1_lut_bake_pass_single_fused(pass, bake_grid, s_comp_is_mono,
                                           dmode, s_mem->y17_hot, bake_lut,
@@ -815,46 +850,71 @@ static void lut_on_photo_pass(void *ctx, S1PhotoPass *pass) {
                                           fuse_grain ? opt_grain_apply_tile : 0,
                                           fuse_grain ? &gctx_tiny : 0,
                                           s_grain_shot_seq, opt->grain_chroma);
-        } else if (do_grain) {
+        } else if (do_grain && s_mem->optics.tile_valid &&
+                   s_mem->optics.tile_built_mode == opt->grain_mode) {
             s1_optics_apply_grain(0, s_api, pass, &s_mem->optics, &s_mem->bounce_tiny, opt, s_grain_shot_seq, 1);
         }
         return;
     }
 
     uint32_t t0 = lut_bake_now_ms();
-    /* Stage 1: Optical Glow / Halation BEFORE 3D-LUT (Q12 Blue Noise dithered -> zero halo rings!) */
-    if (do_glow && !pass->decimated) {
-#ifndef S1_HOST_TEST
-        while (__sync_lock_test_and_set(&s_glow_busy, 1u) != 0u)
-            __asm__ volatile("yield" ::: "memory");
-#else
-        s_glow_busy = 1u;
-#endif
-        s1_optics_apply_glow_ex(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce,
-                                s_dither ? s_mem->bn.u8 : 0, opt, 0);
-#ifndef S1_HOST_TEST
-        __sync_lock_release(&s_glow_busy);
-#else
-        s_glow_busy = 0u;
-#endif
-    }
-
-    /* Stage 2 + 3 Fused: Direct-YCbCr 3D-LUT (+ Pre-LUT Q2 Deband) + In-Tile NEON Film Grain!
-     * Running grain on hot L1 bounce tiles before DRAM writeback eliminates 96 MB Uncached DDR! */
     if (do_grain && !pass->decimated && pass->w >= 2560u)
         s_grain_shot_seq += 0x9E3779B9u;
+
+    /* Full Single-Pass L1-Tile Fusion: Glow (u8 or 10-bit Q2) -> 3D-LUT -> NEON Grain!
+     * Eliminates BOTH Glow's 20-96 MB AND Grain's 96 MB Uncached DDR round-trips! */
     if (do_lut) {
-        S1OpticsGrainCtx gctx;
-        int fuse_grain = (do_grain && s1_optics_build_grain_ctx(&gctx, &s_mem->optics, opt, pass->w));
-        s1_lut_bake_pass_fused(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
-                               dmode, s_mem->y17_hot, bake_lut,
-                               &s_mem->bn, &s_mem->deband, s_mem->bounce,
-                               fuse_grain ? opt_grain_apply_tile : 0,
-                               fuse_grain ? &gctx : 0,
-                               s_grain_shot_seq, opt->grain_chroma);
-    } else if (do_grain) {
-        /* Standalone pure-optics grain mode (LUT = OFF) */
-        s1_optics_apply_grain(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce, opt, s_grain_shot_seq, 0);
+        S1OpticsGlowCtx  glow_ctx;
+        S1OpticsGrainCtx grain_ctx;
+        int fuse_glow   = 0;
+        int fuse_grain  = 0;
+        int glow_locked = 0;
+        int want_glow   = (do_glow && !pass->decimated && pass->slice_count == 1u) ? 1 : 0;
+        int need_gprep  = (do_grain && (!s_mem->optics.tile_valid ||
+                                        s_mem->optics.tile_built_mode != opt->grain_mode)) ? 1 : 0;
+        if (want_glow || need_gprep) {
+            glow_lock();
+            glow_locked = 1;
+        }
+        /* Build Grain BEFORE Glow so any lazy grain tile synthesis (uses glow_a/b scratch)
+         * can NEVER clobber hp->glow_a[] prepared for fused Glow! */
+        if (do_grain)
+            fuse_grain = s1_optics_build_grain_ctx(&grain_ctx, &s_mem->optics, opt, pass->w);
+        if (want_glow) {
+            fuse_glow = s1_optics_prepare_glow_ctx(&glow_ctx, &s_smp, s_api, pass, &s_mem->optics,
+                                                   s_mem->bounce, s_dither ? s_mem->bn.u8 : 0, opt, 0);
+        }
+        if (glow_locked && !fuse_glow) {
+            glow_unlock();
+            glow_locked = 0;
+        }
+        s1_lut_bake_pass_full_fused(&s_smp, s_api, pass, bake_grid, s_comp_is_mono,
+                                    dmode, s_mem->y17_hot, bake_lut,
+                                    &s_mem->bn, &s_mem->deband, s_mem->bounce,
+                                    fuse_glow  ? opt_glow_apply_tile_u8 : 0,
+                                    fuse_glow  ? opt_glow_apply_tile_q2 : 0,
+                                    fuse_glow  ? &glow_ctx              : 0,
+                                    fuse_grain ? opt_grain_apply_tile   : 0,
+                                    fuse_grain ? &grain_ctx             : 0,
+                                    s_grain_shot_seq, opt->grain_chroma);
+        if (glow_locked)
+            glow_unlock();
+    } else {
+        /* Standalone pure-optics mode (LUT = OFF): Glow and/or Grain directly via NEON kernels */
+        if (do_glow && !pass->decimated && pass->slice_count == 1u) {
+            glow_lock();
+            s1_optics_apply_glow_ex(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce,
+                                    s_dither ? s_mem->bn.u8 : 0, opt, 0);
+            glow_unlock();
+        }
+        if (do_grain) {
+            if (!s_mem->optics.tile_valid || s_mem->optics.tile_built_mode != opt->grain_mode) {
+                glow_lock();
+                s1_optics_prepare_grain(&s_mem->optics, opt);
+                glow_unlock();
+            }
+            s1_optics_apply_grain(&s_smp, s_api, pass, &s_mem->optics, s_mem->bounce, opt, s_grain_shot_seq, 0);
+        }
     }
 
     uint32_t dt = (uint32_t)(lut_bake_now_ms() - t0);
@@ -992,8 +1052,12 @@ static void lut_apply_optics_only(void) {
     const S1OpticsParams *opt = get_active_optics_mut();
     int opt_on = s1_optics_any_active(opt);
     if (s_enabled && opt_on && ensure_heap_mem()) {
-        if (s1_optics_grain_active(opt))
+        if (s1_optics_grain_active(opt) &&
+            (!s_mem->optics.tile_valid || s_mem->optics.tile_built_mode != opt->grain_mode)) {
+            /* Drain in-flight CDU bakes BEFORE s1_optics_prepare_grain() overwrites glow_a/b! */
+            sync_photo_active(0);
             s1_optics_prepare_grain(&s_mem->optics, opt);
+        }
         if (s_api && s_api->photo_bump_cfg_gen)
             s_api->photo_bump_cfg_gen();
         sync_photo_active(1);
@@ -1617,6 +1681,7 @@ static void on_film_sel_chg(int32_t idx) {
         s1_optics_clamp(&s_film_optics);
     } else {
         s_film_title[0] = '\0';
+        s1_optics_set_defaults(&s_film_optics);
     }
     lut_schedule_apply(1);
     lut_save_kv(0);
@@ -1662,6 +1727,12 @@ static void on_opt_glow_thr_chg(int32_t v) {
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     get_active_optics_mut()->glow_thr = (uint8_t)v;
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
+static void on_opt_glow_tint_chg(int32_t v) {
+    get_active_optics_mut()->glow_no_tint = v ? 0u : 1u;
     lut_apply_optics_only();
     lut_save_kv(0);
 }
@@ -1904,8 +1975,13 @@ static int on_batch_key_hook(const S1KeyEventInfo *ev, void *ctx) {
 static void lut_prepare_active_from_worker(void) {
     sync_edit_and_float_mirrors();
     sync_ui_visibility();
-    if (!s_enabled || !has_active_lut_recipe() || !s_mem)
+    if (!s_enabled || !s_mem)
         return;
+    if (!has_active_lut_recipe()) {
+        if (s1_optics_any_active(get_active_optics_mut()))
+            sync_photo_active(1);
+        return;
+    }
     if (s_work_mode == LUT_WORK_FILM) {
         s_defer_style    = 1u;
         s_defer_hb_ticks = LUT_SWITCH_DEBOUNCE_TICKS;
@@ -2055,6 +2131,7 @@ static int lut_batch_worker_body(int is_async) {
     }
 
     s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
+    s_loaded_film_id = 0u;
 
     if (is_async) {
         lut_prepare_active_from_worker();
@@ -2211,8 +2288,9 @@ static int act_rescan_luts(void *ctx) {
     /* Drain any active CDU bake BEFORE lut_scan_manifest() reuses s_mem->lut1_raw & catalog[]! */
     s_comp_ready = 0u;
     sync_photo_active(0);
-    s_loaded_l1[0] = '\0'; s_lut1_grid = 0u;
-    s_loaded_l2[0] = '\0'; s_lut2_grid = 0u;
+    if (s_mem) { s_loaded_l1[0] = '\0'; s_loaded_l2[0] = '\0'; }
+    s_lut1_grid = 0u; s_lut2_grid = 0u;
+    s_loaded_film_id = 0u;
     lut_scan_catalog();
 #ifndef S1_HOST_TEST
     __sync_lock_release(&s_reconfig_busy);
@@ -2413,6 +2491,11 @@ static S1UiItem s_optics_items[] = {
         .u.num = { &s_opt_glow_thr, 0, 100, 5, 4, 0, "%", on_opt_glow_thr_chg }
     },
     {
+        .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
+        .label = "光晕染色|Halation Tint",
+        .u.toggle = { &s_opt_glow_tint, on_opt_glow_tint_chg }
+    },
+    {
         .type = S1_UI_ENUM, .flags = 0u, .persist_id = 0u,
         .label = "胶片颗粒|Film Grain",
         .u.enm = { &s_opt_grain_mode, k_grain_mode_opts, (uint16_t)OPT_GRAIN_COUNT, on_opt_grain_mode_chg }
@@ -2474,7 +2557,7 @@ enum {
 static S1UiItem s_main_items[MI_COUNT] = {
     [MI_ENABLE] = {
         .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
-        .label = "启用 LUT (监看+直出)|Enable LUT",
+        .label = "光学处理 (监看+直出)|Optics & LUT",
         .u.toggle = { &s_enabled, on_enabled_chg }
     },
     [MI_MODE] = {
@@ -2601,7 +2684,7 @@ enum {
 static S1UiItem s_float_items[FI_COUNT] = {
     [FI_ENABLE] = {
         .type = S1_UI_TOGGLE, .flags = 0u, .persist_id = 0u,
-        .label = "LUT开关|LUT",
+        .label = "光学处理|Optics",
         .u.toggle = { &s_enabled, on_enabled_chg }
     },
     [FI_MODE] = {

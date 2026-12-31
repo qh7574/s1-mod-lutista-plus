@@ -1672,6 +1672,16 @@ static void s1_deband_upsample_c_q2(const int8_t *pc, uint32_t tx, uint32_t tw,
  * Unified Multi-Slice SMP Job Dispatcher (8-row strips, 12ms cooperative yield!)
  * ============================================================================ */
 
+/* Optional pre-LUT L1-tile glow fusion hooks (decouples lut_bake.h from lut_optics.h):
+ * runs directly on hot L1 bounce tiles (8-bit u8 or 10-bit Q2 after Deband), saving 20-96 MB DDR! */
+typedef void (*s1_glow_tile_u8_fn)(const void *ctx, uint8_t *py, int8_t *pc,
+                                   uint32_t tx, uint32_t tw, uint32_t y,
+                                   uint32_t worker_idx, int do_c);
+typedef void (*s1_glow_tile_q2_fn)(const void *ctx, uint16_t *y_q2,
+                                   uint16_t *cb_q2, uint16_t *cr_q2,
+                                   uint32_t tx, uint32_t tw, uint32_t y,
+                                   uint32_t worker_idx, int do_c);
+
 /* Optional post-LUT L1-tile grain fusion hook (decouples lut_bake.h from lut_optics.h):
  * runs directly on hot L1 bounce tiles before Uncached DRAM writeback, saving 96 MB DDR! */
 typedef void (*s1_grain_tile_fn)(const void *ctx, uint8_t *py, int8_t *pc,
@@ -1695,6 +1705,9 @@ typedef struct {
     const S1BlueNoise32 *bn;
     S1DebandScratch     *deband; /* Non-NULL only when dither_mode == S1_LUT_DITHER_DEBAND */
     S1BakeBounce        *bounce; /* Optional array of 3 per-core Cached L1 bounce tiles */
+    s1_glow_tile_u8_fn   glow_u8_fn;
+    s1_glow_tile_q2_fn   glow_q2_fn;
+    const void          *glow_ctx;
     s1_grain_tile_fn     grain_fn;
     const void          *grain_ctx;
     uint32_t             grain_seed;
@@ -1734,10 +1747,13 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
     const S1BlueNoise32 *bn = job->bn;
     S1DebandScratch *dg = (job->dither_mode == S1_LUT_DITHER_DEBAND) ? job->deband : 0;
     S1DebandCore *dc_buf = dg ? &dg->core[wi] : 0;
-    const s1_grain_tile_fn grain_fn  = job->grain_fn;
-    const void            *grain_ctx = job->grain_ctx;
-    const int              grain_c   = (grain_fn && job->grain_chroma) ? 1 : 0;
-    const int              mono_zero = (job->is_mono && !grain_c) ? 1 : 0;
+    const s1_glow_tile_u8_fn glow_u8_fn = job->glow_u8_fn;
+    const s1_glow_tile_q2_fn glow_q2_fn = job->glow_q2_fn;
+    const void              *glow_ctx   = job->glow_ctx;
+    const s1_grain_tile_fn   grain_fn   = job->grain_fn;
+    const void              *grain_ctx  = job->grain_ctx;
+    const int                grain_c    = (grain_fn && job->grain_chroma) ? 1 : 0;
+    const int                mono_zero  = (job->is_mono && !grain_c) ? 1 : 0;
 
     for (uint32_t s = u0; s < u1; ++s) {
         uint32_t si = 0u;
@@ -1761,7 +1777,7 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                 s1_bake_dsb();
             }
 
-            if (dg || bounce_y || bounce_c) {
+            if (dg || bounce_y || bounce_c || glow_u8_fn || glow_q2_fn) {
                 for (uint32_t r = r0; r < r1; ++r) {
                     uint32_t ph = sl->phys_row0 + r * sl->phys_step;
                     const S1BnRowPack *rp = s1_bake_dither_pack(bn, job->grid, job->dither_mode, ph);
@@ -1779,11 +1795,15 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                         if (dg) {
                             s1_deband_upsample_y_q2(py, tx, tw, r, ph, dg, bn, dc_buf, dc_buf->y0_q2);
                             s1_deband_upsample_c_q2(pc, tx, tw, r, ph, dg, bn, dc_buf);
+                            if (glow_q2_fn)
+                                glow_q2_fn(glow_ctx, dc_buf->y0_q2, dc_buf->cb_q2, dc_buf->cr_q2, tx, tw, r, wi, 1);
                             s1_bake_row_q2(dc_buf->y0_q2, dc_buf->cb_q2, dc_buf->cr_q2,
                                            py, job->is_mono ? dc_buf->c_tmp : pc, tw,
                                            job->grid, job->is_mono, job->y17, job->lut4, rp, dy, dc);
                             if (job->is_mono && (!bounce_c || grain_c)) s1_burst_zero((uint8_t *)pc, tw);
                         } else {
+                            if (glow_u8_fn)
+                                glow_u8_fn(glow_ctx, py, pc, tx, tw, r, wi, 1);
                             s1_bake_row_nv16(py, pc, tw, job->grid, job->is_mono,
                                              job->y17, job->lut4, rp, dy, dc,
                                              (bounce_c && !grain_c) ? 0 : 1);
@@ -1840,7 +1860,7 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                 s1_bake_dsb();
             }
 
-            if (dg || bounce_y || bounce_c) {
+            if (dg || bounce_y || bounce_c || glow_u8_fn || glow_q2_fn) {
                 for (uint32_t p = p0; p < p1; ++p) {
                     uint32_t r    = p << 1;
                     uint32_t pr   = sl->phys_row0 + r * sl->phys_step;
@@ -1869,6 +1889,10 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
                             s1_deband_upsample_y_q2(py0, tx, tw, r,      pr,      dg, bn, dc_buf, dc_buf->y0_q2);
                             s1_deband_upsample_y_q2(py1, tx, tw, r + 1u, pr + 1u, dg, bn, dc_buf, dc_buf->y1_q2);
                             s1_deband_upsample_c_q2(pc,  tx, tw, r,      pr >> 1, dg, bn, dc_buf);
+                            if (glow_q2_fn) {
+                                glow_q2_fn(glow_ctx, dc_buf->y0_q2, dc_buf->cb_q2, dc_buf->cr_q2, tx, tw, r,      wi, 1);
+                                glow_q2_fn(glow_ctx, dc_buf->y1_q2, 0,             0,             tx, tw, r + 1u, wi, 0);
+                            }
                             s1_bake_row_q2(dc_buf->y0_q2, dc_buf->cb_q2, dc_buf->cr_q2,
                                            py0, job->is_mono ? dc_buf->c_tmp : pc, tw,
                                            job->grid, job->is_mono, job->y17, job->lut4, rp0, dy0, dc0);
@@ -1888,6 +1912,10 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
 #endif
                             }
                         } else {
+                            if (glow_u8_fn) {
+                                glow_u8_fn(glow_ctx, py0, pc, tx, tw, r,      wi, 1);
+                                glow_u8_fn(glow_ctx, py1,  0, tx, tw, r + 1u, wi, 0);
+                            }
                             s1_bake_pair_nv12(py0, py1, pc, tw, job->grid, job->is_mono,
                                               job->y17, job->lut4, rp0, rp1, dy0, dy1, dc0, dc1,
                                               (bounce_c && !grain_c) ? 0 : 1);
@@ -1949,11 +1977,14 @@ static void s1_bake_strip_worker(void *vctx, uint32_t u0, uint32_t u1, uint32_t 
 static S1LutBakeJob s_lut_bake_job;
 static S1LutBakeJob s_lut_tiny_job;
 
-static inline uint32_t s1_lut_bake_init_job(S1LutBakeJob *job, const S1PhotoPass *pass,
+static __attribute__((noinline)) uint32_t s1_lut_bake_init_job(S1LutBakeJob *job, const S1PhotoPass *pass,
                                             uint8_t grid, uint8_t is_mono, uint8_t dither_mode,
                                             const uint8_t *y17, const uint32_t *lut4,
                                             const S1BlueNoise32 *bn, S1DebandScratch *deband,
                                             S1BakeBounce *bounce,
+                                            s1_glow_tile_u8_fn glow_u8_fn,
+                                            s1_glow_tile_q2_fn glow_q2_fn,
+                                            const void *glow_ctx,
                                             s1_grain_tile_fn grain_fn, const void *grain_ctx,
                                             uint32_t grain_seed, uint8_t grain_chroma) {
     job->slices       = pass->slices;
@@ -1971,6 +2002,9 @@ static inline uint32_t s1_lut_bake_init_job(S1LutBakeJob *job, const S1PhotoPass
     job->bn           = bn;
     job->deband       = deband;
     job->bounce       = bounce;
+    job->glow_u8_fn   = glow_u8_fn;
+    job->glow_q2_fn   = glow_q2_fn;
+    job->glow_ctx     = glow_ctx;
     job->grain_fn     = grain_fn;
     job->grain_ctx    = grain_ctx;
     job->grain_seed   = grain_seed;
@@ -1990,14 +2024,17 @@ static inline uint32_t s1_lut_bake_init_job(S1LutBakeJob *job, const S1PhotoPass
     return total_strips;
 }
 
-static inline void s1_lut_bake_pass_fused(S1SmpPool *smp, const S1SdkApi *api,
-                                          S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
-                                          uint8_t dither_mode,
-                                          const uint8_t *y17, const uint32_t *lut4,
-                                          const S1BlueNoise32 *bn, S1DebandScratch *deband,
-                                          S1BakeBounce bounce_3x[3],
-                                          s1_grain_tile_fn grain_fn, const void *grain_ctx,
-                                          uint32_t grain_seed, uint8_t grain_chroma) {
+static inline void s1_lut_bake_pass_full_fused(S1SmpPool *smp, const S1SdkApi *api,
+                                               S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
+                                               uint8_t dither_mode,
+                                               const uint8_t *y17, const uint32_t *lut4,
+                                               const S1BlueNoise32 *bn, S1DebandScratch *deband,
+                                               S1BakeBounce bounce_3x[3],
+                                               s1_glow_tile_u8_fn glow_u8_fn,
+                                               s1_glow_tile_q2_fn glow_q2_fn,
+                                               const void *glow_ctx,
+                                               s1_grain_tile_fn grain_fn, const void *grain_ctx,
+                                               uint32_t grain_seed, uint8_t grain_chroma) {
     if (!pass || !lut4 || (grid != 17u && grid != 33u) || pass->slice_count == 0u)
         return;
 #ifdef S1_HOST_TEST
@@ -2015,6 +2052,7 @@ static inline void s1_lut_bake_pass_fused(S1SmpPool *smp, const S1SdkApi *api,
 
     uint32_t total_strips = s1_lut_bake_init_job(&s_lut_bake_job, pass, grid, is_mono,
                                                  dither_mode, y17, lut4, bn, active_dg, bounce_3x,
+                                                 glow_u8_fn, glow_q2_fn, glow_ctx,
                                                  grain_fn, grain_ctx, grain_seed, grain_chroma);
     if (total_strips > 0u) {
         /* ONE single fine-grained 8-row strip SMP launch with 12ms Core-0 cooperative yield! */
@@ -2024,14 +2062,28 @@ static inline void s1_lut_bake_pass_fused(S1SmpPool *smp, const S1SdkApi *api,
     pass->touched_partial = 0u;
 }
 
+static inline void s1_lut_bake_pass_fused(S1SmpPool *smp, const S1SdkApi *api,
+                                          S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
+                                          uint8_t dither_mode,
+                                          const uint8_t *y17, const uint32_t *lut4,
+                                          const S1BlueNoise32 *bn, S1DebandScratch *deband,
+                                          S1BakeBounce bounce_3x[3],
+                                          s1_grain_tile_fn grain_fn, const void *grain_ctx,
+                                          uint32_t grain_seed, uint8_t grain_chroma) {
+    s1_lut_bake_pass_full_fused(smp, api, pass, grid, is_mono, dither_mode,
+                                y17, lut4, bn, deband, bounce_3x,
+                                0, 0, 0, grain_fn, grain_ctx, grain_seed, grain_chroma);
+}
+
 static inline void s1_lut_bake_pass_ex(S1SmpPool *smp, const S1SdkApi *api,
                                        S1PhotoPass *pass, uint8_t grid, uint8_t is_mono,
                                        uint8_t dither_mode,
                                        const uint8_t *y17, const uint32_t *lut4,
                                        const S1BlueNoise32 *bn, S1DebandScratch *deband,
                                        S1BakeBounce bounce_3x[3]) {
-    s1_lut_bake_pass_fused(smp, api, pass, grid, is_mono, dither_mode,
-                           y17, lut4, bn, deband, bounce_3x, 0, 0, 0u, 0u);
+    s1_lut_bake_pass_full_fused(smp, api, pass, grid, is_mono, dither_mode,
+                                y17, lut4, bn, deband, bounce_3x,
+                                0, 0, 0, 0, 0, 0u, 0u);
 }
 
 /* Back-compatible wrapper for host tests */
@@ -2062,7 +2114,7 @@ static inline void s1_lut_bake_pass_single_fused(S1PhotoPass *pass, uint8_t grid
 
     uint32_t total_strips = s1_lut_bake_init_job(&s_lut_tiny_job, pass, grid, is_mono,
                                                  dither_mode, y17, lut4, bn, 0, bounce_1x,
-                                                 grain_fn, grain_ctx, grain_seed, grain_chroma);
+                                                 0, 0, 0, grain_fn, grain_ctx, grain_seed, grain_chroma);
     if (total_strips > 0u)
         s1_bake_strip_worker(&s_lut_tiny_job, 0u, total_strips, 0u);
     pass->modified        = 1u;

@@ -1771,8 +1771,8 @@ static void test_optics_and_film_packs(const char *tmp_root) {
             y_buf[y * W + x] = 252u;
     op.glow_mode = OPT_GLOW_HALATION;
     s1_optics_apply_glow(0, 0, &pass, &s_mem->optics, &s_mem->bounce_tiny, &op, 1);
-    assert(c_buf[240u * W + 346u] < -2);    /* Cb shifted negative (warm yellow/amber) */
-    assert(c_buf[240u * W + 347u] > 8);     /* Cr shifted positive (red-orange halation!) */
+    assert(c_buf[240u * W + 346u] <= -2);   /* Cb shifted negative (subtle warm amber) */
+    assert(c_buf[240u * W + 347u] >= 4 && c_buf[240u * W + 347u] <= 24); /* Natural non-over-red halation! */
     assert(c_buf[10u * W + 11u] == 0);      /* Far dark corner untouched */
 
     /* Multi-tile (W=1280 > 1024) bit-exact check: Uncached L1 burst-bounce MUST equal Cached direct (0 LSB)! */
@@ -1921,6 +1921,158 @@ static void test_optics_and_film_packs(const char *tmp_root) {
                 }
             }
         }
+
+        /* 2c. Full Single-Pass Fusion Parity: Glow (Mist+Halation + Blue Noise) -> LUT -> Grain
+         *     MUST match separate Glow -> LUT -> Grain to 0-LSB on NV16 & NV12, cached & bounce! */
+        for (int is_nv16 = 0; is_nv16 <= 1; ++is_nv16) {
+            for (int cached = 0; cached <= 1; ++cached) {
+                for (uint32_t y = 0u; y < FH; ++y) {
+                    for (uint32_t x = 0u; x < FW; ++x) {
+                        /* Bright specular core on left [100..180] + clean dark region on right [900..1152) */
+                        uint8_t yv = (x >= 100u && x < 180u && y >= 16u && y < 48u) ? 252u : 48u;
+                        fy_a[y * FW + x] = fy_b[y * FW + x] = yv;
+                        fc_a[y * FW + x] = fc_b[y * FW + x] = 0;
+                    }
+                }
+                S1PhotoPass pa, pb;
+                memset(&pa, 0, sizeof(pa)); memset(&pb, 0, sizeof(pb));
+                pa.w = pb.w = FW; pa.h = pb.h = FH; pa.bake_h = pb.bake_h = FH; pa.row_span = pb.row_span = FW;
+                pa.is_nv16 = pb.is_nv16 = (uint8_t)is_nv16;
+                pa.y_cached = pb.y_cached = cached;
+                pa.c_cached = pb.c_cached = cached;
+                pa.y_va = (uint32_t)(uintptr_t)fy_a; pa.c_va = (uint32_t)(uintptr_t)fc_a;
+                pb.y_va = (uint32_t)(uintptr_t)fy_b; pb.c_va = (uint32_t)(uintptr_t)fc_b;
+                pa.y_stride = pb.y_stride = FW; pa.c_stride = pb.c_stride = FW;
+                pa.slice_count = pb.slice_count = 1u;
+                pa.slices[0].y_va = pa.y_va; pa.slices[0].c_va = pa.c_va;
+                pb.slices[0].y_va = pb.y_va; pb.slices[0].c_va = pb.c_va;
+                pa.slices[0].h = pb.slices[0].h = FH;
+                pa.slices[0].ys = pb.slices[0].ys = FW;
+                pa.slices[0].cs = pb.slices[0].cs = FW;
+                pa.slices[0].phys_step = pb.slices[0].phys_step = 1u;
+
+                s1_optics_set_defaults(&op);
+                op.glow_mode = OPT_GLOW_BOTH; op.glow_str = 75u; op.glow_rad = OPT_RAD_MED; op.glow_thr = 55u;
+                op.grain_mode = OPT_GRAIN_MED; op.grain_str = 60u; op.grain_chroma = 1u;
+                S1OpticsGlowCtx  glw_ctx;
+                S1OpticsGrainCtx grn_ctx;
+                assert(s1_optics_prepare_glow_ctx(&glw_ctx, 0, 0, &pa, &s_mem->optics,
+                                                  s_mem->bounce, s_mem->bn.u8, &op, 1) == 1);
+                assert(s1_optics_build_grain_ctx(&grn_ctx, &s_mem->optics, &op, FW) == 1);
+
+                /* Path A: Full Single-Pass Fused Glow + LUT + Grain */
+                s1_lut_bake_pass_full_fused(0, 0, &pa, 17u, 0u, S1_LUT_DITHER_STD,
+                                            s_mem->y17_hot, id_lut17, &s_mem->bn, 0, s_mem->bounce,
+                                            opt_glow_apply_tile_u8, opt_glow_apply_tile_q2, &glw_ctx,
+                                            opt_grain_apply_tile, &grn_ctx, 0x778899AAu, op.grain_chroma);
+
+                /* Path B: Separate Glow -> LUT -> Grain */
+                s1_optics_apply_glow_ex(0, 0, &pb, &s_mem->optics, s_mem->bounce, s_mem->bn.u8, &op, 1);
+                s1_lut_bake_pass_ex(0, 0, &pb, 17u, 0u, S1_LUT_DITHER_STD,
+                                    s_mem->y17_hot, id_lut17, &s_mem->bn, 0, s_mem->bounce);
+                s1_optics_apply_grain(0, 0, &pb, &s_mem->optics, s_mem->bounce, &op, 0x778899AAu, 1);
+
+                assert(memcmp(fy_a, fy_b, sizeof(fy_a)) == 0);
+                uint32_t c_bytes = is_nv16 ? (FW * FH) : (FW * (FH >> 1));
+                assert(memcmp(fc_a, fc_b, c_bytes) == 0);
+                /* Verify actual bloom + halation occurred adjacent to specular (x=185, y=32) */
+                assert(fy_a[32u * FW + 185u] > 58u);
+                uint32_t cr_off = (is_nv16 ? 32u : 16u) * FW + 184u;
+                assert(fc_a[cr_off + 1u] > 2); /* Warm +Cr halation halo */
+            }
+        }
+
+        /* 2d. 10-bit Q2 Fused Glow inside V-Log Deband path: verifies bloom & halation in Q2 space */
+        {
+            for (uint32_t y = 0u; y < FH; ++y) {
+                for (uint32_t x = 0u; x < FW; ++x) {
+                    fy_a[y * FW + x] = (x >= 100u && x < 180u && y >= 16u && y < 48u) ? 252u : 48u;
+                    fc_a[y * FW + x] = 0;
+                }
+            }
+            S1PhotoPass pq;
+            memset(&pq, 0, sizeof(pq));
+            pq.w = FW; pq.h = FH; pq.bake_h = FH; pq.row_span = FW; pq.is_nv16 = 1u;
+            pq.y_va = (uint32_t)(uintptr_t)fy_a; pq.c_va = (uint32_t)(uintptr_t)fc_a;
+            pq.y_stride = FW; pq.c_stride = FW; pq.slice_count = 1u;
+            pq.slices[0].y_va = pq.y_va; pq.slices[0].c_va = pq.c_va;
+            pq.slices[0].h = FH; pq.slices[0].ys = FW; pq.slices[0].cs = FW; pq.slices[0].phys_step = 1u;
+            s1_optics_set_defaults(&op);
+            op.glow_mode = OPT_GLOW_BOTH; op.glow_str = 80u; op.glow_rad = OPT_RAD_MED; op.glow_thr = 55u;
+            S1OpticsGlowCtx glw_ctx;
+            assert(s1_optics_prepare_glow_ctx(&glw_ctx, 0, 0, &pq, &s_mem->optics,
+                                              s_mem->bounce, s_mem->bn.u8, &op, 1) == 1);
+            s1_lut_bake_pass_full_fused(0, 0, &pq, 17u, 0u, S1_LUT_DITHER_DEBAND,
+                                        s_mem->y17_hot, id_lut17, &s_mem->bn, &s_mem->deband, s_mem->bounce,
+                                        opt_glow_apply_tile_u8, opt_glow_apply_tile_q2, &glw_ctx,
+                                        0, 0, 0u, 0u);
+            assert(fy_a[32u * FW + 185u] > 58u);   /* Halo bloom applied in 10-bit Q2 */
+            assert(fc_a[32u * FW + 185u] > 2);     /* Warm +Cr halation applied in 10-bit Q2 */
+            assert(fy_a[32u * FW + 1100u] >= 46u && fy_a[32u * FW + 1100u] <= 50u); /* Clean far dark tile */
+        }
+
+        /* 2e. Audit regression: stateless grain curve (BUG #2) + tile_valid=0 Glow+Grain ordering
+         *     (BUG #1a) + tiny CH1 lane never touches glow_a[] scratch (BUG #1c)! */
+        {
+            s1_optics_set_defaults(&op);
+            op.grain_mode = OPT_GRAIN_MED; op.grain_str = 50u; op.grain_profile = OPT_GPROF_NEG;
+            s1_optics_prepare_grain(&s_mem->optics, &op);
+            S1OpticsGrainCtx gc_neg, gc_slide;
+            assert(s1_optics_build_grain_ctx(&gc_neg, &s_mem->optics, &op, FW) == 1);
+            /* Change ONLY grain_profile (same grain_mode, NO prepare_grain!) -> w32 MUST update! */
+            op.grain_profile = OPT_GPROF_SLIDE;
+            assert(s1_optics_build_grain_ctx(&gc_slide, &s_mem->optics, &op, FW) == 1);
+            assert(memcmp(gc_neg.w32, gc_slide.w32, 32u) != 0);
+            assert(gc_slide.w32[2] > gc_neg.w32[2]);   /* SLIDE denser in shadows */
+            assert(gc_slide.w32[28] < gc_neg.w32[28]); /* SLIDE cleaner in highlights */
+
+            /* Tiny CH1 lane (allow_rebuild=0) MUST NEVER clobber glow_a[] when tile_valid==0! */
+            s_mem->optics.tile_valid = 0u;
+            for (uint32_t k = 0u; k < 64u; ++k) s_mem->optics.glow_a[k] = (uint16_t)(0xA500u + k);
+            S1OpticsGrainCtx gc_tiny;
+            assert(s1_optics_build_grain_ctx_ex(&gc_tiny, &s_mem->optics, &op, 320u, 0) == 0);
+            for (uint32_t k = 0u; k < 64u; ++k)
+                assert(s_mem->optics.glow_a[k] == (uint16_t)(0xA500u + k));
+
+            /* 2f. Halation Tint toggle (glow_no_tint=1 -> ZERO chroma shift, luma bloom preserved)
+             *     + wider Black Mist radius (Large > Small halo reach) + V-Log highlight response! */
+            for (uint32_t y = 0u; y < FH; ++y) {
+                for (uint32_t x = 0u; x < FW; ++x) {
+                    fy_a[y * FW + x] = (x >= 100u && x < 180u && y >= 16u && y < 48u) ? 252u : 48u;
+                    fc_a[y * FW + x] = 0;
+                }
+            }
+            S1PhotoPass pt;
+            memset(&pt, 0, sizeof(pt));
+            pt.w = FW; pt.h = FH; pt.bake_h = FH; pt.row_span = FW; pt.is_nv16 = 1u;
+            pt.y_va = (uint32_t)(uintptr_t)fy_a; pt.c_va = (uint32_t)(uintptr_t)fc_a;
+            pt.y_stride = FW; pt.c_stride = FW; pt.slice_count = 1u;
+            pt.slices[0].y_va = pt.y_va; pt.slices[0].c_va = pt.c_va;
+            pt.slices[0].h = FH; pt.slices[0].ys = FW; pt.slices[0].cs = FW; pt.slices[0].phys_step = 1u;
+
+            s1_optics_set_defaults(&op);
+            op.glow_mode = OPT_GLOW_HALATION; op.glow_str = 80u; op.glow_rad = OPT_RAD_MED;
+            op.glow_no_tint = 1u;
+            s1_optics_apply_glow_ex(0, 0, &pt, &s_mem->optics, s_mem->bounce, s_mem->bn.u8, &op, 1);
+            assert(fy_a[32u * FW + 185u] > 55u); /* Neutral luma bloom active */
+            for (uint32_t k = 0u; k < FW * FH; ++k) assert(fc_a[k] == 0); /* ZERO red tint! */
+
+            /* V-Log Black Mist (Y=196 highlight, Large radius) must bloom clearly & reach further than Small */
+            for (uint32_t y = 0u; y < FH; ++y)
+                for (uint32_t x = 0u; x < FW; ++x)
+                    fy_a[y * FW + x] = (x >= 100u && x < 180u && y >= 16u && y < 48u) ? 196u : 52u;
+            memcpy(fy_b, fy_a, sizeof(fy_a));
+            pt.photo_style_raw = 0x0Au; /* V-Log */
+            op.glow_mode = OPT_GLOW_MIST; op.glow_str = 60u; op.glow_thr = 60u; op.glow_no_tint = 0u;
+            op.glow_rad = OPT_RAD_SMALL;
+            s1_optics_apply_glow_ex(0, 0, &pt, &s_mem->optics, s_mem->bounce, s_mem->bn.u8, &op, 1);
+            uint8_t far_small = fy_a[32u * FW + 225u];
+            pt.y_va = pt.slices[0].y_va = (uint32_t)(uintptr_t)fy_b;
+            op.glow_rad = OPT_RAD_LARGE;
+            s1_optics_apply_glow_ex(0, 0, &pt, &s_mem->optics, s_mem->bounce, s_mem->bn.u8, &op, 1);
+            uint8_t far_large = fy_b[32u * FW + 225u];
+            assert(far_large > 55u && far_large > far_small);
+        }
         s_s1_bake_host_hi = (uintptr_t)y_buf & ~(uintptr_t)0xFFFFFFFFu;
     }
 
@@ -2039,7 +2191,62 @@ static void test_optics_and_film_packs(const char *tmp_root) {
     assert(s_comp_ready == 1u && s_film_str == 90 && s_film_optics.glow_mode == OPT_GLOW_MIST);
     assert(s_film_optics.grain_profile == OPT_GPROF_CUSTOM && s_film_optics.grain_luma[0] == 18u);
 
+    /* Audit regression (BUG #1a): lut_on_photo_pass with tile_valid=0 + BOTH Glow & Grain active
+     * MUST NOT clobber glow_a[] — result must match pre-built tile_valid=1 bit-for-bit! */
+    {
+        enum { RW = 1152, RH = 64 };
+        static uint8_t ry_cold[RW * RH], ry_warm[RW * RH];
+        static int8_t  rc_cold[RW * RH], rc_warm[RW * RH];
+        for (uint32_t y = 0u; y < RH; ++y) {
+            for (uint32_t x = 0u; x < RW; ++x) {
+                ry_cold[y * RW + x] = (x >= 100u && x < 180u && y >= 16u && y < 48u) ? 252u : 52u;
+                rc_cold[y * RW + x] = 0;
+            }
+        }
+        memcpy(ry_warm, ry_cold, sizeof(ry_cold));
+        memcpy(rc_warm, rc_cold, sizeof(rc_cold));
+        s_s1_bake_host_hi = (uintptr_t)ry_cold & ~(uintptr_t)0xFFFFFFFFu;
+        S1PhotoPass pc, pw;
+        memset(&pc, 0, sizeof(pc));
+        pc.w = RW; pc.h = RH; pc.bake_h = RH; pc.row_span = RW; pc.is_nv16 = 1u; pc.slice_count = 1u;
+        pc.y_stride = RW; pc.c_stride = RW;
+        pc.slices[0].h = RH; pc.slices[0].ys = RW; pc.slices[0].cs = RW; pc.slices[0].phys_step = 1u;
+        pw = pc;
+        pc.y_va = pc.slices[0].y_va = (uint32_t)(uintptr_t)ry_cold;
+        pc.c_va = pc.slices[0].c_va = (uint32_t)(uintptr_t)rc_cold;
+        pw.y_va = pw.slices[0].y_va = (uint32_t)(uintptr_t)ry_warm;
+        pw.c_va = pw.slices[0].c_va = (uint32_t)(uintptr_t)rc_warm;
+
+        uint32_t saved_seq = s_grain_shot_seq;
+        s_mem->optics.tile_valid = 0u;
+        lut_on_photo_pass(0, &pc);
+        assert(s_mem->optics.tile_valid == 1u);
+        s_grain_shot_seq = saved_seq;
+        lut_on_photo_pass(0, &pw);
+        assert(memcmp(ry_cold, ry_warm, sizeof(ry_cold)) == 0);
+        assert(memcmp(rc_cold, rc_warm, sizeof(rc_cold)) == 0);
+        assert(ry_cold[32u * RW + 185u] > 58u); /* Glow survived lazy grain tile rebuild! */
+    }
+
+    /* Audit regression (BUG #3): Selecting Film = OFF MUST clear previous stock's Glow/Grain & EXIF! */
+    on_film_sel_chg(0);
+    assert(s_film_idx == 0 && s_film_title[0] == '\0');
+    assert(s_film_optics.glow_mode == OPT_GLOW_OFF && s_film_optics.grain_mode == OPT_GRAIN_OFF);
+    assert(s_comp_ready == 0u && s_exif_ready == 0u);
+    on_film_sel_chg(idx_g200);
+
     /* Verify Quick Float Optics toggle: default ON (shows FI_GLOW + FI_GRAIN), OFF hides them! */
+    assert(s_opt_glow_tint == 1 && s_film_optics.glow_no_tint == 0u);
+    on_opt_glow_tint_chg(0);
+    assert(s_opt_glow_tint == 0 && s_film_optics.glow_no_tint == 1u);
+    lut_save_kv(1);
+    s_film_optics.glow_no_tint = 0u;
+    lut_load_kv();
+    sync_edit_and_float_mirrors();
+    assert(s_opt_glow_tint == 0 && s_film_optics.glow_no_tint == 1u);
+    on_opt_glow_tint_chg(1);
+    assert(s_opt_glow_tint == 1 && s_film_optics.glow_no_tint == 0u);
+
     assert(s_opt_float_en == 1);
     assert((s_float_items[FI_GLOW].flags & S1_UI_FLAG_HIDDEN) == 0u);
     assert((s_float_items[FI_GRAIN].flags & S1_UI_FLAG_HIDDEN) == 0u);

@@ -254,6 +254,8 @@ static void film_parse_ini_kv(S1FilmEntry *cur, char drv, const char *k, const c
     } else if (film_streq_ci(k, "glow_thr")) {
         uint32_t s = film_parse_u32(v);
         cur->optics.glow_thr = (uint8_t)(s > 100u ? 100u : s);
+    } else if (film_streq_ci(k, "glow_tint")) {
+        cur->optics.glow_no_tint = (film_parse_u32(v) == 0u && !film_streq_ci(v, "on")) ? 1u : 0u;
     } else if (film_streq_ci(k, "grain")) {
         if (film_streq_ci(v, "fine") || film_streq_ci(v, "1"))        cur->optics.grain_mode = OPT_GRAIN_FINE;
         else if (film_streq_ci(v, "med") || film_streq_ci(v, "2"))    cur->optics.grain_mode = OPT_GRAIN_MED;

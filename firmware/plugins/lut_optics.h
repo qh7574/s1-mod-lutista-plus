@@ -77,20 +77,28 @@ typedef struct S1OpticsParams {
     uint8_t grain_profile; /* OPT_GPROF_* (0..3) */
     uint8_t grain_chroma;  /* 0=Mono silver, 1=Subtle dye-cloud chroma */
     uint8_t grain_luma[9]; /* 9-point granularity weight (0..255) at Y={0,32,64,96,128,160,192,224,255} */
-    uint8_t reserved[3];
+    uint8_t glow_no_tint;  /* 0=Halation warm red-orange tint ON (default, .S1F/KV compat), 1=Tint OFF */
+    uint8_t reserved[2];
 } S1OpticsParams;
 
-/* Heap-resident scratch buffers inside S1LutHeapMem (~544 KiB in PB3 3.06 MiB heap) */
+/* Per-core L1-hot glow tile scratch (zero stack arrays, safe for ds>=2 up to tw=1024) */
+#define OPT_GLOW_TILE_CELLS 520u
+typedef struct S1OpticsGlowCore {
+    uint16_t row_g[OPT_GLOW_TILE_CELLS];
+    uint16_t g12[S1_BAKE_BOUNCE_TILE_W >> 1]; /* 512 pair Q12 energies (1 KiB L1-hot) */
+} S1OpticsGlowCore;
+
+/* Heap-resident scratch buffers inside S1LutHeapMem (~556 KiB in PB3 3.06 MiB heap) */
 typedef struct S1OpticsHeap {
-    uint16_t glow_a[OPT_GLOW_MAX_PIXELS];    /* 192 KiB: downsampled highlight energy & ping-pong */
-    uint16_t glow_b[OPT_GLOW_MAX_PIXELS];    /* 192 KiB: separable box-blur temp */
-    uint8_t  glow_core[OPT_GLOW_MAX_PIXELS]; /*  96 KiB: tight core pass before wide tail blend */
-    int8_t   grain_h[OPT_GRAIN_TILE_SZ][OPT_GRAIN_TILE_SZ * 2u]; /* 32 KiB: double-period rows (zero wrap!) */
-    int8_t   grain_t[OPT_GRAIN_TILE_SZ][OPT_GRAIN_TILE_SZ * 2u]; /* 32 KiB: 90-deg transposed double-period rows */
-    uint8_t  grain_luma_lut[256];            /* 256 B  : interpolated Y -> granularity weight (0..255) */
-    uint8_t  tile_built_mode;                /* Cached grain_mode for grain_h/grain_t */
-    uint8_t  tile_valid;
-    uint16_t pad;
+    uint16_t         glow_a[OPT_GLOW_MAX_PIXELS];    /* 192 KiB: downsampled highlight energy & ping-pong */
+    uint16_t         glow_b[OPT_GLOW_MAX_PIXELS];    /* 192 KiB: separable box-blur temp */
+    uint8_t          glow_core[OPT_GLOW_MAX_PIXELS]; /*  96 KiB: tight core pass before wide tail blend */
+    S1OpticsGlowCore glow_scratch[3]                 __attribute__((aligned(64))); /* 9.2 KiB: per-core DDA/NEON scratch */
+    int8_t           grain_h[OPT_GRAIN_TILE_SZ][OPT_GRAIN_TILE_SZ * 2u]; /* 32 KiB: double-period rows (zero wrap!) */
+    int8_t           grain_t[OPT_GRAIN_TILE_SZ][OPT_GRAIN_TILE_SZ * 2u]; /* 32 KiB: 90-deg transposed double-period rows */
+    uint8_t          tile_built_mode;                /* Cached grain_mode for grain_h/grain_t */
+    uint8_t          tile_valid;
+    uint16_t         pad;
 } S1OpticsHeap;
 
 /* Default 9-point luminance granularity profiles modeled from andreavolpato/spektrafilm
@@ -116,7 +124,8 @@ static inline void s1_optics_set_defaults(S1OpticsParams *p) {
     p->grain_chroma  = 0u;
     for (uint32_t i = 0u; i < 9u; ++i)
         p->grain_luma[i] = k_opt_grain_curves[OPT_GPROF_NEG][i];
-    p->reserved[0] = p->reserved[1] = p->reserved[2] = 0u;
+    p->glow_no_tint = 0u;
+    p->reserved[0] = p->reserved[1] = 0u;
 }
 
 static inline void s1_optics_clamp(S1OpticsParams *p) {
@@ -129,6 +138,7 @@ static inline void s1_optics_clamp(S1OpticsParams *p) {
     if (p->grain_str > 100u)            p->grain_str = 100u;
     if (p->grain_profile >= OPT_GPROF_COUNT) p->grain_profile = OPT_GPROF_NEG;
     p->grain_chroma = p->grain_chroma ? 1u : 0u;
+    p->glow_no_tint = p->glow_no_tint ? 1u : 0u;
 }
 
 static inline int s1_optics_glow_active(const S1OpticsParams *p) {
@@ -143,21 +153,6 @@ static inline int s1_optics_any_active(const S1OpticsParams *p) {
     return (s1_optics_glow_active(p) || s1_optics_grain_active(p)) ? 1 : 0;
 }
 
-/* Interpolate active 9-point granularity curve into a 256-entry L1-hot lookup table. */
-static void s1_optics_build_grain_luma_lut(const S1OpticsParams *p, uint8_t lut[256]) {
-    const uint8_t *src = (p->grain_profile < 3u) ? k_opt_grain_curves[p->grain_profile] : p->grain_luma;
-    for (uint32_t y = 0u; y < 256u; ++y) {
-        uint32_t seg = y >> 5; /* 0..7 */
-        if (seg >= 8u) seg = 7u;
-        uint32_t frac = y & 31u;
-        uint32_t v0 = src[seg];
-        uint32_t v1 = src[seg + 1u];
-        uint32_t v  = (v0 * (32u - frac) + v1 * frac + 16u) >> 5;
-        if (y == 255u) v = src[8];
-        lut[y] = (uint8_t)(v > 255u ? 255u : v);
-    }
-}
-
 static inline uint32_t opt_lcg(uint32_t *st) {
     *st = (*st) * 1664525u + 1013904223u;
     return *st;
@@ -165,13 +160,16 @@ static inline uint32_t opt_lcg(uint32_t *st) {
 
 /* Synthesize a seamless 128x128 organic silver-halide grain tile (Gaussian + spatial blur +
  * gentle low-frequency clumping matching spektrafilm's dye-cloud blur & micro-structure).
- * Pure integer, zero-FPU, ~0.5 ms once when grain_mode changes. */
+ * Pure integer, zero-FPU, ~0.5 ms once when grain_mode changes.
+ * NOTE: Temporarily uses hp->glow_a/glow_b as scratch — callers MUST run while drained or BEFORE glow! */
 static void s1_optics_prepare_grain(S1OpticsHeap *hp, const S1OpticsParams *p) {
     if (!hp || !p) return;
-    s1_optics_build_grain_luma_lut(p, hp->grain_luma_lut);
-
     if (hp->tile_valid && hp->tile_built_mode == p->grain_mode)
         return;
+    hp->tile_valid = 0u;
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
 
     /* Use glow_a/glow_b low slices as scratch (safe: runs before/after glow) */
     int16_t *t0 = (int16_t *)hp->glow_a;
@@ -268,6 +266,9 @@ static void s1_optics_prepare_grain(S1OpticsHeap *hp, const S1OpticsParams *p) {
         }
     }
     hp->tile_built_mode = p->grain_mode;
+#ifndef S1_HOST_TEST
+    __asm__ volatile("dmb sy" ::: "memory");
+#endif
     hp->tile_valid = 1u;
 }
 
@@ -373,10 +374,12 @@ static void opt_glow_down_chunk(void *ctx, uint32_t gy0, uint32_t gy1, uint32_t 
                 if (yv <= j->thr_y) {
                     out[gx] = 0u;
                 } else {
-                    /* Soft-knee quadratic response in Q12 (0..4080 -> 16x uint32_t headroom in box blur!) */
+                    /* Hybrid optical soft-knee in Q12 (0.44*x + 0.56*x^2 -> 0..4071): responsive
+                     * on real highlights & V-Log without blowing out midtones! */
                     uint32_t norm = ((yv - j->thr_y) * j->inv_span) >> 8;
                     if (norm > 255u) norm = 255u;
-                    out[gx] = (uint16_t)((norm * norm) >> 4);
+                    uint32_t e12 = norm * 7u + ((norm * norm * 9u) >> 8);
+                    out[gx] = (uint16_t)(e12 > 4095u ? 4095u : e12);
                 }
                 gx++;
             }
@@ -384,132 +387,349 @@ static void opt_glow_down_chunk(void *ctx, uint32_t gy0, uint32_t gy1, uint32_t 
     }
 }
 
+/* Read-only per-pass Glow descriptor shared by fused L1-tile kernels & standalone pure-optics Glow */
+typedef struct S1OpticsGlowCtx {
+    const uint16_t   *glow;
+    const uint8_t   (*bn_u8)[32];
+    S1OpticsGlowCore *scratch; /* Array of 3 per-core scratch structs in PB3 heap */
+    uint32_t          gw;
+    uint32_t          gh;
+    uint32_t          inv_ds_q16;
+    uint32_t          tot_y_q8; /* mist_q8 + (hal_q8 * 140 >> 8), 0..396 */
+    uint32_t          hal_q8;   /* 0..256 */
+    uint8_t           is_nv16;
+} S1OpticsGlowCtx;
+
+/* Pass 1 helper: vertical grid blend + instant clean-tile skip + piecewise-linear cell-span DDA
+ * into per-core L1 g12[0..(tw>>1)-1] (Q12: 0..4095). Returns 0 if entire tile has zero glow! */
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+__attribute__((optimize("O2"), hot, noinline))
+#endif
+static int opt_glow_fill_row_g12(const S1OpticsGlowCtx *gc, uint32_t tx, uint32_t tw,
+                                 uint32_t y, uint32_t worker_idx) {
+    const uint32_t gw  = gc->gw, gh = gc->gh, inv = gc->inv_ds_q16;
+    const uint32_t pairs = tw >> 1;
+    if (pairs == 0u || pairs > (S1_BAKE_BOUNCE_TILE_W >> 1)) return 0;
+
+    uint32_t fy_q8 = (y * inv) >> 8;
+    uint32_t gy0   = fy_q8 >> 8;
+    uint32_t wy1   = fy_q8 & 255u;
+    if (gy0 + 1u >= gh) { gy0 = (gh >= 2u) ? (gh - 2u) : 0u; wy1 = 256u; }
+    uint32_t wy0   = 256u - wy1;
+    const uint16_t *gr0 = gc->glow + gy0 * gw;
+    const uint16_t *gr1 = gc->glow + (gy0 + (gh >= 2u ? 1u : 0u)) * gw;
+
+    uint32_t fx     = tx * inv;
+    uint32_t gx_s   = fx >> 16;
+    uint32_t gx_e   = (((tx + tw - 1u) * inv) >> 16) + 1u;
+    if (gx_s >= gw) gx_s = gw - 1u;
+    if (gx_e >= gw) gx_e = gw - 1u;
+    uint32_t n_c = gx_e - gx_s + 1u;
+    if (n_c > OPT_GLOW_TILE_CELLS) n_c = OPT_GLOW_TILE_CELLS;
+
+    S1OpticsGlowCore *sc = &gc->scratch[(worker_idx < 3u) ? worker_idx : 0u];
+    uint16_t *rg  = sc->row_g;
+    uint16_t *g12 = sc->g12;
+
+    uint32_t any_g = 0u;
+    for (uint32_t k = 0u; k < n_c; ++k) {
+        uint32_t v = ((uint32_t)gr0[gx_s + k] * wy0 + (uint32_t)gr1[gx_s + k] * wy1) >> 8;
+        if (v > 4095u) v = 4095u;
+        rg[k] = (uint16_t)v;
+        any_g |= v;
+    }
+    if (any_g == 0u) return 0;
+
+    /* Cell-span linear DDA at pair resolution (step2 = 2*inv -> 2 insns / 2 pixels!) */
+    const uint32_t step2    = inv << 1;
+    const uint32_t max_fx16 = (gw >= 2u) ? ((gw - 1u) << 16) : 0u;
+    uint32_t p = 0u;
+    while (p < pairs && fx < max_fx16) {
+        uint32_t gx  = fx >> 16;
+        uint32_t lgx = gx - gx_s;
+        if (lgx + 1u >= n_c) break;
+        uint32_t cell_end = (gx + 1u) << 16;
+        int32_t  v0   = (int32_t)rg[lgx];
+        int32_t  dv   = (int32_t)rg[lgx + 1u] - v0;
+        int32_t  cur  = (v0 << 16) + dv * (int32_t)(fx & 65535u);
+        int32_t  step = dv * (int32_t)step2;
+        while (p < pairs && fx < cell_end) {
+            g12[p++] = (uint16_t)((uint32_t)cur >> 16);
+            cur += step;
+            fx  += step2;
+        }
+    }
+    if (p < pairs) {
+        uint16_t ve = rg[n_c - 1u];
+        while (p < pairs) g12[p++] = ve;
+    }
+    return 1;
+}
+
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+static inline uint16x8_t opt_bn8_to_q12_neon(uint8x8_t bn) {
+    return vaddw_u8(vshll_n_u8(bn, 4), vshr_n_u8(bn, 4));
+}
+
+static inline uint16x8_t opt_mul_shr8_u16_neon(uint16x8_t a, uint16x4_t b) {
+    uint16x4_t lo = vshrn_n_u32(vmull_u16(vget_low_u16(a), b), 8);
+    uint16x4_t hi = vshrn_n_u32(vmull_u16(vget_high_u16(a), b), 8);
+    return vcombine_u16(lo, hi);
+}
+
+static inline uint16x8_t opt_mlal_shr12_u16_neon(uint16x8_t a, uint16x8_t b, uint16x8_t d12) {
+    uint32x4_t lo = vmlal_u16(vmovl_u16(vget_low_u16(d12)),  vget_low_u16(a),  vget_low_u16(b));
+    uint32x4_t hi = vmlal_u16(vmovl_u16(vget_high_u16(d12)), vget_high_u16(a), vget_high_u16(b));
+    return vcombine_u16(vshrn_n_u32(lo, 12), vshrn_n_u32(hi, 12));
+}
+#endif
+
+/* Pass 2A: 8-bit NEON Screen Blend + Q12 Blue Noise + Halation from pre-filled g12[] */
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+__attribute__((optimize("O2"), hot, noinline))
+#endif
+static void opt_glow_blend_u8_from_g12(const S1OpticsGlowCtx *gc, uint8_t *yp, int8_t *cp,
+                                       uint32_t tx, uint32_t tw, uint32_t y,
+                                       uint32_t worker_idx, int do_c) {
+    const uint16_t *g12   = gc->scratch[(worker_idx < 3u) ? worker_idx : 0u].g12;
+    const uint32_t  pairs = tw >> 1;
+    const uint32_t  tot_y = gc->tot_y_q8;
+    const uint32_t  hal   = (do_c && cp) ? gc->hal_q8 : 0u;
+    const uint8_t  *bn_y  = gc->bn_u8 ? gc->bn_u8[y & 31u] : 0;
+    const uint8_t  *bn_c  = gc->bn_u8 ? gc->bn_u8[((gc->is_nv16 ? y : (y >> 1)) + 11u) & 31u] : 0;
+
+    uint32_t p = 0u;
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+    if ((tx & 15u) == 0u) {
+        const uint16x8_t v4095 = vdupq_n_u16(4095u);
+        const uint16x8_t v2048 = vdupq_n_u16(2048u);
+        const uint16x4_t vtot  = vdup_n_u16((uint16_t)tot_y);
+        const uint16x4_t vhal  = vdup_n_u16((uint16_t)hal);
+        const uint16x8_t vcb_k = vdupq_n_u16(24u);
+        const uint16x8_t vcr_k = vdupq_n_u16(52u);
+        for (; p + 8u <= pairs; p += 8u) {
+            uint16x8_t vg = vld1q_u16(g12 + p);
+            uint32_t lx = p << 1;
+            if (tot_y > 0u) {
+                uint16x8_t vgy = vminq_u16(opt_mul_shr8_u16_neon(vg, vtot), v4095);
+                uint16x8_t d0 = v2048, d1 = v2048;
+                if (bn_y) {
+                    uint8x8x2_t vbn = vld2_u8(bn_y + ((tx + lx) & 16u));
+                    d0 = opt_bn8_to_q12_neon(vbn.val[0]);
+                    d1 = opt_bn8_to_q12_neon(vbn.val[1]);
+                }
+                uint8x8x2_t vy = vld2_u8(yp + lx);
+                uint16x8_t dy0 = opt_mlal_shr12_u16_neon(vgy, vmovl_u8(vmvn_u8(vy.val[0])), d0);
+                uint16x8_t dy1 = opt_mlal_shr12_u16_neon(vgy, vmovl_u8(vmvn_u8(vy.val[1])), d1);
+                vy.val[0] = vqadd_u8(vy.val[0], vmovn_u16(dy0));
+                vy.val[1] = vqadd_u8(vy.val[1], vmovn_u16(dy1));
+                vst2_u8(yp + lx, vy);
+            }
+            if (hal > 0u) {
+                uint16x8_t vgh = opt_mul_shr8_u16_neon(vg, vhal);
+                uint16x8_t dc0 = v2048, dc1 = v2048;
+                if (bn_c) {
+                    uint32_t cidx = (tx >> 1) + p;
+                    dc0 = opt_bn8_to_q12_neon(vld1_u8(bn_c + (cidx & 24u)));
+                    dc1 = opt_bn8_to_q12_neon(vld1_u8(bn_c + ((cidx + 16u) & 24u)));
+                }
+                uint8x8_t dcb = vmovn_u16(opt_mlal_shr12_u16_neon(vgh, vcb_k, dc0));
+                uint8x8_t dcr = vmovn_u16(opt_mlal_shr12_u16_neon(vgh, vcr_k, dc1));
+                int8x8x2_t vc = vld2_s8(cp + lx);
+                vc.val[0] = vqsub_s8(vc.val[0], vreinterpret_s8_u8(dcb));
+                vc.val[1] = vqadd_s8(vc.val[1], vreinterpret_s8_u8(dcr));
+                vst2_s8(cp + lx, vc);
+            }
+        }
+    }
+#endif
+    for (; p < pairs; ++p) {
+        uint32_t g = g12[p];
+        if (g == 0u) continue;
+        uint32_t lx  = p << 1;
+        uint32_t px0 = tx + lx;
+        if (tot_y > 0u) {
+            uint32_t g_y12 = (g * tot_y) >> 8;
+            if (g_y12 > 4095u) g_y12 = 4095u;
+            uint32_t d0 = bn_y ? (((uint32_t)bn_y[px0 & 31u] << 4) + ((uint32_t)bn_y[px0 & 31u] >> 4)) : 2048u;
+            uint32_t d1 = bn_y ? (((uint32_t)bn_y[(px0 + 1u) & 31u] << 4) + ((uint32_t)bn_y[(px0 + 1u) & 31u] >> 4)) : 2048u;
+            uint32_t s0 = yp[lx], s1 = yp[lx + 1u];
+            uint32_t o0 = s0 + ((g_y12 * (255u - s0) + d0) >> 12);
+            uint32_t o1 = s1 + ((g_y12 * (255u - s1) + d1) >> 12);
+            yp[lx]      = (uint8_t)(o0 > 255u ? 255u : o0);
+            yp[lx + 1u] = (uint8_t)(o1 > 255u ? 255u : o1);
+        }
+        if (hal > 0u) {
+            uint32_t gh12 = (g * hal) >> 8;
+            uint32_t dc0  = bn_c ? (((uint32_t)bn_c[(px0 >> 1) & 31u] << 4) + ((uint32_t)bn_c[(px0 >> 1) & 31u] >> 4)) : 2048u;
+            uint32_t dc1  = bn_c ? (((uint32_t)bn_c[((px0 >> 1) + 16u) & 31u] << 4) + ((uint32_t)bn_c[((px0 >> 1) + 16u) & 31u] >> 4)) : 2048u;
+            uint32_t dcb  = (gh12 * 24u + dc0) >> 12;
+            uint32_t dcr  = (gh12 * 52u + dc1) >> 12;
+            int32_t cb = (int32_t)cp[lx]      - (int32_t)dcb;
+            int32_t cr = (int32_t)cp[lx + 1u] + (int32_t)dcr;
+            if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
+            if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
+            cp[lx]      = (int8_t)cb;
+            cp[lx + 1u] = (int8_t)cr;
+        }
+    }
+}
+
+/* Fused 8-bit L1-tile glow callback (for STD & <2560 previews inside s1_bake_strip_worker) */
+static void opt_glow_apply_tile_u8(const void *vctx, uint8_t *py, int8_t *pc,
+                                   uint32_t tx, uint32_t tw, uint32_t y,
+                                   uint32_t worker_idx, int do_c) {
+    const S1OpticsGlowCtx *gc = (const S1OpticsGlowCtx *)vctx;
+    if (!opt_glow_fill_row_g12(gc, tx, tw, y, worker_idx))
+        return;
+    opt_glow_blend_u8_from_g12(gc, py, pc, tx, tw, y, worker_idx, do_c);
+}
+
+/* Pass 2B: Fused 10-bit Q2 (0..1020) NEON Screen Blend + Halation callback (for 24MP V-Log Deband path:
+ * adds Q12 glow directly in 10-bit Q2 space before 3D-LUT -> 4x finer halo precision + zero extra DDR!) */
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+__attribute__((optimize("O2"), hot, noinline))
+#endif
+static void opt_glow_apply_tile_q2(const void *vctx, uint16_t *y_q2,
+                                   uint16_t *cb_q2, uint16_t *cr_q2,
+                                   uint32_t tx, uint32_t tw, uint32_t y,
+                                   uint32_t worker_idx, int do_c) {
+    const S1OpticsGlowCtx *gc = (const S1OpticsGlowCtx *)vctx;
+    if (!opt_glow_fill_row_g12(gc, tx, tw, y, worker_idx))
+        return;
+    const uint16_t *g12   = gc->scratch[(worker_idx < 3u) ? worker_idx : 0u].g12;
+    const uint32_t  pairs = tw >> 1;
+    const uint32_t  tot_y = gc->tot_y_q8;
+    const uint32_t  hal   = (do_c && cb_q2 && cr_q2) ? gc->hal_q8 : 0u;
+    const uint8_t  *bn_y  = gc->bn_u8 ? gc->bn_u8[y & 31u] : 0;
+    const uint8_t  *bn_c  = gc->bn_u8 ? gc->bn_u8[((gc->is_nv16 ? y : (y >> 1)) + 11u) & 31u] : 0;
+
+    uint32_t p = 0u;
+#if defined(__ARM_NEON) && !defined(S1_HOST_TEST)
+    if ((tx & 15u) == 0u) {
+        const uint16x8_t v4095 = vdupq_n_u16(4095u);
+        const uint16x8_t v1020 = vdupq_n_u16(1020u);
+        const uint16x8_t v2048 = vdupq_n_u16(2048u);
+        const uint16x4_t vtot  = vdup_n_u16((uint16_t)tot_y);
+        const uint16x4_t vhal  = vdup_n_u16((uint16_t)hal);
+        const uint16x8_t vcb_k = vdupq_n_u16(96u);
+        const uint16x8_t vcr_k = vdupq_n_u16(208u);
+        for (; p + 8u <= pairs; p += 8u) {
+            uint16x8_t vg = vld1q_u16(g12 + p);
+            uint32_t lx = p << 1;
+            if (tot_y > 0u) {
+                uint16x8_t vgy = vminq_u16(opt_mul_shr8_u16_neon(vg, vtot), v4095);
+                uint16x8_t d0 = v2048, d1 = v2048;
+                if (bn_y) {
+                    uint8x8x2_t vbn = vld2_u8(bn_y + ((tx + lx) & 16u));
+                    d0 = opt_bn8_to_q12_neon(vbn.val[0]);
+                    d1 = opt_bn8_to_q12_neon(vbn.val[1]);
+                }
+                uint16x8x2_t vy = vld2q_u16(y_q2 + lx);
+                uint16x8_t dy0 = opt_mlal_shr12_u16_neon(vgy, vqsubq_u16(v1020, vy.val[0]), d0);
+                uint16x8_t dy1 = opt_mlal_shr12_u16_neon(vgy, vqsubq_u16(v1020, vy.val[1]), d1);
+                vy.val[0] = vminq_u16(vaddq_u16(vy.val[0], dy0), v1020);
+                vy.val[1] = vminq_u16(vaddq_u16(vy.val[1], dy1), v1020);
+                vst2q_u16(y_q2 + lx, vy);
+            }
+            if (hal > 0u) {
+                uint16x8_t vgh = opt_mul_shr8_u16_neon(vg, vhal);
+                uint16x8_t dc0 = v2048, dc1 = v2048;
+                if (bn_c) {
+                    uint32_t cidx = (tx >> 1) + p;
+                    dc0 = opt_bn8_to_q12_neon(vld1_u8(bn_c + (cidx & 24u)));
+                    dc1 = opt_bn8_to_q12_neon(vld1_u8(bn_c + ((cidx + 16u) & 24u)));
+                }
+                uint16x8_t dcb = opt_mlal_shr12_u16_neon(vgh, vcb_k, dc0);
+                uint16x8_t dcr = opt_mlal_shr12_u16_neon(vgh, vcr_k, dc1);
+                vst1q_u16(cb_q2 + p, vqsubq_u16(vld1q_u16(cb_q2 + p), dcb));
+                vst1q_u16(cr_q2 + p, vminq_u16(vaddq_u16(vld1q_u16(cr_q2 + p), dcr), v1020));
+            }
+        }
+    }
+#endif
+    for (; p < pairs; ++p) {
+        uint32_t g = g12[p];
+        if (g == 0u) continue;
+        uint32_t lx  = p << 1;
+        uint32_t px0 = tx + lx;
+        if (tot_y > 0u) {
+            uint32_t g_y12 = (g * tot_y) >> 8;
+            if (g_y12 > 4095u) g_y12 = 4095u;
+            uint32_t d0 = bn_y ? (((uint32_t)bn_y[px0 & 31u] << 4) + ((uint32_t)bn_y[px0 & 31u] >> 4)) : 2048u;
+            uint32_t d1 = bn_y ? (((uint32_t)bn_y[(px0 + 1u) & 31u] << 4) + ((uint32_t)bn_y[(px0 + 1u) & 31u] >> 4)) : 2048u;
+            uint32_t s0 = y_q2[lx], s1 = y_q2[lx + 1u];
+            uint32_t inv0 = (s0 < 1020u) ? (1020u - s0) : 0u;
+            uint32_t inv1 = (s1 < 1020u) ? (1020u - s1) : 0u;
+            uint32_t o0 = s0 + ((g_y12 * inv0 + d0) >> 12);
+            uint32_t o1 = s1 + ((g_y12 * inv1 + d1) >> 12);
+            y_q2[lx]      = (uint16_t)(o0 > 1020u ? 1020u : o0);
+            y_q2[lx + 1u] = (uint16_t)(o1 > 1020u ? 1020u : o1);
+        }
+        if (hal > 0u) {
+            uint32_t gh12 = (g * hal) >> 8;
+            uint32_t dc0  = bn_c ? (((uint32_t)bn_c[(px0 >> 1) & 31u] << 4) + ((uint32_t)bn_c[(px0 >> 1) & 31u] >> 4)) : 2048u;
+            uint32_t dc1  = bn_c ? (((uint32_t)bn_c[((px0 >> 1) + 16u) & 31u] << 4) + ((uint32_t)bn_c[((px0 >> 1) + 16u) & 31u] >> 4)) : 2048u;
+            uint32_t dcb  = (gh12 * 96u + dc0) >> 12;
+            uint32_t dcr  = (gh12 * 208u + dc1) >> 12;
+            uint32_t cb   = cb_q2[p];
+            uint32_t cr   = cr_q2[p] + dcr;
+            cb_q2[p] = (uint16_t)((cb > dcb) ? (cb - dcb) : 0u);
+            cr_q2[p] = (uint16_t)((cr > 1020u) ? 1020u : cr);
+        }
+    }
+}
+
 typedef struct OptGlowApplyJob {
-    const S1PhotoPass *pass;
-    const uint16_t    *glow; /* Q12: 0..4064 */
-    S1BakeBounce      *bounce;
-    const uint8_t    (*bn_u8)[32]; /* Optional 32x32 zero-DC-bias Blue Noise table */
-    uint32_t           gw;
-    uint32_t           gh;
-    uint32_t           ds;
-    uint32_t           inv_ds_q16;
-    uint32_t           mist_q8; /* 0..256 */
-    uint32_t           hal_q8;  /* 0..256 */
+    const S1PhotoPass     *pass;
+    S1BakeBounce          *bounce;
+    const S1OpticsGlowCtx *gc;
 } OptGlowApplyJob;
 
 static void opt_glow_apply_chunk(void *ctx, uint32_t y0, uint32_t y1, uint32_t worker_idx) {
-    const OptGlowApplyJob *j = (const OptGlowApplyJob *)ctx;
-    const S1PhotoPass *pass  = j->pass;
+    const OptGlowApplyJob *j    = (const OptGlowApplyJob *)ctx;
+    const S1PhotoPass     *pass = j->pass;
+    const S1OpticsGlowCtx *gc   = j->gc;
     const uint32_t w   = pass->w;
     const uint32_t ys  = pass->y_stride;
     const uint32_t cs  = pass->c_stride;
-    const uint32_t gw  = j->gw;
-    const uint32_t gh  = j->gh;
-    const uint32_t inv = j->inv_ds_q16;
-    const uint32_t mist_q8 = j->mist_q8;
-    const uint32_t hal_q8  = j->hal_q8;
-    const uint32_t tot_y_q8 = mist_q8 + ((hal_q8 * 140u) >> 8);
-    const int is_nv16 = pass->is_nv16 ? 1 : 0;
-    S1BakeBounce *bb = j->bounce ? &j->bounce[(worker_idx < 3u) ? worker_idx : 0u] : 0;
+    const int is_nv16  = pass->is_nv16 ? 1 : 0;
+    uint32_t wi = (worker_idx < 3u) ? worker_idx : 0u;
+    S1BakeBounce *bb = j->bounce ? &j->bounce[wi] : 0;
     const int bounce_y = (bb && !pass->y_cached) ? 1 : 0;
     const int bounce_c = (bb && !pass->c_cached) ? 1 : 0;
-    const uint32_t step2_q16 = inv << 1;
 
     if (pass->y_cached) {
         for (uint32_t y = y0; y < y1; ++y)
             s1_bake_dcache_clean_inv_nodsb(pass->y_va + y * ys, pass->row_span);
     }
-    if (hal_q8 > 0u && pass->c_cached) {
+    if (gc->hal_q8 > 0u && pass->c_cached) {
         uint32_t cy0 = is_nv16 ? y0 : (y0 >> 1);
         uint32_t cy1 = is_nv16 ? y1 : ((y1 + 1u) >> 1);
         for (uint32_t cy = cy0; cy < cy1; ++cy)
             s1_bake_dcache_clean_inv_nodsb(pass->c_va + cy * cs, pass->row_span);
     }
-    if (pass->y_cached || (hal_q8 > 0u && pass->c_cached))
+    if (pass->y_cached || (gc->hal_q8 > 0u && pass->c_cached))
         s1_bake_dsb();
 
     for (uint32_t y = y0; y < y1; ++y) {
-        uint32_t fy_q8 = ((y * inv) >> 8);
-        uint32_t gy0 = fy_q8 >> 8;
-        uint32_t wy1 = fy_q8 & 255u;
-        if (gy0 + 1u >= gh) { gy0 = (gh >= 2u) ? (gh - 2u) : 0u; wy1 = 256u; }
-        uint32_t wy0 = 256u - wy1;
-        const uint16_t *gr0 = j->glow + gy0 * gw;
-        const uint16_t *gr1 = j->glow + (gy0 + (gh >= 2u ? 1u : 0u)) * gw;
-
         uint8_t *y_dram = (uint8_t *)s1_bake_va(pass->y_va + y * ys);
-        int do_c = (hal_q8 > 0u && (is_nv16 || ((y & 1u) == 0u))) ? 1 : 0;
+        int do_c = (gc->hal_q8 > 0u && (is_nv16 || ((y & 1u) == 0u))) ? 1 : 0;
         int8_t *c_dram = do_c ? (int8_t *)s1_bake_va(pass->c_va + (is_nv16 ? y : (y >> 1)) * cs) : 0;
-        const uint8_t *bn_y = j->bn_u8 ? j->bn_u8[y & 31u] : 0;
-        const uint8_t *bn_c = j->bn_u8 ? j->bn_u8[((is_nv16 ? y : (y >> 1)) + 11u) & 31u] : 0;
 
         for (uint32_t tx = 0u; tx < w; tx += S1_BAKE_BOUNCE_TILE_W) {
             uint32_t tw = w - tx;
             if (tw > S1_BAKE_BOUNCE_TILE_W) tw = S1_BAKE_BOUNCE_TILE_W;
 
-            /* Fast clean-tile skip: if all downscaled glow cells covering [tx..tx+tw) are 0,
-             * skip BOTH Uncached DRAM load AND store completely (~50-80% of real photo tiles)! */
-            uint32_t gx_s = ((tx * inv) >> 16);
-            uint32_t gx_e = (((tx + tw) * inv) >> 16) + 1u;
-            if (gx_s + 1u >= gw) gx_s = (gw >= 2u) ? (gw - 2u) : 0u;
-            if (gx_e >= gw) gx_e = gw - 1u;
-            uint32_t any_g = 0u;
-            for (uint32_t gx = gx_s; gx <= gx_e; ++gx) {
-                any_g |= (uint32_t)gr0[gx] | (uint32_t)gr1[gx];
-            }
-            if (any_g == 0u) continue;
+            /* Clean-tile skip BEFORE Uncached DRAM burst load & store! */
+            if (!opt_glow_fill_row_g12(gc, tx, tw, y, wi)) continue;
 
             uint8_t *yp = y_dram + tx;
             int8_t  *cp = do_c ? (c_dram + tx) : 0;
             if (bounce_y) { s1_burst_copy(bb->y0, yp, tw); yp = bb->y0; }
             if (do_c && bounce_c) { s1_burst_copy((uint8_t *)bb->c, (const uint8_t *)cp, tw); cp = bb->c; }
 
-            uint32_t fx_q16 = tx * inv;
-            for (uint32_t lx = 0u; lx + 1u < tw; lx += 2u, fx_q16 += step2_q16) {
-                uint32_t fx_q8 = fx_q16 >> 8;
-                uint32_t gx0 = fx_q8 >> 8;
-                uint32_t wx1 = fx_q8 & 255u;
-                if (gx0 + 1u >= gw) { gx0 = (gw >= 2u) ? (gw - 2u) : 0u; wx1 = 256u; }
-                uint32_t wx0 = 256u - wx1;
-                uint32_t gx1 = gx0 + (gw >= 2u ? 1u : 0u);
-
-                uint32_t top = (gr0[gx0] * wx0 + gr0[gx1] * wx1) >> 8; /* Q12 */
-                uint32_t bot = (gr1[gx0] * wx0 + gr1[gx1] * wx1) >> 8; /* Q12 */
-                uint32_t g12 = (top * wy0 + bot * wy1) >> 8;           /* Q12: 0..4095 */
-                if (g12 == 0u) continue;
-                if (g12 > 4095u) g12 = 4095u;
-
-                uint32_t px0 = tx + lx;
-                /* Screen blend for Y in Q12 with exact zero-DC-bias Blue Noise dither (zero halo rings!) */
-                uint32_t g_y12 = (g12 * tot_y_q8) >> 8;
-                if (g_y12 > 4095u) g_y12 = 4095u;
-                if (g_y12 > 0u) {
-                    uint32_t d0 = bn_y ? (((uint32_t)bn_y[px0 & 31u] << 4) + ((uint32_t)bn_y[px0 & 31u] >> 4)) : 2048u;
-                    uint32_t d1 = bn_y ? (((uint32_t)bn_y[(px0 + 1u) & 31u] << 4) + ((uint32_t)bn_y[(px0 + 1u) & 31u] >> 4)) : 2048u;
-                    uint32_t s0 = yp[lx], s1 = yp[lx + 1u];
-                    uint32_t o0 = s0 + ((g_y12 * (255u - s0) + d0) >> 12);
-                    uint32_t o1 = s1 + ((g_y12 * (255u - s1) + d1) >> 12);
-                    yp[lx]      = (uint8_t)(o0 > 255u ? 255u : o0);
-                    yp[lx + 1u] = (uint8_t)(o1 > 255u ? 255u : o1);
-                }
-
-                /* Film Halation warm amber-red back-reflection in Q12 with uncorrelated Cb/Cr Blue Noise */
-                if (do_c) {
-                    uint32_t gh12 = (g12 * hal_q8) >> 8;
-                    if (gh12 > 0u) {
-                        uint32_t bc0 = bn_c ? (uint32_t)bn_c[(px0 >> 1) & 31u] : 128u;
-                        uint32_t bc1 = bn_c ? (uint32_t)bn_c[((px0 >> 1) + 16u) & 31u] : 128u;
-                        uint32_t dcb = (gh12 * 44u + (bc0 << 4) + (bc0 >> 4)) >> 12;
-                        uint32_t dcr = (gh12 * 92u + (bc1 << 4) + (bc1 >> 4)) >> 12;
-                        int32_t cb = (int32_t)cp[lx]      - (int32_t)dcb;
-                        int32_t cr = (int32_t)cp[lx + 1u] + (int32_t)dcr;
-                        if (cb < -128) cb = -128; else if (cb > 127) cb = 127;
-                        if (cr < -128) cr = -128; else if (cr > 127) cr = 127;
-                        cp[lx]      = (int8_t)cb;
-                        cp[lx + 1u] = (int8_t)cr;
-                    }
-                }
-            }
+            opt_glow_blend_u8_from_g12(gc, yp, cp, tx, tw, y, wi, do_c);
 
             if (bounce_y) s1_burst_copy(y_dram + tx, bb->y0, tw);
             if (do_c && bounce_c) s1_burst_copy((uint8_t *)(c_dram + tx), (const uint8_t *)bb->c, tw);
@@ -520,23 +740,32 @@ static void opt_glow_apply_chunk(void *ctx, uint32_t y0, uint32_t y1, uint32_t w
         for (uint32_t y = y0; y < y1; ++y)
             s1_bake_dcache_clean_nodsb(pass->y_va + y * ys, pass->row_span);
     }
-    if (hal_q8 > 0u && pass->c_cached) {
+    if (gc->hal_q8 > 0u && pass->c_cached) {
         uint32_t cy0 = is_nv16 ? y0 : (y0 >> 1);
         uint32_t cy1 = is_nv16 ? y1 : ((y1 + 1u) >> 1);
         for (uint32_t cy = cy0; cy < cy1; ++cy)
             s1_bake_dcache_clean_nodsb(pass->c_va + cy * cs, pass->row_span);
     }
-    if (pass->y_cached || (hal_q8 > 0u && pass->c_cached))
+    if (pass->y_cached || (gc->hal_q8 > 0u && pass->c_cached))
         s1_bake_dsb();
 }
 
-static void s1_optics_apply_glow_ex(S1SmpPool *smp, const S1SdkApi *api,
-                                    S1PhotoPass *pass, S1OpticsHeap *hp,
-                                    S1BakeBounce *bounce,
-                                    const uint8_t (*bn_u8)[32],
-                                    const S1OpticsParams *p, int single_core) {
-    if (!pass || !hp || !s1_optics_glow_active(p)) return;
-    if (pass->decimated || pass->w < 64u || pass->bake_h < 64u) return;
+/* Soft-saturating Reinhard HDR energy boost (exact Q12, zero uint32 overflow for gain_q4 <= 255):
+ * compensates 2D r^2 box-blur dilution of 8-bit clipped lamps while naturally self-limiting large skies! */
+static inline uint32_t opt_reinhard_q12(uint32_t v, uint32_t gain_q4) {
+    if (v == 0u) return 0u;
+    uint32_t num = v * gain_q4;
+    return (num * 4095u) / (num + 65536u);
+}
+
+/* Prepare downsampled + dual-scale blurred glow energy map in hp->glow_a[] and populate ctx.
+ * Returns 1 if ready for fused or standalone apply, 0 if inactive/skipped. */
+static int s1_optics_prepare_glow_ctx(S1OpticsGlowCtx *ctx, S1SmpPool *smp, const S1SdkApi *api,
+                                      const S1PhotoPass *pass, S1OpticsHeap *hp,
+                                      S1BakeBounce *bounce, const uint8_t (*bn_u8)[32],
+                                      const S1OpticsParams *p, int single_core) {
+    if (!ctx || !pass || !hp || !s1_optics_glow_active(p)) return 0;
+    if (pass->decimated || pass->slice_count != 1u || pass->w < 64u || pass->bake_h < 64u) return 0;
 
     /* Dynamic downscale so gw * gh <= OPT_GLOW_MAX_PIXELS (375x250 @ ds=16 on 24MP) */
     uint32_t ds = 2u;
@@ -544,12 +773,15 @@ static void s1_optics_apply_glow_ex(S1SmpPool *smp, const S1SdkApi *api,
         ds++;
     uint32_t gw = (pass->w + ds - 1u) / ds;
     uint32_t gh = (pass->bake_h + ds - 1u) / ds;
-    if (gw < 8u || gh < 8u) return;
+    if (gw < 8u || gh < 8u) return 0;
 
-    /* Highlight threshold: glow_thr 0..100 -> Y threshold 80..235 */
-    uint32_t thr_y = 80u + ((uint32_t)p->glow_thr * 155u) / 100u;
-    if (thr_y > 240u) thr_y = 240u;
-    uint32_t span = 255u - thr_y;
+    /* V-Log aware highlight threshold & ceiling (V-Log clips near Y~208 instead of 255!) */
+    int is_vlog = (pass->photo_style_raw == 0x0Au || pass->photo_style_raw == 0x24u) ? 1 : 0;
+    uint32_t top_y = is_vlog ? 208u : 255u;
+    uint32_t thr_y = is_vlog ? (60u + ((uint32_t)p->glow_thr * 124u) / 100u)
+                             : (75u + ((uint32_t)p->glow_thr * 155u) / 100u);
+    if (thr_y + 15u > top_y) thr_y = top_y - 15u;
+    uint32_t span = top_y - thr_y;
     uint32_t inv_span = (65536u + (span >> 1)) / span;
 
     OptGlowDownJob dj = { pass, hp->glow_a, bounce, gw, gh, ds, thr_y, inv_span };
@@ -558,47 +790,82 @@ static void s1_optics_apply_glow_ex(S1SmpPool *smp, const S1SdkApi *api,
     else
         s1_smp_pool_run(smp, api, gh, 16u, 64u, opt_glow_down_chunk, &dj);
 
-    /* Dual-scale multi-bounce PSF (core + wide tail, scaled proportionally to gw) */
-    static const uint32_t k_rad_permille[3] = { 7u, 14u, 24u };
-    uint32_t r_core = (gw * k_rad_permille[p->glow_rad] + 500u) / 1000u;
-    if (r_core < 1u) r_core = 1u;
+    /* Dual-scale multi-bounce PSF with radius-matched Reinhard HDR boost:
+     *   24MP (gw=375): Mist Small/Med/Large -> r_core = 4/6/8 (64..128px), r_wide = 14/28/52 (224..832px).
+     *   Halation-only uses tighter r_core/r_wide so warm red-orange halo hugs specular edges cleanly. */
+    static const uint8_t k_rc_pm[2][3]   = { { 11u, 16u, 22u }, {  8u, 13u, 19u } };
+    static const uint8_t k_rw_pm[2][3]   = { { 37u, 75u, 139u }, { 27u, 48u, 85u } };
+    static const uint8_t k_gc_q4[2][3]   = { { 28u, 40u, 56u }, { 24u, 36u, 48u } };
+    static const uint8_t k_gw_q4[2][3]   = { { 56u, 104u, 184u }, { 40u, 68u, 112u } };
+    static const uint8_t k_c_wt[2][3]    = { { 128u, 112u, 96u }, { 160u, 144u, 128u } };
+    uint32_t kind   = (p->glow_mode == OPT_GLOW_HALATION) ? 1u : 0u;
+    uint32_t ri     = (p->glow_rad < 3u) ? (uint32_t)p->glow_rad : 1u;
+    uint32_t r_core = (gw * (uint32_t)k_rc_pm[kind][ri] + 500u) / 1000u;
+    if (r_core < 2u) r_core = 2u;
     if (r_core > 16u) r_core = 16u;
-    uint32_t r_wide = (r_core * 25u + 5u) / 10u;
-    if (r_wide > 32u) r_wide = 32u;
+    uint32_t r_wide = (gw * (uint32_t)k_rw_pm[kind][ri] + 500u) / 1000u;
+    if (r_wide < r_core * 2u) r_wide = r_core * 2u;
+    if (r_wide > 72u) r_wide = 72u;
 
-    /* Pass A: Tight core (2 box passes) -> stash in glow_core[] (Q12 -> 8-bit) */
+    /* Pass A: Tight core (2 box passes) + mild Reinhard HDR recovery -> stash in glow_core[] */
     opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_core);
     opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_core);
-    uint32_t npix = gw * gh;
+    uint32_t npix  = gw * gh;
+    uint32_t gc_q4 = k_gc_q4[kind][ri];
     for (uint32_t i = 0u; i < npix; ++i) {
-        uint32_t c8 = hp->glow_a[i] >> 4;
+        uint32_t c8 = opt_reinhard_q12(hp->glow_a[i], gc_q4) >> 4;
         hp->glow_core[i] = (uint8_t)(c8 > 255u ? 255u : c8);
     }
 
-    /* Pass B: Wide tail (2 wider box passes on top of core -> smooth multi-bounce decay) */
+    /* Pass B: Wide veiling tail (2 wider box passes on top of core -> dreamy Black Mist aura) */
     opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_wide);
     opt_box_blur_pass(hp->glow_a, hp->glow_b, gw, gh, r_wide);
 
-    /* Blend 55% tight core + 45% wide tail back into glow_a[] (Q12) */
+    /* Combine HDR-recovered core + wide veil (self-limiting on large bright skies, lush on lamps!) */
+    uint32_t gw_q4 = k_gw_q4[kind][ri];
+    uint32_t c_wt  = k_c_wt[kind][ri];
+    uint32_t w_wt  = 256u - c_wt;
     for (uint32_t i = 0u; i < npix; ++i) {
         uint32_t c12 = ((uint32_t)hp->glow_core[i]) << 4;
-        uint32_t w12 = hp->glow_a[i];
-        hp->glow_a[i] = (uint16_t)((c12 * 141u + w12 * 115u) >> 8);
+        uint32_t w12 = opt_reinhard_q12(hp->glow_a[i], gw_q4);
+        uint32_t b12 = (c12 * c_wt + w12 * w_wt) >> 8;
+        hp->glow_a[i] = (uint16_t)(b12 > 4095u ? 4095u : b12);
     }
 
-    /* Strength mapping */
-    uint32_t str_q8 = ((uint32_t)p->glow_str * 256u + 50u) / 100u;
-    uint32_t mist_q8 = (p->glow_mode == OPT_GLOW_MIST || p->glow_mode == OPT_GLOW_BOTH) ? str_q8 : 0u;
-    uint32_t hal_q8  = (p->glow_mode == OPT_GLOW_HALATION || p->glow_mode == OPT_GLOW_BOTH) ? str_q8 : 0u;
+    uint32_t str_q8   = ((uint32_t)p->glow_str * 256u + 50u) / 100u;
+    uint32_t mist_q8  = (p->glow_mode == OPT_GLOW_MIST || p->glow_mode == OPT_GLOW_BOTH)
+                            ? ((str_q8 * 308u) >> 8) : 0u;
+    int want_hal      = (p->glow_mode == OPT_GLOW_HALATION || p->glow_mode == OPT_GLOW_BOTH) ? 1 : 0;
+    uint32_t hal_y_q8 = want_hal ? ((str_q8 * (p->glow_no_tint ? 210u : 184u)) >> 8) : 0u;
+    uint32_t hal_c_q8 = (want_hal && !p->glow_no_tint) ? str_q8 : 0u;
+    if (is_vlog && hal_c_q8 > 0u)
+        hal_c_q8 = (hal_c_q8 * 154u) >> 8; /* ~0.60x pre-LUT V-Log chroma-gain compensation */
 
-    OptGlowApplyJob aj = {
-        pass, hp->glow_a, bounce, bn_u8, gw, gh, ds, (65536u + (ds >> 1)) / ds, mist_q8, hal_q8
-    };
+    ctx->glow       = hp->glow_a;
+    ctx->bn_u8      = bn_u8;
+    ctx->scratch    = hp->glow_scratch;
+    ctx->gw         = gw;
+    ctx->gh         = gh;
+    ctx->inv_ds_q16 = (65536u + (ds >> 1)) / ds;
+    ctx->tot_y_q8   = mist_q8 + hal_y_q8;
+    ctx->hal_q8     = hal_c_q8;
+    ctx->is_nv16    = pass->is_nv16;
+    return 1;
+}
+
+static void s1_optics_apply_glow_ex(S1SmpPool *smp, const S1SdkApi *api,
+                                    S1PhotoPass *pass, S1OpticsHeap *hp,
+                                    S1BakeBounce *bounce,
+                                    const uint8_t (*bn_u8)[32],
+                                    const S1OpticsParams *p, int single_core) {
+    S1OpticsGlowCtx gc;
+    if (!s1_optics_prepare_glow_ctx(&gc, smp, api, pass, hp, bounce, bn_u8, p, single_core))
+        return;
+    OptGlowApplyJob aj = { pass, bounce, &gc };
     if (single_core || !smp || pass->bake_h < 256u)
         opt_glow_apply_chunk(&aj, 0u, pass->bake_h, 0u);
     else
         s1_smp_pool_run(smp, api, pass->bake_h, 16u, 256u, opt_glow_apply_chunk, &aj);
-
     pass->modified = 1u;
 }
 
@@ -620,12 +887,17 @@ typedef struct S1OpticsGrainCtx {
     uint8_t        w32[32] __attribute__((aligned(8))); /* 32-bucket Y>>3 pre-multiplied weights (0..160) */
 } S1OpticsGrainCtx;
 
-/* Prepare 40-byte read-only per-pass grain descriptor (safe for concurrent CH0 & CH1 lanes!) */
-static inline int s1_optics_build_grain_ctx(S1OpticsGrainCtx *ctx, S1OpticsHeap *hp,
-                                            const S1OpticsParams *p, uint32_t pass_w) {
+/* Prepare 40-byte read-only per-pass grain descriptor (stateless curve evaluation,
+ * 100% race-free across CH0 & CH1 lanes and NEVER stale on profile/film changes!).
+ * When allow_rebuild==0 (tiny CH1 lane), refuses to touch glow_a/b if tile isn't ready. */
+static __attribute__((noinline)) int s1_optics_build_grain_ctx_ex(S1OpticsGrainCtx *ctx, S1OpticsHeap *hp,
+                                                                   const S1OpticsParams *p, uint32_t pass_w,
+                                                                   int allow_rebuild) {
     if (!ctx || !hp || !s1_optics_grain_active(p)) return 0;
-    if (!hp->tile_valid || hp->tile_built_mode != p->grain_mode)
+    if (!hp->tile_valid || hp->tile_built_mode != p->grain_mode) {
+        if (!allow_rebuild) return 0;
         s1_optics_prepare_grain(hp, p);
+    }
 
     static const uint32_t k_mode_gain[4] = { 0u, 80u, 118u, 160u };
     uint32_t amp_q8 = (k_mode_gain[p->grain_mode] * (uint32_t)p->grain_str + 50u) / 100u;
@@ -635,12 +907,22 @@ static inline int s1_optics_build_grain_ctx(S1OpticsGrainCtx *ctx, S1OpticsHeap 
 
     ctx->tile_h = (const int8_t (*)[OPT_GRAIN_TILE_SZ * 2u])hp->grain_h;
     ctx->tile_t = (const int8_t (*)[OPT_GRAIN_TILE_SZ * 2u])hp->grain_t;
+    const uint8_t *src = (p->grain_profile < 3u) ? k_opt_grain_curves[p->grain_profile] : p->grain_luma;
     for (uint32_t b = 0u; b < 32u; ++b) {
-        uint32_t yc = (b << 3) + 4u;
-        uint32_t w  = ((uint32_t)hp->grain_luma_lut[yc] * amp_q8 + 128u) >> 8;
-        ctx->w32[b] = (uint8_t)(w > 255u ? 255u : w);
+        uint32_t yc   = (b << 3) + 4u; /* Exact center of bucket [8b .. 8b+7] */
+        uint32_t seg  = yc >> 5;       /* 0..7 */
+        uint32_t frac = yc & 31u;
+        uint32_t lv   = ((uint32_t)src[seg] * (32u - frac) + (uint32_t)src[seg + 1u] * frac + 16u) >> 5;
+        if (lv > 255u) lv = 255u;
+        uint32_t w    = (lv * amp_q8 + 128u) >> 8;
+        ctx->w32[b]   = (uint8_t)(w > 255u ? 255u : w);
     }
     return 1;
+}
+
+static inline int s1_optics_build_grain_ctx(S1OpticsGrainCtx *ctx, S1OpticsHeap *hp,
+                                            const S1OpticsParams *p, uint32_t pass_w) {
+    return s1_optics_build_grain_ctx_ex(ctx, hp, p, pass_w, 1);
 }
 
 /* Hot L1-tile grain kernel: 16px ARMv7 NEON vtbl4_u8 (zero memory gather, zero wrap branches,
