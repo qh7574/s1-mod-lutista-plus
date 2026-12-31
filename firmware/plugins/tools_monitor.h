@@ -475,22 +475,19 @@ static uint32_t mon_fmt_ei_short(char *dst, uint32_t pos, uint32_t cap, uint8_t 
     uint16_t iso = mon_effective_ei_iso(fw_style);
     pos = mon_app(dst, pos, cap, "EI ");
     pos = mon_app_u32(dst, pos, cap, iso);
-    if (s_mon_ei_ev != 0) {
-        pos = mon_app(dst, pos, cap, "(");
-        pos = mon_app(dst, pos, cap, k_mon_ev_str[s_mon_ei_ev + 2]);
-        pos = mon_app(dst, pos, cap, "EV)");
-    }
-    return pos;
+    pos = mon_app(dst, pos, cap, "(");
+    pos = mon_app(dst, pos, cap, k_mon_ev_str[s_mon_ei_ev + 2]);
+    return mon_app(dst, pos, cap, "EV)");
 }
 
 static void mon_fmt_settings_summary(char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
+    if (!s_mon_enabled) {
+        (void)mon_app(buf, 0, cap, "关闭|OFF");
+        return;
+    }
     mon_clamp_state();
-    uint8_t fw_style = mon_hw_get_style();
-    uint32_t p = 0u;
-    p = mon_fmt_ei_short(buf, p, cap, fw_style);
-    p = mon_app(buf, p, cap, "|");
-    (void)mon_fmt_ei_short(buf, p, cap, fw_style);
+    (void)mon_fmt_ei_short(buf, 0, cap, mon_hw_get_style());
 }
 
 static void mon_fmt_live_ref(char *buf, uint32_t cap) {

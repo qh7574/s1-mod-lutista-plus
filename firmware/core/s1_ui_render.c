@@ -1460,12 +1460,52 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     }
 }
 
+/* Stay within the old badge's upper-left footprint, below the status row.
+ * A static mark distinguishes each report even without colour. */
+static void render_stock_flash(unsigned shoe) {
+    static const int8_t bolt[] = {-2,-13, 6,-13, 0,-3, 9,-3, -5,14, -1,3, -9,3};
+    static const int8_t check[] = {-9,0, -6,-3, -2,1, 6,-7, 9,-4, -2,7};
+    unsigned state = shoe & ~S1_SHOE_REMOTE;
+    int remote = shoe & S1_SHOE_REMOTE;
+    if (!state || state > S1_SHOE_WAIT || !fdl_ready()) return;
+    uint32_t ink = state == S1_SHOE_READY ? 0xFFFFFFFFu : 0xFFB316FFu;
+    box(36, 82, remote ? 74 : 48, 34, 0x00000099u);
+    shape(50, 99, bolt, 7, ink, state != S1_SHOE_WAIT);
+    if (state == S1_SHOE_READY) {
+        shape(70, 100, check, 6, ink, 1);
+    } else if (state == S1_SHOE_NOT_READY) {
+        for (int i = 0; i < 3; ++i) box(61 + 7 * i, 103, 4, 4, ink);
+    } else {
+        draw_cell(60, 99, 20, 24, ink, "?", 1);
+    }
+    if (remote) draw_cell(82, 99, 25, 17, ink, "TX", 1);
+}
+
+/* Built-in Cine Rail, also used when UI_STOCK delegates its foreground. */
+static void render_flash_badge(int32_t surf_h, unsigned state) {
+    unsigned remote=state & S1_SHOE_REMOTE;
+    state &= ~S1_SHOE_REMOTE;
+    if (state > S1_SHOE_WAIT || !state || !fdl_ready()) return;
+    static const char *const labels[] = { "", "机顶灯 · 未就绪|Flash not ready",
+        "机顶灯 · 已就绪|Flash ready", "机顶灯 · 待回报|No fresh reply" };
+    static const char *const transmitters[] = { "", "引闪端 · 未就绪|TX not ready",
+        "引闪端 · 已就绪|TX ready", "引闪端 · 待回报|No TX reply" };
+    uint32_t ink = state == S1_SHOE_READY ? 0x72F1D1FFu :
+                   state == S1_SHOE_NOT_READY ? 0xFFCD74FFu : 0xCBDAE7FFu;
+    draw_rect(surf_h, sx(36), sy(80), sx(186), sy(39), 0x0B1019E8u, VG_FILL_PATH);
+    draw_rect(surf_h, sx(36), sy(80), sx(4), sy(39), ink, VG_FILL_PATH);
+    draw_text_center(surf_h, sx(131), sy(100), (uint8_t)sx(18), ink, remote ? transmitters[state] : labels[state]);
+}
+
 static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     const S1UiRuntimeState *st = s1_ui_get_state();
     S1UiLvHudBox lv_hud;
     S1UiLvGuides lv_guides;
     S1UiLvMonitorBar lv_mon;
     int has_prog   = s1_ui_get_progress(0);
+    unsigned shoe = st && !has_prog && st->mode == S1_UI_MODE_CLOSED && !st->disp_peek &&
+                    !s1_ui_get_toast(0) ? ui_flash_badge() : 0;
+    if (shoe == S1_SHOE_PRIORITY) return;
     int has_guides = (st && (st->mode == S1_UI_MODE_CLOSED || st->mode == S1_UI_MODE_FLOAT) && !has_prog)
                      ? s1_ui_query_lv_guides(&lv_guides) : 0;
     int has_mon    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
@@ -1473,7 +1513,7 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     int has_hud    = (st && st->mode == S1_UI_MODE_CLOSED && !has_prog)
                      ? s1_ui_query_lv_hud(&lv_hud) : 0;
     if (!st || (st->mode == S1_UI_MODE_CLOSED && !s1_ui_get_toast(0) &&
-                !has_prog && !has_hud && !has_guides && !has_mon))
+                !has_prog && !has_hud && !has_guides && !has_mon && !shoe))
         return;
     if (__sync_lock_test_and_set(&s_render_busy, 1u) != 0u)
         return;
@@ -1604,10 +1644,15 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
         } else {
             /* Guides render underneath Quick Float (instant live preview!) and Trap Focus HUD */
             if (has_guides) render_lv_guides(surf_h, vp_w, vp_h, &lv_guides);
+            if (shoe && skin && ui_stock_layout_active()) {
+                render_stock_flash(shoe); /* Keep movable pose and focus strokes on top. */
+                shoe = 0;
+            }
             if (st->mode == S1_UI_MODE_FLOAT) {
                 if (!skin || !skin->render_quick_bar(&s_draw)) render_two_row_float(surf_h, vp_w, vp_h, st);
             } else {
                 if (has_hud) render_lv_hud(surf_h, vp_w, vp_h, &lv_hud);
+                if (shoe) render_flash_badge(surf_h, shoe);
                 if (has_mon) render_lv_monitor_bar(surf_h, vp_w, vp_h, &lv_mon);
             }
         }

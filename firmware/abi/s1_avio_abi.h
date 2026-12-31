@@ -27,6 +27,12 @@ typedef int32_t S1AvioHandle;
 
 typedef void (*s1_avio_lower_cb_fn)(void *ctx);
 
+/* Optional input shaping for the current creative layer. The monitor
+ * supplies nine static 8-bit input levels. The LUT owner samples its
+ * resident high precision recipe into Core's inactive bank and returns 1.
+ * No card access, photo activation or re-entrant layer changes here. */
+typedef int (*s1_avio_render_fn)(const uint16_t *source, const uint8_t levels[9], uint16_t *dst);
+
 typedef struct S1AvioLayerSpec {
     uint8_t             priority;        /* 0..255; higher overrides lower */
     uint8_t             reserved[3];

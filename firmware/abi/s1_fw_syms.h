@@ -445,4 +445,9 @@
 #define S1_OSD_STR_ID_MANUAL_TITLE 0x084Fu     /* "在线使用手册" / "線上手冊" / "Online Manual" */
 #define S1_OSD_STR_ID_MANUAL_DESC  0x0850u     /* Setup menu description for Online Manual */
 
+/* Effective still settings observed by the optional flash monitor. */
+#define S1_RAM_STILL_TV_Q8         0x02904488u /* 0x4000 = Bulb */
+#define S1_RAM_STILL_FLASH_CMD     0x02900384u /* effective command, not physical presence */
+#define S1_RAM_STILL_RX            0x02C1E728u /* mode @0, flash @4, CP @127 */
+
 #endif /* S1_FW_SYMS_H */

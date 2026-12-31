@@ -32,6 +32,8 @@ void      s1_sched_shutdown(void);
 S1SchedId s1_sched_add_timer(uint32_t period_ms, s1_sched_cb_fn cb, void *ctx);
 int       s1_sched_del_timer(S1SchedId id);
 int       s1_sched_post_deferred(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx);
+/* Core input path only: drop the request rather than wait for another owner. */
+int       s1_sched_try_post_deferred(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx);
 
 /* Core-internal deinit registry (implemented in s1_core_main.c / host-testable in s1_sched.c) */
 void      s1_deinit_init(void);

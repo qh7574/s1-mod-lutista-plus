@@ -12,9 +12,9 @@
  *        - Row 2 (concrete choices/value): UP / DOWN / REAR_DIAL / MENU-SET
  *        - DISP: temporary peek hide/restore
  *        - BACK: close float + flush KV
- *        - HALF shutter: instant close + PASS shutter to stock (zero capture delay!)
+ *        - HALF/FULL shutter: close and pass to stock without a config write
  *   5. Auto KV persistence via s1_kv for S1_UI_FLAG_PERSIST items + float settings
- *      + CORE global float master switch (flushed synchronously on close, NEVER in render!).
+ *      + CORE global float master switch (no save in shutter callbacks or rendering).
  */
 #include <stdint.h>
 #include "s1_ui_abi.h"
@@ -155,6 +155,11 @@ static int32_t s_skin_owner = -1;
 static uint32_t s_skin_image_size;
 /* Consume only the repeat/release following a SET close. */
 static uint16_t s_set_tail;
+static uint8_t s_save_pending, s_save_queued, s_save_full_seen;
+static uint32_t s_save_epoch;
+static void ui_close(int from_shutter);
+static int ui_flush_all_kv(void);
+static int shutter_held(void);
 
 void ui_skin_set_image_size(uint32_t bytes) { s_skin_image_size = bytes; }
 
@@ -172,6 +177,64 @@ static int skin_code(uintptr_t pc) {
     return !pc || ((pc & 1u) && skin_span(pc - 1u, 2u));
 }
 #endif
+
+/* Slot order is not configuration. Either end may register first. The
+ * descriptor stays hidden on older cores, missing providers or rollback. */
+static S1UiItem *s_flash_row;
+static const S1UiFlashPage *s_flash_provider;
+static S1UiFlashLog s_flash_log;
+
+static void ui_refresh_flash_row(void) {
+    if (!s_flash_row) return;
+    s_flash_row->u.subpage.page = s_flash_provider ? s_flash_provider->page : 0;
+    s_flash_row->u.subpage.fmt_summary = s_flash_provider ? s_flash_provider->summary : 0;
+    s_flash_row->flags = s_flash_provider ? 0 : S1_UI_FLAG_DISABLED | S1_UI_FLAG_HIDDEN;
+}
+
+int ui_link_flash(S1UiItem *row, const S1UiFlashPage *provider) {
+    if (row) {
+        if (s_loading_slot != 2 || s_flash_row || provider) return -1;
+#ifndef S1_HOST_TEST
+        if (((uintptr_t)row & 3u) || !skin_span((uintptr_t)row, sizeof(*row))) return -2;
+#endif
+        if (row->type != S1_UI_SUBPAGE || !(row->flags & S1_UI_FLAG_HIDDEN)) return -3;
+        s_flash_row = row;
+    } else {
+        if (s_loading_slot != 7 || s_flash_provider || !provider) return -1;
+#ifndef S1_HOST_TEST
+        if (((uintptr_t)provider & 3u) || !skin_span((uintptr_t)provider, sizeof(*provider)) ||
+            ((uintptr_t)provider->page & 3u) ||
+            !skin_span((uintptr_t)provider->page, sizeof(S1UiPage)) ||
+            !skin_code((uintptr_t)provider->summary) || !skin_code((uintptr_t)provider->badge)) return -2;
+#endif
+        if (!provider->page || !provider->page->count || !provider->page->items ||
+            !provider->summary || !provider->badge) return -3;
+#ifndef S1_HOST_TEST
+        if (!skin_span((uintptr_t)provider->page->items, provider->page->count * sizeof(S1UiItem))) return -2;
+#endif
+        s_flash_provider = provider;
+    }
+    ui_refresh_flash_row();
+    return 0;
+}
+
+int ui_link_flash_log(S1UiFlashLog service) {
+    if (s_loading_slot != 7 || !s_flash_provider || s_flash_log || !service) return -1;
+#ifndef S1_HOST_TEST
+    if (!skin_code((uintptr_t)service)) return -2;
+#endif
+    s_flash_log = service;
+    return 0;
+}
+
+static void ui_disconnect_flash(int slot) {
+    if (slot == 2 || slot < 0) s_flash_row = 0;
+    if (slot == 7 || slot < 0) {
+        s_flash_log = 0;
+        s_flash_provider = 0;
+        ui_refresh_flash_row();
+    }
+}
 
 int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
     if (owner_slot < 0 || owner_slot >= (int32_t)S1_PLUGIN_MAX_SLOTS ||
@@ -201,6 +264,7 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
 }
 
 void ui_unregister_skin(int32_t owner_slot) {
+    if (owner_slot >= 0) ui_disconnect_flash(owner_slot);
     if (owner_slot < 0 || owner_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
     ui_reset_touch_state();
@@ -208,6 +272,7 @@ void ui_unregister_skin(int32_t owner_slot) {
 }
 
 void ui_skin_shutdown(void) {
+    ui_disconnect_flash(-1);
     ui_unregister_skin(__atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE));
 }
 
@@ -337,7 +402,7 @@ static void fmt_core_tick(char *buf, uint32_t cap) {
 
 static int act_core_save(void *ctx) {
     (void)ctx;
-    int rc = s1_kv_flush();
+    int rc = shutter_held() ? S1_KV_ERR_IO : ui_flush_all_kv();
     s1_ui_show_toast(rc == S1_KV_OK ? "全部配置已写入 S1_UD_A/B.BIN" : "KV 写入失败",
                      rc == S1_KV_OK ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return rc;
@@ -655,11 +720,82 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     ui_persist_items_list(rec->kv, rec->desc->main_items, rec->desc->main_count, save, 0u);
 }
 
-static void ui_flush_all_kv(void) {
+/* Veto even an explicit save during capture or shutdown. These software
+ * checks are NOT a grant to start a new card transaction after FULL. */
+static int config_idle(void) {
+    if (shutter_held() || s_prog.active || !s1_kv_get_state()->initialized) return 0;
+#ifndef S1_HOST_TEST
+#define UI_WORD(va) (*(const volatile uint32_t *)(uintptr_t)(va))
+    if (UI_WORD(S1_CORE_STATE_VA) != S1_CORE_STATE_MAGIC ||
+        UI_WORD(S1_VA_LOW_BATT_FLAG_U32) || UI_WORD(S1_VA_POFF_REASON_U32) ||
+        ((UI_WORD(S1_VA_SHUTTER_STATE_U32) | UI_WORD(S1_VA_LAST_HW_PKT_B0)) & 0x300u))
+        return 0;
+    for (unsigned i = 0; i < 8u; ++i)
+        if (UI_WORD(S1_VA_MSHUT_SLOTS_BASE + 16u*i + 4u)) return 0;
+#undef UI_WORD
+#endif
+    return s1_photo_config_idle();
+}
+
+static int ui_flush_all_kv(void) {
+    if (!config_idle()) return S1_KV_ERR_IO;
     if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
     for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
         ui_persist_plugin_items(&s_plugins[i], 1);
-    (void)s1_kv_flush();
+    /* Also collect if BACK or an explicit CORE save beat the deferred
+     * job, or if the queue was full. Never initiate a save for the log. */
+    int log_rc = s_flash_log ? s_flash_log(S1_FLASH_LOG_STAGE) : S1_KV_OK;
+    if (log_rc == S1_KV_ERR_IO || !config_idle()) return S1_KV_ERR_IO;
+    int rc = s1_kv_flush();
+    if (rc == S1_KV_OK) {
+        if (s_flash_log && log_rc == S1_KV_OK) (void)s_flash_log(S1_FLASH_LOG_SAVED);
+        s_save_pending = 0u;
+        s_save_full_seen = 0u;
+    }
+    return rc;
+}
+
+static int shutter_held(void) {
+    return s1_key_is_phys_held(S1_KEY_ID_SHUTTER_HALF) ||
+           s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL);
+}
+
+static void queue_shutter_save(void);
+
+static int release_work_pending(void) {
+    return (s_save_pending && !s_save_full_seen) ||
+           (s_flash_log && s_flash_log(S1_FLASH_LOG_PENDING));
+}
+
+static void save_after_release(void *ctx) {
+    s_save_queued = 0u;
+    if (!release_work_pending() || s_ui.mode != S1_UI_MODE_CLOSED ||
+        s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW || !config_idle()) return;
+    if ((uint32_t)(uintptr_t)ctx != s_save_epoch) {
+        queue_shutter_save();
+        return;
+    }
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return;
+#endif
+    /* After FULL, coalesce history in RAM only. RPC readiness and elapsed
+     * time cannot prove that slow-sync, bulb or media writes have ended. */
+    if (!s_save_pending || s_save_full_seen) {
+        if (s_flash_log) (void)s_flash_log(S1_FLASH_LOG_STAGE);
+        return;
+    }
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint32_t *)(uintptr_t)S1_FW_STORAGE_RPC_READY_VA != 1u) return;
+#endif
+    (void)ui_flush_all_kv();
+}
+
+static void queue_shutter_save(void) {
+    /* Existing UI scheduler, one outstanding job. No retry timer if busy,
+     * unknown, or queue full. The next release or normal save can re-evaluate. */
+    if (!s_save_queued && !shutter_held() && release_work_pending())
+        s_save_queued = s1_sched_try_post_deferred(750u, save_after_release,
+                                                 (void *)(uintptr_t)s_save_epoch) == 0;
 }
 
 static uint16_t ui_collect_merged_float(int32_t hk_idx, const S1UiItem **out_ptrs,
@@ -1026,7 +1162,18 @@ static void skin_text_key(uint16_t k, int row, int col) {
 
 static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     (void)ctx;
+    uint16_t k = ev->key_id;
+    int shutter = k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL;
+    /* Observe FULL before the closed-mode early return, but only for a
+     * pending save or an overlay this press is about to close. */
+    if (k == S1_KEY_ID_SHUTTER_FULL && ev->ev_type == S1_KEY_EV_PRESS &&
+        (s_save_pending || (!s_prog.active && s_ui.mode != S1_UI_MODE_CLOSED)))
+        s_save_full_seen = 1u;
+    /* HALF and FULL may be released together in one packet. A new press,
+     * not a second release in that same packet, invalidates the delay. */
+    if (shutter && s_save_queued && ev->ev_type == S1_KEY_EV_PRESS) ++s_save_epoch;
     if (ev->ev_type == S1_KEY_EV_RELEASE) {
+        if (shutter) queue_shutter_save();
         if (ev->key_id != s_set_tail) return S1_KEY_PASS;
         if (!s1_key_is_phys_held(ev->key_id)) s_set_tail = 0;
         return S1_KEY_CONSUME;
@@ -1045,10 +1192,10 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         return S1_KEY_CONSUME_ALL;
     if (s_ui.mode == S1_UI_MODE_CLOSED) return S1_KEY_PASS;
 
-    uint16_t k = ev->key_id;
-    /* HALF/FULL shutter: close IMMEDIATELY and PASS to stock (zero capture delay!) */
-    if (k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL) {
-        s1_ui_close();
+    /* A co-key must not run a save/action first or clear the shutter bits. */
+    if (!shutter && (ev->raw_b0_trig & 0x300u)) return S1_KEY_CONSUME;
+    if (shutter) {
+        ui_close(1);
         return S1_KEY_PASS;
     }
 
@@ -1741,6 +1888,8 @@ static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
 #endif
 
 int s1_ui_init(void) {
+    s_save_pending = s_save_queued = s_save_full_seen = 0u;
+    s_save_epoch = 0u;
     ui_skin_shutdown();
     s_menu_position.valid = 0u;
     s_set_tail = 0;
@@ -2147,7 +2296,7 @@ void s1_ui_open_menu(void) {
     s1_ui_invalidate();
 }
 
-void s1_ui_close(void) {
+static void ui_close(int from_shutter) {
     if (s_ui.mode == S1_UI_MODE_CLOSED) return;
     if (s_ui.mode == S1_UI_MODE_MENU) {
         remember_menu();
@@ -2171,8 +2320,18 @@ void s1_ui_close(void) {
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(s_prog.active ? 1u : 0u);
-    ui_flush_all_kv();
+    if (from_shutter || shutter_held()) {
+        s_save_pending = 1u;
+        /* A non-shutter close can also start a save while FULL is held. */
+        if (s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL)) s_save_full_seen = 1u;
+    } else {
+        (void)ui_flush_all_kv();
+    }
     s1_ui_invalidate();
+}
+
+void s1_ui_close(void) {
+    ui_close(0);
 }
 
 int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,
@@ -2294,6 +2453,24 @@ int s1_ui_set_lv_guides(const S1UiLvGuides *g) {
 #endif
     s1_ui_invalidate();
     return 0;
+}
+
+static int ui_lv_overlay_allowed(void) {
+    if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;
+#endif
+    return 1;
+}
+
+int ui_stock_layout_active(void) {
+    return __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE) == 6;
+}
+
+unsigned ui_flash_badge(void) {
+    if (!s_flash_provider || !s_flash_row) return 0;
+    unsigned state = s_flash_provider->badge();
+    return state && ui_lv_overlay_allowed() ? state : 0;
 }
 
 int s1_ui_query_lv_guides(S1UiLvGuides *out) {

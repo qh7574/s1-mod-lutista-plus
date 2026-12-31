@@ -102,42 +102,33 @@ static uint32_t gd_app_part(char *dst, uint32_t pos, uint32_t cap, const char *b
 
 static void gd_fmt_settings_summary(char *buf, uint32_t cap) {
     if (!buf || cap == 0u) return;
-    gd_clamp_state();
-    if (!s_gd_frame && !s_gd_grid && !s_gd_safe) {
-        (void)gd_app(buf, 0u, cap, "未选|None");
+    if (!s_gd_enabled) {
+        (void)gd_app(buf, 0u, cap, "关闭|OFF");
         return;
     }
-    uint32_t p = 0u;
-    int first = 1;
-    /* Chinese side */
-    if (s_gd_frame) {
-        p = gd_app_part(buf, p, cap, k_gd_frame_opts[s_gd_frame], 0);
-        first = 0;
+    gd_clamp_state();
+    if (!s_gd_frame && !s_gd_grid && !s_gd_safe) {
+        (void)gd_app(buf, 0u, cap, "开启 (未选)|ON (None)");
+        return;
     }
-    if (s_gd_grid) {
-        if (!first) p = gd_app(buf, p, cap, " / ");
-        p = gd_app_part(buf, p, cap, k_gd_grid_opts[s_gd_grid], 0);
-        first = 0;
-    }
-    if (s_gd_safe) {
-        if (!first) p = gd_app(buf, p, cap, " / ");
-        p = gd_app_part(buf, p, cap, k_gd_safe_opts[s_gd_safe], 0);
-    }
-    p = gd_app(buf, p, cap, "|");
-    first = 1;
-    /* English side */
-    if (s_gd_frame) {
-        p = gd_app_part(buf, p, cap, k_gd_frame_opts[s_gd_frame], 1);
-        first = 0;
-    }
-    if (s_gd_grid) {
-        if (!first) p = gd_app(buf, p, cap, " / ");
-        p = gd_app_part(buf, p, cap, k_gd_grid_opts[s_gd_grid], 1);
-        first = 0;
-    }
-    if (s_gd_safe) {
-        if (!first) p = gd_app(buf, p, cap, " / ");
-        p = gd_app_part(buf, p, cap, k_gd_safe_opts[s_gd_safe], 1);
+    /* Fit all three values in the built-in LCD's 278 px cell. Leave the
+     * full labels in the pickers, Quick Float and Remote option lists. */
+    static const char *const grid[GD_GRID_COUNT] = {
+        0, "三分线|Thirds", "黄金分割|Golden", "中心十字|Cross", "4x4",
+        "对角线|Diag", "三分+十字|3x3+Ctr", "三分+对角|3x3+X",
+    };
+    static const char *const safe[GD_SAFE_COUNT] = { 0, "90%", "80%", "双区|Both" };
+    const char *parts[] = { s_gd_frame ? k_gd_frame_opts[s_gd_frame] : 0,
+                            grid[s_gd_grid], safe[s_gd_safe] };
+    uint32_t p = 0;
+    for (int en = 0; en < 2; ++en) {
+        if (en) p = gd_app(buf, p, cap, "|");
+        uint32_t start = p;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (!parts[i]) continue;
+            if (p != start) p = gd_app(buf, p, cap, " ");
+            p = gd_app_part(buf, p, cap, parts[i], en);
+        }
     }
 }
 
@@ -147,7 +138,7 @@ static void on_gd_enabled_chg(int32_t nv) {
     gd_push_core();
     if (s_gd_enabled && !s_gd_frame && !s_gd_grid && !s_gd_safe && s_tools_api && s_tools_api->ui_show_toast) {
         s_tools_api->ui_show_toast(
-            "构图辅助已开启\n请在设置中选择画幅线或网格|Guides ON\nSelect Frame/Grid in Settings",
+            "构图辅助已开启\n请选择画幅线、网格或安全区|Guides ON\nSelect frame, grid or safe area",
             S1_UI_TOAST_INFO);
     }
 }

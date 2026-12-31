@@ -255,11 +255,9 @@ int s1_sched_del_timer(S1SchedId id) {
     return rc;
 }
 
-int s1_sched_post_deferred(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx) {
+static int post_job_locked(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx) {
     if (!cb || s_sched_stopping) return -1;
-    uint32_t f = sched_lock();
     uint32_t now = sched_sample_now_ms(0);
-    int rc = -1;
     for (uint32_t i = 0u; i < S1_SCHED_MAX_JOBS; ++i) {
         if (!s_jobs[i].in_use) {
             s_jobs[i].in_use     = 1u;
@@ -267,10 +265,33 @@ int s1_sched_post_deferred(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx) {
             s_jobs[i].due_ms     = now + delay_ms;
             s_jobs[i].cb         = cb;
             s_jobs[i].ctx        = ctx;
-            rc = 0;
-            break;
+            return 0;
         }
     }
+    return -1;
+}
+
+int s1_sched_post_deferred(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx) {
+    if (!cb || s_sched_stopping) return -1;
+    uint32_t f = sched_lock();
+    int rc = post_job_locked(delay_ms, cb, ctx);
+    sched_unlock(f);
+    return rc;
+}
+
+int s1_sched_try_post_deferred(uint32_t delay_ms, s1_sched_cb_fn cb, void *ctx) {
+    uint32_t f = 0u, free = 0u;
+#ifndef S1_HOST_TEST
+    __asm__ volatile("mrs %0, cpsr\n\tcpsid i" : "=r"(f) :: "memory");
+#endif
+    if (!__atomic_compare_exchange_n(&s_sched_spin, &free, 1u, 1,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+#ifndef S1_HOST_TEST
+        __asm__ volatile("msr cpsr_c, %0" :: "r"(f) : "memory");
+#endif
+        return -1;
+    }
+    int rc = post_job_locked(delay_ms, cb, ctx);
     sched_unlock(f);
     return rc;
 }
