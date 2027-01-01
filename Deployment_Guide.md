@@ -109,10 +109,11 @@ F:\
 │   ├── UNLOCK.S1P         扩展功能（视频解锁与 SD 修复）
 │   ├── TOOLS.S1P          实用小工具（关机快门帘、陷阱对焦、构图辅助、EI 与伪色监看）
 │   ├── REMOTE.S1P         Wi-Fi 无线伴侣、网页控制与高速相册传输
+│   ├── ASTRO.S1P          IBIS 传感器位移赤道仪（零手机双帧自动校准 + 对称预偏移天体追踪）
 │   ├── BACKUP.S1P         本机 EEPROM 与校准数据备份（导出至 LUTISTA\S1_BAK.BIN）
 │   ├── UI_STOCK.S1P       可选仿松下原厂风格 UI 皮肤与快捷条（默认注释关闭）
 │   ├── S1_WEB.ELF         REMOTE.S1P 按需加载的纯内存 Linux Web 服务
-│   └── SHA256SUMS.txt     供电脑核对上述九个文件
+│   └── SHA256SUMS.txt     供电脑核对上述十个文件
 └── LUT\                   用户调色文件，可暂时留空
 ```
 
@@ -122,8 +123,8 @@ F:\
 
 ```powershell
 $card = 'F:\'
-$lines = Get-Content -LiteralPath (Join-Path $card 'SHA256SUMS.txt') -ErrorAction Stop
-if ($lines.Count -ne 9) { throw '清单应包含九个文件' }
+$lines = Get-Content -LiteralPath (Join-Path $card 'LUTISTA\SHA256SUMS.txt') -ErrorAction Stop
+if ($lines.Count -ne 10) { throw '清单应包含十个文件' }
 foreach ($line in $lines) {
     $expected, $name = $line -split '\s+', 2
     $actual = Get-FileHash -LiteralPath (Join-Path $card $name) -Algorithm SHA256 -ErrorAction Stop
@@ -135,10 +136,10 @@ foreach ($line in $lines) {
 **Linux / WSL**（在实际挂载的卡根目录执行）
 
 ```bash
-sha256sum -c SHA256SUMS.txt
+sha256sum -c LUTISTA/SHA256SUMS.txt
 ```
 
-九项都通过再安全弹出。随包清单可检查复制错误，包的来源仍需单独确认。相机关机后插卡，再开机。进入 **MENU → 设置（扳手）→ 其他 → Lutista+ 设置**（加载成功后原“在线使用手册”会自动更名），确认显示 Lutista+ 菜单，默认包应按顺序显示 `LUT`、`UNLOCK`、`TOOLS`、`REMOTE` 和 `BACKUP` 页签。
+十项都通过再安全弹出。随包清单可检查复制错误，包的来源仍需单独确认。相机关机后插卡，再开机。进入 **MENU → 设置（扳手）→ 其他 → Lutista+ 设置**（加载成功后原“在线使用手册”会自动更名），确认显示 Lutista+ 菜单，默认包应按顺序显示 `LUT`、`UNLOCK`、`TOOLS`、`REMOTE`、`ASTRO` 和 `BACKUP` 页签。
 
 ## 3. 首次启动后，保存本机备份
 
@@ -180,14 +181,14 @@ print("S1BK v2 数据区校验通过")
 
 | 卡上的内容 | 更新时如何处理 |
 | --- | --- |
-| `S1_DK.BIN`、`S1_PLUG.LST`、五个 `.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt` | 先备份旧版，再用同一新版整套替换 |
+| `S1_DK.BIN`、`LUTISTA\S1_PLUG.LST`、各 `.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt` | 先备份旧版，再用同一新版整套替换 |
 | `S1_UD_A.BIN`、`S1_UD_B.BIN` | 运行时生成的两份轮换配置，存在的都保留并一起备份。A/B 后缀与卡槽无关 |
 | `LUT\`，含 `LIST.TXT`、原始 LUT 和 `CACHE\` | 保留用户文件，不用空目录覆盖或同步删除 |
 | `S1_BAK.BIN` | 保留并另存到电脑。换机时按第 3 节分开管理 |
 | `DCIM\` 等拍摄目录 | 无需改动，换卡前确认素材已备份 |
 
 1. 停止录制和缓存生成，等待写卡完成，拨至 **OFF**。等相机完全关机、写卡灯熄灭后取卡。
-2. 在电脑上将旧程序、清单和配置按版本一起备份。使用新版文件覆盖上表第一行，按第 2 节重新核对八项校验值。若曾自行精简插件，先用新版默认清单验收。
+2. 在电脑上将旧程序、清单和配置按版本一起备份。使用新版文件覆盖上表第一行，按第 2 节重新核对十项校验值。若曾自行精简插件，先用新版默认清单验收。
 3. 安全弹出卡。要确保彻底冷启动，可在完全关机且无外接供电时取出电池，等待至少 **5 秒**，插好启动卡、装回电池再开机。Lutista+ 支持正常关机卸载，devkit 对更换核心或插件建议冷启动，以免休眠状态干扰判断。
 4. 重做第 4 节的拍摄检查，确认配置和 LUT 可用。只添加 LUT 时，按第 4 节刷新即可。
 

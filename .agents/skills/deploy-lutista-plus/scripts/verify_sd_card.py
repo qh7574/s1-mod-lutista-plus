@@ -3,7 +3,7 @@
 
 Checks:
   1. Target path exists and contains core files directly at root (detects accidental sd_card/ nesting).
-  2. SHA256SUMS.txt exists, parses cleanly, and lists the expected 9 Lutista+ files.
+  2. SHA256SUMS.txt exists, parses cleanly, and lists the expected 10 Lutista+ files.
   3. Every file listed in SHA256SUMS.txt matches its SHA-256 digest (case-insensitive).
   4. Warns if S1___V24.bin (Phase-1 updater) is left on the card root, or if extra .S1P files
      are present that are not referenced by S1_PLUG.LST (active or commented optional).
@@ -22,6 +22,7 @@ EXPECTED_FILES_LUTISTA = (
     "LUTISTA/UNLOCK.S1P",
     "LUTISTA/TOOLS.S1P",
     "LUTISTA/REMOTE.S1P",
+    "LUTISTA/ASTRO.S1P",
     "LUTISTA/BACKUP.S1P",
     "LUTISTA/UI_STOCK.S1P",
     "LUTISTA/S1_WEB.ELF",
@@ -34,6 +35,7 @@ EXPECTED_FILES_LEGACY = (
     "UNLOCK.S1P",
     "TOOLS.S1P",
     "REMOTE.S1P",
+    "ASTRO.S1P",
     "BACKUP.S1P",
     "UI_STOCK.S1P",
     "S1_WEB.ELF",

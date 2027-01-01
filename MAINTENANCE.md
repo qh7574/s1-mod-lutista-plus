@@ -18,7 +18,7 @@
 ```bash
 # 在仓库根目录执行：
 
-# 1. 一键全量执行：x86 宿主单测 (Core + LUT + UNLOCK + TOOLS) -> ARM 交叉编译 -> 安全门禁审计 -> 导出 out/sd_card/
+# 1. 一键全量执行：x86 宿主单测 (Core + LUT + UNLOCK + TOOLS + REMOTE + ASTRO) -> ARM 交叉编译 -> 安全门禁审计 -> 导出 out/sd_card/
 python3 -B tools/build_lutista.py
 
 # 2. 单独检查编译产物各函数栈深 (.su，硬门禁 <= 1024 B)
@@ -94,6 +94,7 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | `UNLOCK.S1P` | `0x002B3004` | `%4==0` | `INLINE` | `03_program` | `slot_set_bus_mode` (`0x460CB570` 2×16b 序言，`dfs cmd 0x4E` 唯一总入口，仅作用于 Slot 2 SD) | 是 |
 | `TOOLS.S1P` | `0x004BCB20` | `%4==0` | `BL` | `03_program` | `BL 0x0055B24C`（关机 FSM State 4 常规关机路径，在 `dram_sleep` 前闭合机械快门帘） | 是 |
 | `TOOLS.S1P` | `0x004BCF50` | `%4==0` | `BL` | `03_program` | `BL 0x0056517E`（关机 FSM State 6 备路径，与 State 4 经 CAS 互斥防重入） | 是 |
+| `ASTRO.S1P` | `0x002F04C4` | `%4==0` | `BL` | `03_program` | `BL 0x002F303E`（BIS 周期任务 `0x002F0418` 内的 3 轴闭环伺服与对称预偏移钩子） | 是 |
 
 #### 原子代码字补丁站点 (`07_postboot3`，由 `s1_deinit` 在 `dram_sleep` 前自动还原)
 
@@ -113,10 +114,12 @@ S1_DEVKIT_ROOT=../S1 python3 -B tools/verify_lutista_qemu.py
 | :---: | :--- | :--- |
 | `0` | `0x00E50000` | `LUT.S1P`（实时 3D-LUT 监看与直出烘焙） |
 | `1` | `0x00E60000` | `UNLOCK.S1P`（视频录制不限时与 Slot 2 SD 总线修复，Zero-FPU） |
-| `2` | `0x00E70000` | `TOOLS.S1P`（实用小工具合集：关机机械快门帘保护 + MF 陷阱对焦，Zero-FPU） |
+| `2` | `0x00E70000` | `TOOLS.S1P`（实用小工具合集：关机快门帘、陷阱对焦、构图辅助、EI 与伪色监看，Zero-FPU） |
 | `3` | `0x00E80000` | `REMOTE.S1P`（纯内存 Wi-Fi 伴侣、网页控制与高速相册传输，Zero-FPU） |
 | `4` | `0x00E90000` | `BACKUP.S1P`（只读加密区/数据备份，Zero-FPU） |
-| `5..15` | `0x00EA0000..0x00F40000` | 空闲可用 |
+| `5` | `0x00EA0000` | `ASTRO.S1P`（零手机双帧自动校准 + 三轴 IBIS 对称预偏移赤道仪，Zero-FPU） |
+| `6` | `0x00EB0000` | `UI_STOCK.S1P`（可选仿松下原厂风格 UI 皮肤与快捷条，默认注释关闭，Zero-FPU） |
+| `7..15` | `0x00EC0000..0x00F40000` | 空闲可用 |
 
 ### 4.2 插件接入最小骨架
 
@@ -172,6 +175,8 @@ int plugin_init(const S1SdkApi *api) {
 | 陷阱对焦虚焦与合焦分数都在 `~860~900`、任何档位秒触发 | AVIO `P1`（`fmt==0x2002`）为 32×2 硬件压缩码流，ISP `L5`（`862×576 S1152`）为非 3-in-4 内部打包格式，逐字节梯度会把编码熵误判为极高锐度 | 严格过滤 `fmt==0x2002` 并跳过 `L5`，直接使用实机验证的 ISP `L4`（`0x03EB0FD0+0x188`, `432×288 S640` 纯 8-bit 线性亮度）+ Top-K 单调边缘陡峭度引擎 |
 | 陷阱对焦单拍模式半按持续连拍甚至偶发卡死 | 快门黑屏/自动回放短暂离开取景态时 `tf_disarm_to_off()` 清除了 `TF_FSM_LATCHED`，回归取景态而手指仍半按时立刻重入待命并连发虚拟快门 | 引入独立持久锁存位 `single_latched`（击发瞬间置位，跨黑屏保留，仅在检测到真实松开半按时清零）+ `220ms` 回归取景冷却保护 |
 | 陷阱对焦拍完回到取景后跟随框偶发消失，需按键/半按才恢复 | 原厂在拍后 `100~400ms` 完成 OSD 清绘，画面静止分数变化 `<3` 时未再调用 `ui_invalidate()` | 返回取景前 `1s` 内每 `120ms` 主动重绘 + 稳态 `400ms` 轻保活，彻底自愈 |
+| `ASTRO.S1P` 拍完第 2 张校准后切追踪/回放/关机写入卡死 | `astro_on_photo_pass()` 运行在 `s1_photo` 持有非重入 `s_cdu_lock` 的 CDU 回调中，同步调用 `photo_set_active()` / `kv_flush()` 触发自死锁 | 将 `photo_set_active()`、`kv_set_blob/flush()` 与提示 Toast 全部通过 `s1_sched_post_deferred` 延迟投递到 `uiTSK` 执行，并在宿主单测中加入 `g_in_cdu_lock == 0` 断言门禁 |
+| `ASTRO.S1P` 在城市光害梯度或带暗山体地景时漏检真星点 | 早期星点提取以全图 8×8 全局中位数 `bg_med` 与 `MAD` 计算外环剔除阈值 `thr_blob`，局部天空亮度高于全局阈值时会把真星点误判为大光斑 | 改用 25% 分位数 + 同行 L1 反差预筛，并对每颗星点计算自身 8 点外环中位数 `ring_med` 执行局部反差/坏点/大光斑剔除，配合极区 2 轮刚体匹配 |
 
 ---
 
@@ -179,10 +184,10 @@ int plugin_init(const S1SdkApi *api) {
 
 ### 6.1 常规更新（无需重刷机内 NAND、无需抠电池）
 1. 拨动相机电源开关至 **OFF**（触发 `dram_sleep` 自动卸载，等待写卡灯熄灭）。
-2. 将 `out/sd_card/` 下的 `S1_DK.BIN`、`S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`BACKUP.S1P`、`S1_WEB.ELF` 拷贝至存储卡根目录。
-3. 在 Windows PowerShell 核对卡内文件 SHA-256 与 `out/sd_card/SHA256SUMS.txt` 完全一致：
+2. 将 `out/sd_card/` 下的根目录 `S1_DK.BIN` 与 `LUTISTA\` 整目录（含 `S1_PLUG.LST`、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P`、`ASTRO.S1P`、`BACKUP.S1P`、`UI_STOCK.S1P`、`S1_WEB.ELF`、`SHA256SUMS.txt`）拷贝至存储卡根目录。
+3. 使用仓库内置零依赖校验脚本（或 `sha256sum -c LUTISTA/SHA256SUMS.txt`）核对卡内 10 个核心文件摘要与 `LUTISTA\SHA256SUMS.txt` 完全一致：
    ```powershell
-   Get-FileHash F:\S1_DK.BIN,F:\S1_PLUG.LST,F:\LUT.S1P,F:\UNLOCK.S1P,F:\TOOLS.S1P,F:\REMOTE.S1P,F:\BACKUP.S1P,F:\S1_WEB.ELF -Algorithm SHA256
+   python .agents\skills\deploy-lutista-plus\scripts\verify_sd_card.py F:\
    ```
 4. 插卡拨至 **ON**，Stage-1 自动完成双哈希校验并加载新版运行时。
 

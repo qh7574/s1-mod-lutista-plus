@@ -62,18 +62,18 @@ Full procedure, commands, and Windows/WSL2 USB steps: [references/phase1-nand-ba
 6. Wait for flashing and automatic reboot. Because `S1_DK.BIN` is not present yet, confirm normal pure-stock operation (Live View, buttons, focus, menu, playback).
 7. Power OFF, wait for the card LED to extinguish, **remove the battery for at least 5 seconds**, remove the card, and move/delete `S1___V24.bin` off the card root.
 
-### Phase 2: SD/CFexpress Card Deployment (`out/sd_card/`, 9 Files)
+### Phase 2: SD/CFexpress Card Deployment (`out/sd_card/`, 10 Files)
 
 Full procedure, card layout, `LUT\LIST.TXT` rules, and update flow: [references/phase2-sd-card.md](./references/phase2-sd-card.md).
 
-1. Obtain the 9-file Lutista+ bundle (`S1_DK.BIN`, `S1_PLUG.LST`, `LUT.S1P`, `UNLOCK.S1P`, `TOOLS.S1P`, `REMOTE.S1P`, `BACKUP.S1P`, `UI_STOCK.S1P`, `S1_WEB.ELF`) plus `SHA256SUMS.txt` from either a trusted Release zip or `python3 -B tools/build_lutista.py` in WSL2/Linux (`UI_STOCK.S1P` is an optional MC892 stock-style UI skin, commented out by default in `S1_PLUG.LST`).
+1. Obtain the 10-file Lutista+ bundle (`S1_DK.BIN`, `S1_PLUG.LST`, `LUT.S1P`, `UNLOCK.S1P`, `TOOLS.S1P`, `REMOTE.S1P`, `ASTRO.S1P`, `BACKUP.S1P`, `UI_STOCK.S1P`, `S1_WEB.ELF`) plus `SHA256SUMS.txt` from either a trusted Release zip or `python3 -B tools/build_lutista.py` in WSL2/Linux (`UI_STOCK.S1P` is an optional MC892 stock-style UI skin, commented out by default in `S1_PLUG.LST`).
 2. Copy the **contents** directly to the card root (not inside a nested `sd_card\` folder).
 3. Run the bundled verifier on the card copy:
    ```powershell
    python .\scripts\verify_sd_card.py F:\
    ```
-   (On WSL2, pass `/mnt/f` instead of `F:\`; from repo root, prefix with `.agents/skills/deploy-lutista-plus/`.) Require **9/9 PASSED** with zero errors before safely ejecting. Note any warnings about leftover `S1___V24.bin` or extra unlisted `.S1P` files.
-4. With camera OFF, insert only this card, power ON, and open **MENU → 设置（扳手）→ 其他 → Lutista+ 设置** (auto-renamed from stock **在线使用手册** / **Online Manual**). Confirm tabs appear in order: `LUT`, `UNLOCK`, `TOOLS`, `REMOTE`, `BACKUP`.
+   (On WSL2, pass `/mnt/f` instead of `F:\`; from repo root, prefix with `.agents/skills/deploy-lutista-plus/`.) Require **10/10 PASSED** with zero errors before safely ejecting. Note any warnings about leftover `S1___V24.bin` or extra unlisted `.S1P` files.
+4. With camera OFF, insert only this card, power ON, and open **MENU → 设置（扳手）→ 其他 → Lutista+ 设置** (auto-renamed from stock **在线使用手册** / **Online Manual**). Confirm tabs appear in order: `LUT`, `UNLOCK`, `TOOLS`, `REMOTE`, `ASTRO`, `BACKUP`.
 5. Power OFF after `BACKUP.S1P` exports `S1_BAK.BIN` (or trigger **BACKUP → 导出 512K EEPROM → 立即导出** first), wait for card LED off, put card in PC, and verify the backup:
    ```powershell
    python .\scripts\verify_backup.py F:\S1_BAK.BIN
@@ -86,14 +86,14 @@ Full procedure, card layout, `LUT\LIST.TXT` rules, and update flow: [references/
 Before telling the user deployment is complete, confirm every applicable item:
 
 - [ ] Phase 1 updater `S1___V24.bin` is removed from all daily cards (and battery was pulled >= 5 s after Phase 1).
-- [ ] `scripts/verify_sd_card.py` returned `RESULT: PASSED` (9/9) directly against the **card copy**, not just the PC download folder.
-- [ ] Camera opens the Lutista+ menu with all 5 default tabs (`LUT`, `UNLOCK`, `TOOLS`, `REMOTE`, `BACKUP`).
+- [ ] `scripts/verify_sd_card.py` returned `RESULT: PASSED` (10/10) directly against the **card copy**, not just the PC download folder.
+- [ ] Camera opens the Lutista+ menu with all 6 default tabs (`LUT`, `UNLOCK`, `TOOLS`, `REMOTE`, `ASTRO`, `BACKUP`).
 - [ ] `scripts/verify_backup.py` returned `RESULT: PASSED` on the camera's `S1_BAK.BIN`, and the user has stored two private offline copies.
 - [ ] Basic photo + playback and short video + playback passed on defaults.
 
 ## Companion Scripts
 
-- [scripts/verify_sd_card.py](./scripts/verify_sd_card.py) — zero-dependency checker for the 9-file Phase-2 card root, `SHA256SUMS.txt`, accidental nesting, leftover `S1___V24.bin`, and unlisted `.S1P` files.
+- [scripts/verify_sd_card.py](./scripts/verify_sd_card.py) — zero-dependency checker for the 10-file Phase-2 card bundle, `SHA256SUMS.txt`, accidental nesting, leftover `S1___V24.bin`, and unlisted `.S1P` files.
 - [scripts/verify_backup.py](./scripts/verify_backup.py) — zero-dependency read-only verifier for `S1_BAK.BIN` (`524,352` bytes, `S1BK v2`, CRC32, SHA-256, and informational patch-word readout).
 
 ## Reference Docs

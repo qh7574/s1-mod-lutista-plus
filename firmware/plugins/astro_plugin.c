@@ -12,7 +12,7 @@
  *      within the user-selected safe travel radius (500 / 800 / 1000 um) and +/-1.5 deg roll,
  *      returning cleanly to (0, 0, 0) and restoring previous IBIS mode when shutter closes.
  *
- * Tab Title: "ASTRO" (Slot 3 @ 0x00E80000, 100% Zero-FPU, Zero-ARM-BLX, zero-libc).
+ * Tab Title: "ASTRO" (Slot 5 @ 0x00EA0000, 100% Zero-FPU, Zero-ARM-BLX, zero-libc).
  * Live View Float: Shares unified Core merged-hotkey float!
  */
 #include <stdint.h>

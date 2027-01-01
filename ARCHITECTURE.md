@@ -4,7 +4,7 @@
 > SDK ABI 版本：**v2.5**（向下兼容已刷入机内 NAND 的 Stage-1 ABI 2.0 引导底座 `S1___V24.bin`，由 [lumix-s1-devkit](https://github.com/qh7574/lumix-s1-devkit) 构建）  
 > 相关文档：[项目总览 (README.md)](README.md) · [实机部署与操作指南 (USER_GUIDE.md)](USER_GUIDE.md) · [工程维护与排障手册 (MAINTENANCE.md)](MAINTENANCE.md)
 
-本文档详述 `s1-mod-lutista+` 的分层架构、内存与 MMU 映射、核心运行时子系统（含 `s1_sched` 统一调度器、v2.4 虚拟快门注入/Live View HUD 叠加层、v2.5 远程 UI 反射/文本输入拦截与 EVF 60/120fps 渲染适配）、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P` + `S1_WEB.ELF` 纯内存 RTOS↔Linux 桥接架构、电源热唤醒生命周期及双卡槽优先级规则，供后续开发者与维护者查阅。
+本文档详述 `s1-mod-lutista+` 的分层架构、内存与 MMU 映射、核心运行时子系统（含 `s1_sched` 统一调度器、v2.4 虚拟快门注入/Live View HUD 叠加层、v2.5 远程 UI 反射/文本输入拦截与 EVF 60/120fps 渲染适配）、`LUT.S1P`、`UNLOCK.S1P`、`TOOLS.S1P`、`REMOTE.S1P` + `S1_WEB.ELF` 纯内存 RTOS↔Linux 桥接架构、`ASTRO.S1P` IBIS 传感器位移赤道仪、电源热唤醒生命周期及双卡槽优先级规则，供后续开发者与维护者查阅。
 
 ---
 
@@ -21,6 +21,7 @@ flowchart TD
     UNL["UNLOCK.S1P (Slot 1 @ 0x00E60000)<br/>视频录制不限时 / 规格解锁 + Slot 2 SD 总线修复"]
     TLS["TOOLS.S1P (Slot 2 @ 0x00E70000)<br/>关机机械快门帘保护 + MF 陷阱对焦"]
     REM["REMOTE.S1P (Slot 3 @ 0x00E80000)<br/>纯内存 Linux 伴侣桥接 + S1_WEB.ELF"]
+    AST["ASTRO.S1P (Slot 5 @ 0x00EA0000)<br/>零手机双帧校准 + 三轴 IBIS 对称预偏移赤道仪"]
     BAK["BACKUP.S1P (Slot 4 @ 0x00E90000)<br/>原厂只读加密/数据安全备份"]
     SKN["UI_STOCK.S1P (Slot 6 @ 0x00EB0000, 可选)<br/>仿原厂 MC892 风格 UI 皮肤与 LUT 快捷条"]
     SLEEP["dram_sleep 电源卸载钩子<br/>0x00384BC4 (%4==0 BL 0x0038730C)"]
@@ -31,6 +32,7 @@ flowchart TD
     PLUGS --> UNL
     PLUGS --> TLS
     PLUGS --> REM
+    PLUGS --> AST
     PLUGS --> BAK
     PLUGS -.-> SKN
     STAGE2 -->|"关机/待机前 LIFO 执行 deinit<br/>并原子还原全部 Hook、清空 env->loaded"| SLEEP
@@ -64,7 +66,7 @@ flowchart TD
 | `0x00E00000..0x00E3FFFF` | **256 KiB** | **Stage-2 Core (`S1_DK.BIN`)** | 当前约 45.9 KiB payload (`47,048 B`) + 62.4 KiB `.bss` (`63,848 B`) = 108.2 KiB（余量 ~148 KiB） |
 | `0x00E41000..0x00E41FFF` | 4 KiB | `S1CoreState` | 核心遥测、16 槽位状态与 1 KiB 环形日志 |
 | `0x00E42000..0x00E43FFF` | 8 KiB | Dynamic Trampoline Pool | 256 × 32 B 单调递增跳板池（永不复用，杜绝跨核 UAF） |
-| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `REMOTE.S1P` (`0x00E80000`)；Slot 4 = `BACKUP.S1P` (`0x00E90000`)；Slot 6 = `UI_STOCK.S1P` (`0x00EB0000`，可选皮肤，默认注释关闭) |
+| `0x00E50000..0x00F4FFFF` | **1,024 KiB** | **Plugin Arena (16 × 64 KiB)** | Slot 0 = `LUT.S1P` (`0x00E50000`)；Slot 1 = `UNLOCK.S1P` (`0x00E60000`)；Slot 2 = `TOOLS.S1P` (`0x00E70000`)；Slot 3 = `REMOTE.S1P` (`0x00E80000`)；Slot 4 = `BACKUP.S1P` (`0x00E90000`)；Slot 5 = `ASTRO.S1P` (`0x00EA0000`)；Slot 6 = `UI_STOCK.S1P` (`0x00EB0000`，可选皮肤，默认注释关闭) |
 | `0x00F50000..0x013CFFFF` | ~4.5 MiB | 原厂 `05_postboot1.bin` | OpenVG/EGL UI、FDL 字库、触摸映射（需检查 `*[0x00F50000] == "LOAD"`） |
 | `0x013F0000..0x018AFFFF` | ~4.75 MiB | 原厂 `07_postboot3.bin` | `.text/.rodata` 止于 `0x01890304`，其后原为 `.data` LMA |
 | `0x018B0000..0x01BBFFFF` | **3.06 MiB** | **`s1_heap` 回收大内存池** | `07_postboot3` `.data` 拷贝至 `0x049E2000` 后回收的连续 RW RAM（需校验 `*[0x049E200C] == 0x80801000`） |
@@ -250,7 +252,30 @@ flowchart TD
 
 ---
 
-## 8. 双卡槽加载优先级规则 (`A:` CFexpress vs `B:` SD)
+## 8. `ASTRO.S1P` 架构：零手机双帧自动校准与三轴 IBIS 赤道仪
+
+`ASTRO.S1P` 运行于 Slot 5 (`0x00EA0000`)，全程 **Zero-FPU (`-mfloat-abi=soft`)**、零 libgcc 依赖（自研 64 位整除 `astro_udiv64` / `astro_sdiv64` 与整数开方 `astro_isqrt64`），打包体积约 `10.3 KiB`（`.bss` `1,036 B`）。
+
+### 8.1 原厂 IBIS (`BIS`) 闭环驱动与实测几何极性
+- **Hook 站点**：挂钩 BIS 周期任务 `0x002F0418` 内的 `%4 == 0` 站点 `S1_SITE_BIS_TICK_BL = 0x002F04C4`（`BL 0x002F303E`，无论原厂菜单防抖开或关均常驻运行，且执行时机位于原厂模式切换之后）。
+- **原生 3 轴物理闭环接口**：直接复用 `0x004C5B82`（`BIS_SET_MODE`：`1` = 霍尔位置目标保持，`3` = 陀螺仪防抖）与 `0x004C5B98`（`BIS_SET_POS_0P1UM(x_0p1um, y_0p1um, roll_mdeg)`，由具备 VFP 上下文的 BIS 任务线程内调用，自动套用本机三线圈臂长 `+11.24 / -11.24 / -14.05 mm` 与霍尔增益 `0x0283566C`）。
+- **精确曝光窗口**：读取 `0x0283F68C` bit 0（`S1_VA_BIS_EXP_FLAGS_U16`，机械/电子快门通用），精确捕获两次校准短曝的快门中点时间戳 `t1, t2` 与长曝经过时间 `elapsed`。
+- **实机验证物理极性与行程边界**：
+  - 像素间距 `5.94 µm/px`（`@ 6000×4000`）；实测物理坐标极性为 `X = -1`、`Y = +1`、`Roll = +1`；
+  - 实机单边软限位 `X ≈ 1372 µm`、`Y ≈ 1443 µm`、`Roll ≈ 1.71°`（对照 `14_eep_fix.bin` `0x6D80..0x6D9E` 常规焦距插值表 `0.40..1.32 mm` 与维护测试配置 `0x6D8E = 1.600 mm`），软件安全档位设为 `500 / 800 / 1000 / 1200 µm` + `±1.50°` Roll 硬限幅。
+
+### 8.2 纯定点星点提取与两轮刚体求解 (`astro_math.h`)
+- **局部外环背景与抗干扰星点提取**：以 8×8 网格 25% 分位数 + 同行 L1 局部反差预筛，对每个 5×5 局部峰计算 8 点外环中位数 `ring_med`；单像素坏点剔除（4 邻域）与大光斑剔除（`ring[6]`）均相对 `ring_med` 局部判定，完全免疫城市光害梯度与暗山体地景剪影。
+- **RANSAC + 2 轮 2D Procrustes 求解**：Stage A 在 `5.0 px` 容差下做平移共识（以 `0.35..160 px` 位移门禁排除静止热噪点与地面前景）；Stage B.1 闭式求解初版旋转角与中心平移，Stage B.2 用刚体变换重投影全画幅在 `2.5 px` 内召回极区大场旋下的全部四角星点并二次闭式精算，输出 `(vx, vy, vr)` 速度向量。
+- **死锁防护与持久化**：`astro_on_photo_pass()` 以只读标志 `S1_PHOTO_FLAG_NO_DAG_SERIAL | S1_PHOTO_FLAG_NV12` 挂载 `s1_photo`，在持有 `s_cdu_lock` 期间严禁同步调用 `photo_set_active()` 或 `kv_flush()`，统一通过 `s1_sched_post_deferred` 投递回 `uiTSK` 完成关停钩子、保存 `"AST1"` KV 校准块与 ~2.8s 提示弹窗。
+
+### 8.3 三轴同步对称预偏移 (`-R → 0 → +R`) 与静音滑移
+- 进入 `ASTRO_MODE_TRACK` 后，`astro_compute_preshift()` 同步取平移半程 `rmax / speed` 与场旋半程 `1.50° / |vr|` 的最小值 `T_half`，计算三轴共同起点 `(-x0, -y0, -r0)`，经统一 **`400 ms` 线性静音滑移引擎** 提前停驻在 `-R` 边界；
+- 曝光上升沿锁存当前实际坐标为起点（零阶跃抖动），使三轴同步穿过 `(0, 0, 0)` 并在 `2 × T_half` 同步抵达 `+R`，在不突破安全限位的前提下将可用曝光时长翻倍。
+
+---
+
+## 9. 双卡槽加载优先级规则 (`A:` CFexpress vs `B:` SD)
 
 1. **程序与配置（`S1_DK.BIN`, `S1_PLUG.LST`, `*.S1P`, `S1_UD_A/B.BIN`）**：
    - Stage-1 固定按 **`A:` (Slot 1, CFexpress) 优先 → `B:` (Slot 2, SD) 备选** 的顺序寻找 `S1_DK.BIN`。
