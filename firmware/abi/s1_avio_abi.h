@@ -34,6 +34,19 @@ typedef struct S1AvioLayerSpec {
     void               *ctx;
 } S1AvioLayerSpec;
 
+/* LCD queue receipt for Core-rendered overlays. The receipt only
+ * describes transport acceptance. Physical panel timing is external. */
+enum { S1_AVIO_LCD_IDLE, S1_AVIO_LCD_WAIT, S1_AVIO_LCD_STALLED };
+typedef struct S1AvioLcdStats {
+    uint32_t requests;
+    uint32_t unconfirmed;
+    uint32_t retries;
+    uint32_t recovered;
+    uint32_t last_error;
+} S1AvioLcdStats;
+int             s1_avio_lcd_status(void);
+void            s1_avio_lcd_stats(S1AvioLcdStats *out);
+
 /* Core lifecycle & public API */
 int             s1_avio_init(void);
 void            s1_avio_shutdown(void);

@@ -200,6 +200,10 @@ typedef struct S1UiLvGuides {
     uint8_t reserved;
 } S1UiLvGuides;
 
+/* Core-only LCD queue warnings. Never accepted as a plugin's requested status. */
+#define S1_LV_QUEUE_WAIT  0x5401u
+#define S1_LV_QUEUE_ERROR 0x5402u
+
 /* Live View bottom status/legend bar for EI & False Color (Zero-FPU safe!) */
 typedef struct S1UiLvMonitorBar {
     uint8_t  visible;    /* 1 = show bottom status bar in Live View (hidden in Menu/Float) */

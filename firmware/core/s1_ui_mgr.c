@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include "s1_ui_abi.h"
 #include "s1_key_abi.h"
+#include "s1_avio_abi.h"
 #include "s1_kv_abi.h"
 #include "s1_sdk_abi.h"
 #include "s1_fw_syms.h"
@@ -2459,7 +2460,15 @@ int s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar) {
 
 int s1_ui_query_lv_monitor_bar(S1UiLvMonitorBar *out) {
     S1UiLvMonitorBar snap = s_lv_mon_bar;
-    if (!snap.visible || (!snap.ei_iso && !snap.fc_mode)) return 0;
+    int lcd = s1_avio_lcd_status();
+    if (lcd != S1_AVIO_LCD_IDLE) {
+        /* Never label stale pixels with a newly requested exposure. A
+         * failed disable also needs a warning after the monitor closes. */
+        snap = (S1UiLvMonitorBar){ 1u, 0u, 0, 0u, 0u,
+            (uint16_t)(lcd == S1_AVIO_LCD_STALLED ? S1_LV_QUEUE_ERROR : S1_LV_QUEUE_WAIT) };
+    } else if (!snap.visible || (!snap.ei_iso && !snap.fc_mode && !snap.reserved)) {
+        return 0;
+    }
     if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
 #ifndef S1_HOST_TEST
     if (*(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u) return 0;

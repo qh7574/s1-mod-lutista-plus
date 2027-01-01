@@ -1422,12 +1422,12 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     static const uint32_t k_cols[6] = {
         0x8B45FFFFu, 0x2580FFFFu, 0x28D66BFFu, 0xFF80B8FFu, 0xFFDA28FFu, 0xFF3030FFu
     };
-    if (!bar || !bar->visible || (!bar->ei_iso && !bar->fc_mode) || !fdl_ready())
+    if (!bar || !bar->visible || (!bar->ei_iso && !bar->fc_mode && !bar->reserved) || !fdl_ready())
         return;
 
-    int32_t ei_w = bar->ei_iso ? sx(248) : 0;
+    int32_t label_w = bar->reserved ? sx(272) : (bar->ei_iso ? sx(248) : 0);
     int32_t fc_w = bar->fc_mode ? sx(534) : 0;
-    int32_t total_w = ei_w + fc_w + sx(16);
+    int32_t total_w = label_w + fc_w + sx(16);
     if (total_w > vp_w - sx(24)) total_w = vp_w - sx(24);
     int32_t left = (vp_w - total_w) / 2;
     int32_t h    = sy(46);
@@ -1437,12 +1437,21 @@ static void render_lv_monitor_bar(int32_t surf_h, int32_t vp_w, int32_t vp_h,
     draw_rect(surf_h, left, top, total_w, h, COL_BORDER, VG_STROKE_PATH);
 
     int32_t cx = left + sx(8);
-    if (bar->ei_iso) {
-        char ebuf[32];
-        mon_format_ei_label(ebuf, sizeof(ebuf), bar->ei_iso, bar->ei_ev);
+    if (bar->ei_iso || bar->reserved) {
+        char ebuf[64];
+        const char *text = ebuf;
         uint32_t col = (bar->ei_ev != 0) ? COL_ORANGE : COL_WHITE;
-        draw_text_center(surf_h, cx + ei_w / 2, top + h / 2, (uint8_t)sx(20), col, ebuf);
-        cx += ei_w;
+        if (bar->reserved) {
+            text = (bar->reserved == S1_LV_QUEUE_WAIT)
+                       ? "等待取景更新|Waiting for display"
+                       : "取景未更新，请重开预览|Preview stale, toggle again";
+            col = COL_ORANGE;
+        } else {
+            mon_format_ei_label(ebuf, sizeof(ebuf), bar->ei_iso, bar->ei_ev);
+        }
+        draw_text_center(surf_h, cx + label_w / 2, top + h / 2,
+                         (uint8_t)sx(bar->reserved ? 18 : 20), col, text);
+        cx += label_w;
         if (bar->fc_mode)
             draw_rect(surf_h, cx, top + sy(8), 1, h - sy(16), COL_BORDER, VG_FILL_PATH);
     }

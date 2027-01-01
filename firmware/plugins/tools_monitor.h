@@ -128,6 +128,9 @@ static S1AvioHandle s_mon_avio_h     = S1_AVIO_INVALID_HANDLE;
 static S1SchedId    s_mon_sched_id   = S1_SCHED_INVALID_ID;
 static uint8_t      s_mon_in_sync    = 0u;
 static uint8_t      s_mon_iso_locked = 0u;
+static uint8_t      s_mon_saved_valid = 0u;
+static uint8_t      s_mon_iso_sent   = 0u;
+static uint8_t      s_mon_iso_seen   = 0u;
 static uint8_t      s_mon_saved_iso  = MON_ISO_CODE_AUTO;
 static uint8_t      s_mon_iso_pending = 0u;
 static uint8_t      s_mon_last_style = 0xFFu;
@@ -360,32 +363,51 @@ static void mon_build_beef9(uint16_t *dst, const uint16_t *lower,
 }
 
 static void mon_sync_native_iso(uint8_t fw_style) {
-    int want_lock = (s_mon_enabled && s_mon_lock_iso) ? 1 : 0;
-    if (want_lock) {
-        uint8_t target_code = MON_ISO_CODE_100;
-        mon_resolve_style(fw_style, 0, &target_code, 0);
-        if (!mon_hw_iso_can_touch()) {
-            s_mon_iso_pending = 1u;
-            return;
-        }
-        if (!s_mon_iso_locked) {
-            s_mon_saved_iso  = mon_hw_get_iso();
-            s_mon_iso_locked = 1u;
-        }
-        if (mon_hw_get_iso() != target_code)
-            mon_hw_set_iso(target_code);
-        s_mon_iso_pending = 0u;
-    } else if (s_mon_iso_locked) {
-        if (!mon_hw_iso_can_touch()) {
-            s_mon_iso_pending = 1u;
-            return;
-        }
-        if (mon_hw_get_iso() != s_mon_saved_iso)
-            mon_hw_set_iso(s_mon_saved_iso);
-        s_mon_iso_locked  = 0u;
-        s_mon_iso_pending = 0u;
-    } else {
-        s_mon_iso_pending = 0u;
+    int want = (s_mon_enabled && s_mon_lock_iso) ? 1 : 0;
+    s_mon_iso_locked  = 0u;
+    s_mon_iso_pending = 0u;
+    if (!want && !s_mon_saved_valid) return;
+    if (!mon_hw_iso_can_touch()) {
+        s_mon_iso_pending = 1u;
+        return;
+    }
+    uint8_t current = mon_hw_get_iso();
+    if (!want) {
+        if (current != s_mon_saved_iso) mon_hw_set_iso(s_mon_saved_iso);
+        s_mon_iso_sent = 0u;
+        s_mon_saved_valid = 0u;
+        return;
+    }
+    if (!s_mon_saved_valid) {
+        s_mon_saved_iso   = current;
+        s_mon_saved_valid = 1u;
+    }
+    uint8_t target = MON_ISO_CODE_100;
+    mon_resolve_style(fw_style, 0, &target, 0);
+    /* A request may be deferred or declined. Do not keep sending it from
+     * every EV key and timer tick while the same readback is pending. */
+    if (current != target && (s_mon_iso_sent != target || s_mon_iso_seen != current)) {
+        s_mon_iso_sent = target;
+        s_mon_iso_seen = current;
+        mon_hw_set_iso(target);
+        current = mon_hw_get_iso();
+    }
+    if (current == target) {
+        s_mon_iso_sent   = 0u;
+        s_mon_iso_locked = 1u;
+    }
+}
+
+static void mon_sched_tick(void *ctx);
+
+static void mon_schedule(void) {
+    if (!s_tools_api || !s_tools_api->sched_add_timer || !s_tools_api->sched_del_timer) return;
+    if (s_mon_enabled || s_mon_iso_pending) {
+        if (s_mon_sched_id == S1_SCHED_INVALID_ID)
+            s_mon_sched_id = s_tools_api->sched_add_timer(250u, mon_sched_tick, 0);
+    } else if (s_mon_sched_id != S1_SCHED_INVALID_ID) {
+        (void)s_tools_api->sched_del_timer(s_mon_sched_id);
+        s_mon_sched_id = S1_SCHED_INVALID_ID;
     }
 }
 
@@ -401,6 +423,7 @@ static void mon_push_core(void) {
 
     /* 1. Auto-lock or restore camera native ISO */
     mon_sync_native_iso(fw_style);
+    mon_schedule();
 
     /* 2. Bottom status / legend bar (default ON; EI and False Color are completely independent) */
     uint16_t eff_iso = s_mon_enabled ? mon_effective_ei_iso(fw_style) : 0u;
@@ -437,20 +460,20 @@ static void mon_on_lower_change(void *ctx) {
 
 static void mon_sched_tick(void *ctx) {
     (void)ctx;
+    if (!s_mon_enabled && !s_mon_iso_pending) return;
     uint8_t fw_style = mon_hw_get_style();
-    if (s_mon_enabled && fw_style != s_mon_last_style) {
+    if ((s_mon_enabled && fw_style != s_mon_last_style) ||
+        (s_mon_iso_pending && mon_hw_iso_can_touch())) {
         mon_push_core();
         return;
     }
-    if (s_mon_iso_pending) {
-        mon_push_core();
-        return;
-    }
-    if (s_mon_enabled && s_mon_lock_iso && s_mon_iso_locked) {
+    if (s_mon_enabled && s_mon_lock_iso && !s_mon_iso_pending) {
         uint8_t target_code = MON_ISO_CODE_100;
         mon_resolve_style(fw_style, 0, &target_code, 0);
-        if (mon_hw_get_iso() != target_code && mon_hw_iso_can_touch())
-            mon_hw_set_iso(target_code);
+        uint8_t now = mon_hw_get_iso();
+        if ((s_mon_iso_locked && now != target_code) ||
+            (!s_mon_iso_locked && (now == target_code || now != s_mon_iso_seen)))
+            mon_push_core();
     }
 }
 
@@ -506,13 +529,18 @@ static void mon_fmt_live_ref(char *buf, uint32_t cap) {
         uint16_t base_iso = 100u;
         mon_resolve_style(fw_style, &base_iso, 0, 0);
         uint16_t eff_iso = mon_effective_ei_iso(fw_style);
-        p = mon_app(buf, p, cap, "ISO");
-        p = mon_app_u32(buf, p, cap, base_iso);
-        p = mon_app(buf, p, cap, "->EI");
+        if (s_mon_iso_locked) {
+            p = mon_app(buf, p, cap, "ISO");
+            p = mon_app_u32(buf, p, cap, base_iso);
+            p = mon_app(buf, p, cap, "->");
+        }
+        p = mon_app(buf, p, cap, "EI");
         p = mon_app_u32(buf, p, cap, eff_iso);
         p = mon_app(buf, p, cap, "(");
         p = mon_app(buf, p, cap, k_mon_ev_str[s_mon_ei_ev + 2]);
         p = mon_app(buf, p, cap, "EV)");
+        if (s_mon_lock_iso && !s_mon_iso_locked)
+            p = mon_app(buf, p, cap, " ISO?");
     }
     if (s_mon_fc_mode) {
         if (s_mon_enabled) p = mon_app(buf, p, cap, " + ");
@@ -583,6 +611,9 @@ static void mon_reset_defaults(void) {
     s_mon_sched_id    = S1_SCHED_INVALID_ID;
     s_mon_in_sync     = 0u;
     s_mon_iso_locked  = 0u;
+    s_mon_saved_valid = 0u;
+    s_mon_iso_sent    = 0u;
+    s_mon_iso_seen    = 0u;
     s_mon_saved_iso   = MON_ISO_CODE_AUTO;
     s_mon_iso_pending = 0u;
     s_mon_last_style  = 0xFFu;
@@ -599,8 +630,6 @@ static void mon_init(void) {
         spec.ctx             = 0;
         s_mon_avio_h = s1_sdk_avio_register(s_tools_api, &spec);
     }
-    if (s_tools_api && s_tools_api->sched_add_timer)
-        s_mon_sched_id = s_tools_api->sched_add_timer(250u, mon_sched_tick, 0);
     tools_sync_mon_float_visibility();
     mon_push_core();
 }
@@ -611,11 +640,14 @@ static void mon_on_deinit(uint32_t reason) {
         (void)s_tools_api->sched_del_timer(s_mon_sched_id);
         s_mon_sched_id = S1_SCHED_INVALID_ID;
     }
-    if (s_mon_iso_locked && mon_hw_iso_can_touch()) {
+    if (s_mon_saved_valid && mon_hw_iso_can_touch()) {
         if (mon_hw_get_iso() != s_mon_saved_iso)
             mon_hw_set_iso(s_mon_saved_iso);
     }
     s_mon_iso_locked  = 0u;
+    s_mon_saved_valid = 0u;
+    s_mon_iso_sent    = 0u;
+    s_mon_iso_seen    = 0u;
     s_mon_iso_pending = 0u;
 
     S1UiLvMonitorBar off = { 0u, 0u, 0, 0u, 0u, 0u };

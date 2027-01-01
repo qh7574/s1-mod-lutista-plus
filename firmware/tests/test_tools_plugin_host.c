@@ -1276,6 +1276,22 @@ static void test_avio_arbiter_and_exposure_monitor(void) {
     assert(mon_hw.iso_code == MON_ISO_CODE_800);
     on_mon_enabled_chg(0);
     assert(mon_hw.iso_code == MON_ISO_CODE_AUTO);
+    assert(s_mon_sched_id == S1_SCHED_INVALID_ID); /* Timer stops when EI is OFF and idle */
+
+    /* 7b. LCD queue wait status suppresses stale EV/FC legend until confirmed */
+    on_mon_enabled_chg(1);
+    assert(s_mon_sched_id != S1_SCHED_INVALID_ID);
+    s1_avio_host_set_hw(1u, 1u); /* Suppress hardware push -> pending dirty */
+    s_mon_ei_ev = 1;
+    on_mon_param_chg(1);
+    assert(s1_avio_lcd_status() == S1_AVIO_LCD_WAIT);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.reserved == S1_LV_QUEUE_WAIT && bar.ei_iso == 0u);
+    s1_avio_host_set_hw(1u, 0u);
+    on_mon_param_chg(1);
+    assert(s1_avio_lcd_status() == S1_AVIO_LCD_IDLE);
+    assert(s1_ui_query_lv_monitor_bar(&bar) == 1 && bar.reserved == 0u && bar.ei_iso > 0u);
+    s_mon_ei_ev = 0;
+    on_mon_enabled_chg(0);
 
     /* 8. Bottom bar toggle OFF hides bar; non-LV scope hides bar */
     on_mon_enabled_chg(1);
