@@ -382,8 +382,105 @@ static void test_dual_frame_starfield_cal_and_track(void) {
     printf("[PASS] test_dual_frame_starfield_cal_and_track (incl. symmetric -R->+R pre-shift, KV persist & smooth glide)\n");
 }
 
+/* Stress test real-sky edge cases:
+ *  1. Strong urban light-pollution gradient (Y=18 zenith -> Y=92 horizon) + pitch-black bottom 35%
+ *     mountain silhouette (Y=4) + hot pixels + bright streetlights (would break global median/MAD!).
+ *  2. Near-Polaris wide-angle field rotation over 24s (corner shift > 4 px in opposing directions!). */
+static void test_gradient_horizon_and_polaris_rot(void) {
+    const uint32_t W = 1920u, H = 1280u;
+    uint8_t *f1 = (uint8_t *)malloc(W * H);
+    uint8_t *f2 = (uint8_t *)malloc(W * H);
+    assert(f1 && f2);
+
+    /* Case 1: Urban sky gradient + dark bottom silhouette */
+    for (int frame = 0; frame < 2; ++frame) {
+        uint8_t *img = (frame == 0) ? f1 : f2;
+        uint32_t s = (frame == 0) ? 3003u : 4004u;
+        for (uint32_t y = 0u; y < H; ++y) {
+            for (uint32_t x = 0u; x < W; ++x) {
+                s = s * 1664525u + 1013904223u;
+                uint32_t noise = (s >> 24) % 4u;
+                if (y >= (H * 65u) / 100u) {
+                    img[y * W + x] = (uint8_t)(3u + (noise & 1u)); /* Dark mountain silhouette */
+                } else {
+                    /* Sky gradient: 18 at top -> 92 near horizon */
+                    uint32_t sky = 18u + (y * 74u) / ((H * 65u) / 100u);
+                    img[y * W + x] = (uint8_t)(sky + noise);
+                }
+            }
+        }
+        /* Stationary hot pixels & bright streetlights */
+        for (int k = 0; k < 12; ++k) {
+            img[(200u + (uint32_t)(k * 47)) * W + (260u + (uint32_t)(k * 113))] = 250u;
+        }
+        for (int b = 0; b < 3; ++b) {
+            int bx = 420 + b * 480, by = 780;
+            for (int dy = -14; dy <= 14; ++dy)
+                for (int dx = -14; dx <= 14; ++dx)
+                    if (dx * dx + dy * dy <= 196)
+                        img[(by + dy) * (int)W + (bx + dx)] = 240u;
+        }
+    }
+
+    const double sky_stars[8][3] = {
+        { -1900, -1350, 125 }, { -1100, -900, 110 }, {  -300, -1200, 130 }, {  700, -1300, 115 },
+        {  1650,  -950, 120 }, { -1500, -150, 115 }, {   150,  -200, 135 }, { 1450,  -100, 125 },
+    };
+    const double dt_s = 15.0;
+    const double gt_du = -9.6, gt_dv = +5.4;
+    for (int i = 0; i < 8; ++i) {
+        double u1 = sky_stars[i][0], v1 = sky_stars[i][1], amp = sky_stars[i][2];
+        double u2 = u1 + gt_du, v2 = v1 + gt_dv;
+        render_gaussian_star(f1, W, H, (u1 + 3000.0) * W / 6000.0, (v1 + 2000.0) * H / 4000.0, amp, 1.15);
+        render_gaussian_star(f2, W, H, (u2 + 3000.0) * W / 6000.0, (v2 + 2000.0) * H / 4000.0, amp, 1.15);
+    }
+
+    AstroStar st1[ASTRO_MAX_STARS], st2[ASTRO_MAX_STARS];
+    uint16_t n1 = astro_extract_stars_luma(f1, W, H, W, st1);
+    uint16_t n2 = astro_extract_stars_luma(f2, W, H, W, st2);
+    assert(n1 == 8u && n2 == 8u); /* All 8 sky stars found; 0 hot pixels & 0 streetlights leaked! */
+
+    AstroSolution sol;
+    assert(astro_solve_rigid_motion(st1, n1, st2, n2, (uint32_t)(dt_s * 1000.0), &sol) == 1);
+    double exp_vx = -(gt_du * 59.4) / dt_s * 1000.0;
+    double exp_vy = +(gt_dv * 59.4) / dt_s * 1000.0;
+    assert(sol.inliers == 8u);
+    assert(fabs((double)sol.vx_0p1um_per_1000s - exp_vx) < fabs(exp_vx) * 0.02);
+    assert(fabs((double)sol.vy_0p1um_per_1000s - exp_vy) < fabs(exp_vy) * 0.02);
+
+    /* Case 2: Near-Polaris pure field rotation (+0.100 deg CW over 24s, corner arc ~ 4.4 px!) */
+    const double pol_stars[10][2] = {
+        { -2100, -1400 }, { -1200, -1300 }, {  200, -1450 }, { 1950, -1350 }, { -2050,  200 },
+        {  2000,   300 }, { -1950,  1400 }, { -600,  1350 }, {  900,  1400 }, {  2100, 1300 },
+    };
+    const double pol_dt_s = 24.0;
+    const double pol_dth_deg = +0.100; /* +4.167 mdeg/s (Earth sidereal rate at celestial pole!) */
+    const double pol_rad = pol_dth_deg * 3.141592653589793 / 180.0;
+    for (int i = 0; i < 10; ++i) {
+        double u1 = pol_stars[i][0], v1 = pol_stars[i][1];
+        double u2 = u1 * cos(pol_rad) - v1 * sin(pol_rad) + 1.5;
+        double v2 = u1 * sin(pol_rad) + v1 * cos(pol_rad) - 1.0;
+        st1[i].u_q8 = (int32_t)llround(u1 * 256.0);
+        st1[i].v_q8 = (int32_t)llround(v1 * 256.0);
+        st1[i].flux = 1000u;
+        st2[i].u_q8 = (int32_t)llround(u2 * 256.0);
+        st2[i].v_q8 = (int32_t)llround(v2 * 256.0);
+        st2[i].flux = 1000u;
+    }
+    assert(astro_solve_rigid_motion(st1, 10u, st2, 10u, (uint32_t)(pol_dt_s * 1000.0), &sol) == 1);
+    double exp_vr = +(pol_dth_deg * 1000.0) / pol_dt_s * 1000.0;
+    assert(sol.inliers >= 8u && sol.roll_valid == 1u);
+    assert(fabs((double)sol.vr_mdeg_per_1000s - exp_vr) < fabs(exp_vr) * 0.03);
+
+    free(f1);
+    free(f2);
+    printf("[PASS] test_gradient_horizon_and_polaris_rot (inliers=%u, vr=%d exp %.0f)\n",
+           (unsigned)sol.inliers, sol.vr_mdeg_per_1000s, exp_vr);
+}
+
 int main(void) {
     test_dual_frame_starfield_cal_and_track();
+    test_gradient_horizon_and_polaris_rot();
     printf("[ALL ASTRO.S1P HOST TESTS PASSED]\n");
     return 0;
 }

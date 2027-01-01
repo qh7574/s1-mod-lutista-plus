@@ -20,7 +20,7 @@
 
 #define ASTRO_MIN_SHIFT_Q8          90    /* 0.35 px: rejects stationary hot pixels & ground foreground */
 #define ASTRO_MAX_SHIFT_Q8          40960 /* 160.0 px: covers 14mm..300mm over 5..60s intervals */
-#define ASTRO_RANSAC_TOL_Q8         768   /* 3.0 px match tolerance (allows field rotation before refinement) */
+#define ASTRO_RANSAC_TOL_Q8         1280  /* 5.0 px match tolerance (handles large polar field rotation over 20-30s) */
 #define ASTRO_MIN_DT_MS             3000u
 #define ASTRO_MAX_DT_MS             300000u
 #define ASTRO_MAX_ROLL_MDEG_1000S   25000 /* Sanity cap: +/-25 mdeg/s (Earth max ~4.18 mdeg/s; allows indoor test) */
@@ -118,7 +118,9 @@ static uint16_t astro_extract_stars_luma(const uint8_t *y_base, uint32_t w, uint
     uint32_t y0 = h / 10u;
     uint32_t y1 = h - y0;
 
-    /* 1. Sample 8x8 = 64 grid points across ROI for fast, robust background median & MAD */
+    /* 1. Sample 8x8 = 64 grid points across ROI for fast coarse pre-filter (25th percentile
+     *    so dark ground silhouettes or bright horizon light-pollution gradients never blind
+     *    star detection; exact contrast, hot-pixel, and blob rejection run locally per star!) */
     uint8_t samples[64];
     uint32_t ns = 0u;
     for (uint32_t gy = 0u; gy < 8u; ++gy) {
@@ -129,27 +131,15 @@ static uint16_t astro_extract_stars_luma(const uint8_t *y_base, uint32_t w, uint
         }
     }
     astro_sort_u8(samples, ns);
-    int32_t bg_med = (int32_t)samples[ns / 2u];
-    uint8_t devs[64];
-    for (uint32_t i = 0u; i < ns; ++i) {
-        int32_t d = (int32_t)samples[i] - bg_med;
-        devs[i] = (uint8_t)(d < 0 ? -d : d);
-    }
-    astro_sort_u8(devs, ns);
-    int32_t bg_mad = (int32_t)devs[ns / 2u];
-    if (bg_mad < 2) bg_mad = 2;
-
-    int32_t thr_peak = bg_med + ((bg_mad * 6 > 18) ? (bg_mad * 6) : 18);
-    int32_t thr_nbr  = bg_med + ((bg_mad * 2 > 6)  ? (bg_mad * 2) : 6);
-    int32_t thr_blob = bg_med + ((bg_mad * 3 > 12) ? (bg_mad * 3) : 12);
-    if (thr_peak > 240) thr_peak = 240;
-    if (thr_nbr  > 230) thr_nbr  = 230;
-    if (thr_blob > 235) thr_blob = 235;
+    int32_t bg_p25 = (int32_t)samples[ns / 4u];
+    int32_t thr_coarse = bg_p25 + 18;
+    if (thr_coarse > 220) thr_coarse = 220;
 
     uint32_t step  = (w >= 4000u) ? 2u : 1u;
     uint32_t r_box = (w >= 4500u) ? 4u : 3u;
     uint32_t r_out = (w / 500u);
     if (r_out < 7u) r_out = 7u;
+    uint32_t rd = (r_out * 7u) / 10u;
     uint32_t r_sep_q8 = (uint32_t)((20u * 256u)); /* 20 px separation in 6000px normalized coords */
     uint32_t margin = r_out + 2u;
     if (x0 < margin) x0 = margin;
@@ -162,7 +152,13 @@ static uint16_t astro_extract_stars_luma(const uint8_t *y_base, uint32_t w, uint
         const uint8_t *row = y_base + y * y_stride;
         for (uint32_t x = x0; x < x1; x += step) {
             uint8_t v = row[x];
-            if ((int32_t)v < thr_peak) continue;
+            if ((int32_t)v < thr_coarse) continue;
+
+            /* Fast L1-hot same-row local contrast pre-filter: skips uniform bright sky/clouds */
+            uint8_t sl = row[x - r_out];
+            uint8_t sr = row[x + r_out];
+            int32_t side_min = (sl < sr) ? (int32_t)sl : (int32_t)sr;
+            if ((int32_t)v < side_min + 16) continue;
 
             /* Refine local maximum in +/-step window */
             uint32_t px = x, py = y;
@@ -192,26 +188,36 @@ static uint16_t astro_extract_stars_luma(const uint8_t *y_base, uint32_t w, uint
             }
             if (!is_peak) continue;
 
-            /* Reject single-pixel hot pixels: require >= 2 of 4 immediate neighbors above thr_nbr */
-            int nbr_hi = 0;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px - 1u, py) >= thr_nbr) nbr_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px + 1u, py) >= thr_nbr) nbr_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px, py - 1u) >= thr_nbr) nbr_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px, py + 1u) >= thr_nbr) nbr_hi++;
-            if (nbr_hi < 2) continue;
+            /* Local outer-ring background & extended-blob rejection (immune to sky gradients & dark ground!) */
+            uint8_t ring[8];
+            ring[0] = astro_rd_y(y_base, y_stride, px + r_out, py);
+            ring[1] = astro_rd_y(y_base, y_stride, px - r_out, py);
+            ring[2] = astro_rd_y(y_base, y_stride, px, py + r_out);
+            ring[3] = astro_rd_y(y_base, y_stride, px, py - r_out);
+            ring[4] = astro_rd_y(y_base, y_stride, px + rd, py + rd);
+            ring[5] = astro_rd_y(y_base, y_stride, px - rd, py + rd);
+            ring[6] = astro_rd_y(y_base, y_stride, px + rd, py - rd);
+            ring[7] = astro_rd_y(y_base, y_stride, px - rd, py - rd);
+            astro_sort_u8(ring, 8u);
+            int32_t ring_med = ((int32_t)ring[3] + (int32_t)ring[4]) / 2;
+            int32_t contrast = (int32_t)pv - ring_med;
+            if (contrast < 22) continue;
 
-            /* Reject extended non-stellar blobs (streetlights, moon, bright horizon) */
-            int out_hi = 0;
-            uint32_t rd = (r_out * 7u) / 10u;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px + r_out, py) >= thr_blob) out_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px - r_out, py) >= thr_blob) out_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px, py + r_out) >= thr_blob) out_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px, py - r_out) >= thr_blob) out_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px + rd, py + rd) >= thr_blob) out_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px - rd, py + rd) >= thr_blob) out_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px + rd, py - rd) >= thr_blob) out_hi++;
-            if ((int32_t)astro_rd_y(y_base, y_stride, px - rd, py - rd) >= thr_blob) out_hi++;
-            if (out_hi >= 2) continue;
+            /* Reject extended non-stellar blobs: if >= 2 of 8 ring pixels (ring[6]) are bright above ring_med */
+            int32_t blob_delta = (contrast * 3) / 10;
+            if (blob_delta < 12) blob_delta = 12;
+            if ((int32_t)ring[6] >= ring_med + blob_delta) continue;
+
+            /* Reject single-pixel hot pixels relative to local ring background */
+            int32_t nbr_delta = contrast / 5;
+            if (nbr_delta < 5) nbr_delta = 5;
+            int32_t thr_nbr_loc = ring_med + nbr_delta;
+            int nbr_hi = 0;
+            if ((int32_t)astro_rd_y(y_base, y_stride, px - 1u, py) >= thr_nbr_loc) nbr_hi++;
+            if ((int32_t)astro_rd_y(y_base, y_stride, px + 1u, py) >= thr_nbr_loc) nbr_hi++;
+            if ((int32_t)astro_rd_y(y_base, y_stride, px, py - 1u) >= thr_nbr_loc) nbr_hi++;
+            if ((int32_t)astro_rd_y(y_base, y_stride, px, py + 1u) >= thr_nbr_loc) nbr_hi++;
+            if (nbr_hi < 2) continue;
 
             /* Local perimeter background */
             uint32_t bg_sum = 0u, bg_cnt = 0u;
@@ -396,39 +402,93 @@ static int astro_solve_rigid_motion(const AstroStar *s1, uint16_t n1,
     }
     if (n_in < 2u) return 0;
 
-    int32_t mu1 = (int32_t)astro_sdiv64(sum_u1, (int64_t)n_in);
-    int32_t mv1 = (int32_t)astro_sdiv64(sum_v1, (int64_t)n_in);
-    int32_t mu2 = (int32_t)astro_sdiv64(sum_u2, (int64_t)n_in);
-    int32_t mv2 = (int32_t)astro_sdiv64(sum_v2, (int64_t)n_in);
-
-    /* Stage B: Closed-form 2D Procrustes rotation (CW positive in image u-right, v-down) */
-    int64_t num = 0, den = 0;
-    for (uint16_t k = 0u; k < n_in; ++k) {
-        int64_t px = (int64_t)(s1[match_i[k]].u_q8 - mu1) >> 4; /* Q4: +/-48000 */
-        int64_t py = (int64_t)(s1[match_i[k]].v_q8 - mv1) >> 4;
-        int64_t qx = (int64_t)(s2[match_j[k]].u_q8 - mu2) >> 4;
-        int64_t qy = (int64_t)(s2[match_j[k]].v_q8 - mv2) >> 4;
-        num += (px * qy - py * qx);
-        den += (px * px + py * py);
-    }
-
+    /* Stage B: Closed-form 2D Procrustes rotation (CW positive in image u-right, v-down)
+     * plus 1 rigid-transform re-match pass so extreme-corner stars under large polar field
+     * rotation (e.g. near Polaris over 20-30s) are recovered cleanly across the entire frame! */
     int64_t dth_cw_mdeg_x1000 = 0; /* 0.001 mdeg = 1e-6 deg precision */
     uint16_t roll_ok = 0u;
-    int64_t min_den = (int64_t)n_in * (int64_t)(400 * 16) * (int64_t)(400 * 16);
-    if (n_in >= 3u && den >= min_den) {
-        /* 1 rad = 57,295.7795 mdeg -> * 57295780 yields 0.001 mdeg */
-        int64_t cand_x1000 = astro_sdiv64(num * 57295780LL, den);
-        int64_t rate_mdeg_1000s = astro_sdiv64(cand_x1000 * 1000LL, (int64_t)dt_ms);
-        if (rate_mdeg_1000s >= -ASTRO_MAX_ROLL_MDEG_1000S &&
-            rate_mdeg_1000s <=  ASTRO_MAX_ROLL_MDEG_1000S) {
-            dth_cw_mdeg_x1000 = cand_x1000;
-            roll_ok = 1u;
-        }
-    }
+    int64_t du_center_q8 = 0, dv_center_q8 = 0;
 
-    /* Frame-center translation (compensating centroid offset under CW rotation) */
-    int64_t du_center_q8 = (int64_t)(mu2 - mu1) + astro_sdiv64((int64_t)mv1 * dth_cw_mdeg_x1000, 57295780LL);
-    int64_t dv_center_q8 = (int64_t)(mv2 - mv1) - astro_sdiv64((int64_t)mu1 * dth_cw_mdeg_x1000, 57295780LL);
+    for (int pass = 0; pass < 2; ++pass) {
+        int32_t mu1 = (int32_t)astro_sdiv64(sum_u1, (int64_t)n_in);
+        int32_t mv1 = (int32_t)astro_sdiv64(sum_v1, (int64_t)n_in);
+        int32_t mu2 = (int32_t)astro_sdiv64(sum_u2, (int64_t)n_in);
+        int32_t mv2 = (int32_t)astro_sdiv64(sum_v2, (int64_t)n_in);
+
+        int64_t num = 0, den = 0;
+        for (uint16_t k = 0u; k < n_in; ++k) {
+            int64_t px = (int64_t)(s1[match_i[k]].u_q8 - mu1) >> 4; /* Q4: +/-48000 */
+            int64_t py = (int64_t)(s1[match_i[k]].v_q8 - mv1) >> 4;
+            int64_t qx = (int64_t)(s2[match_j[k]].u_q8 - mu2) >> 4;
+            int64_t qy = (int64_t)(s2[match_j[k]].v_q8 - mv2) >> 4;
+            num += (px * qy - py * qx);
+            den += (px * px + py * py);
+        }
+
+        dth_cw_mdeg_x1000 = 0;
+        roll_ok = 0u;
+        int64_t min_den = (int64_t)n_in * (int64_t)(400 * 16) * (int64_t)(400 * 16);
+        if (n_in >= 3u && den >= min_den) {
+            /* 1 rad = 57,295.7795 mdeg -> * 57295780 yields 0.001 mdeg */
+            int64_t cand_x1000 = astro_sdiv64(num * 57295780LL, den);
+            int64_t rate_mdeg_1000s = astro_sdiv64(cand_x1000 * 1000LL, (int64_t)dt_ms);
+            if (rate_mdeg_1000s >= -ASTRO_MAX_ROLL_MDEG_1000S &&
+                rate_mdeg_1000s <=  ASTRO_MAX_ROLL_MDEG_1000S) {
+                dth_cw_mdeg_x1000 = cand_x1000;
+                roll_ok = 1u;
+            }
+        }
+
+        /* Frame-center translation (compensating centroid offset under CW rotation) */
+        du_center_q8 = (int64_t)(mu2 - mu1) + astro_sdiv64((int64_t)mv1 * dth_cw_mdeg_x1000, 57295780LL);
+        dv_center_q8 = (int64_t)(mv2 - mv1) - astro_sdiv64((int64_t)mu1 * dth_cw_mdeg_x1000, 57295780LL);
+
+        if (pass != 0 || !roll_ok) break;
+
+        /* Re-match all stars using solved rigid (du_center, dv_center, dth) within 2.5 px */
+        uint8_t  rm_j[ASTRO_MAX_STARS];
+        uint16_t rm_i[ASTRO_MAX_STARS];
+        uint16_t rn = 0u;
+        uint32_t rused2 = 0u;
+        int64_t  rsu1 = 0, rsv1 = 0, rsu2 = 0, rsv2 = 0;
+        const int64_t rtol_d2 = (int64_t)(640LL * 640LL); /* 2.5 px rigid residual tolerance */
+
+        for (uint16_t k = 0u; k < n1; ++k) {
+            int32_t pu = s1[k].u_q8 + (int32_t)du_center_q8 -
+                         (int32_t)astro_sdiv64((int64_t)s1[k].v_q8 * dth_cw_mdeg_x1000, 57295780LL);
+            int32_t pv = s1[k].v_q8 + (int32_t)dv_center_q8 +
+                         (int32_t)astro_sdiv64((int64_t)s1[k].u_q8 * dth_cw_mdeg_x1000, 57295780LL);
+            int32_t best_m = -1;
+            int64_t best_m_d2 = rtol_d2 + 1;
+            for (uint16_t m = 0u; m < n2; ++m) {
+                if ((rused2 & (1u << m)) != 0u) continue;
+                int32_t eu = s2[m].u_q8 - pu;
+                int32_t ev = s2[m].v_q8 - pv;
+                int64_t ed2 = (int64_t)eu * (int64_t)eu + (int64_t)ev * (int64_t)ev;
+                if (ed2 < best_m_d2) {
+                    best_m_d2 = ed2;
+                    best_m = (int32_t)m;
+                }
+            }
+            if (best_m >= 0) {
+                rused2 |= (1u << (uint32_t)best_m);
+                rm_i[rn] = k;
+                rm_j[rn] = (uint8_t)best_m;
+                rsu1 += s1[k].u_q8;
+                rsv1 += s1[k].v_q8;
+                rsu2 += s2[best_m].u_q8;
+                rsv2 += s2[best_m].v_q8;
+                rn++;
+            }
+        }
+        if (rn <= n_in) break;
+        for (uint16_t k = 0u; k < rn; ++k) {
+            match_i[k] = rm_i[k];
+            match_j[k] = rm_j[k];
+        }
+        n_in   = rn;
+        sum_u1 = rsu1; sum_v1 = rsv1; sum_u2 = rsu2; sum_v2 = rsv2;
+    }
 
     /* Stage C: Physical IBIS Command Rates (verified real-HW signs: X=-1, Y=+1, Roll=+1)
      * 1 px = 5.94 um = 59.4 in 0.1 um units -> (q8 * 594 * 100) / 256 = 0.0001 um */
