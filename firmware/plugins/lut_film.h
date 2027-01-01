@@ -178,7 +178,8 @@ static void film_parse_s1f(const S1SdkApi *api, const char *full_path,
         const char *rt = rec.title[0] ? rec.title : "Film";
         int dup = 0;
         for (uint32_t k = 0u; k < *cat_cnt; ++k) {
-            if (film_streq_ci(cat[k].path, full_path) && film_streq_ci(cat[k].title, rt)) {
+            if (cat[k].style_id == rec.style_id && film_streq_ci(cat[k].path, full_path) &&
+                film_streq_ci(cat[k].title, rt)) {
                 dup = 1;
                 break;
             }
