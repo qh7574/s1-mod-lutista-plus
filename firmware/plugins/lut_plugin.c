@@ -1597,7 +1597,7 @@ static void on_exif_en_chg(int32_t v) {
 static void on_prec_chg(int32_t v) {
     s_bake_prec = v ? 1 : 0;
     lut_apply_all(0);
-    lut_save_kv(1);
+    lut_save_kv(0); /* Same deferred commit as the other menu adjustments. */
     if (s_api && s_api->ui_show_toast) {
         if (!s_bake_prec) {
             s_api->ui_show_toast(
