@@ -152,6 +152,16 @@ static uint32_t         s_last_tick = 0u;
  * slot loader; a frame acquires a single snapshot before calling the skin. */
 static S1UiSkinOps s_skin_ops;
 static int32_t s_skin_owner = -1;
+/* Registration and the active layout have different lifetimes.
+ * Latch the renderer and its input handlers together on the next open. */
+static int32_t s_layout_cine;
+static uint8_t s_cine_session;
+static uint8_t s_stock_registered;
+
+static uint16_t core_item_count(void) {
+    return __atomic_load_n(&s_stock_registered, __ATOMIC_ACQUIRE) ? 6u : 5u;
+}
+
 static uint32_t s_skin_image_size;
 /* Consume only the repeat/release following a SET close. */
 static uint16_t s_set_tail;
@@ -165,6 +175,12 @@ void ui_skin_set_image_size(uint32_t bytes) { s_skin_image_size = bytes; }
 
 const S1UiSkinOps *ui_active_skin(void) {
     return __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE) >= 0 ? &s_skin_ops : 0;
+}
+
+/* A registered plugin remains discoverable when the built-in layout
+ * handles menu rendering, keys and touch for this session. */
+const S1UiSkinOps *ui_layout_skin(void) {
+    return __atomic_load_n(&s_cine_session, __ATOMIC_ACQUIRE) ? 0 : ui_active_skin();
 }
 
 #ifndef S1_HOST_TEST
@@ -200,6 +216,14 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
         !skin_code((uintptr_t)ops->menu_touch_hit) || !skin_code((uintptr_t)ops->quick_bar_touch_hit))
         return -2;
 #endif
+    int stock = owner_slot == 6 && len == sizeof("UI_STOCK") - 1u;
+    for (unsigned i = 0; stock && i < len; ++i)
+        if (ops->skin_name[i] != "UI_STOCK"[i]) stock = 0;
+    int32_t flags = 0;
+    if (stock && s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_ui_look", &flags);
+    s_layout_cine = (flags >= 0 && flags <= 31) ? (flags & 1) : 0;
+    __atomic_store_n(&s_stock_registered, (uint8_t)stock, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_cine_session, (uint8_t)s_layout_cine, __ATOMIC_RELEASE);
     s_skin_ops = *ops;
     __atomic_store_n(&s_skin_owner, owner_slot, __ATOMIC_RELEASE);
     return 0;
@@ -208,6 +232,9 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
 void ui_unregister_skin(int32_t owner_slot) {
     if (owner_slot < 0 || owner_slot != __atomic_load_n(&s_skin_owner, __ATOMIC_ACQUIRE)) return;
     __atomic_store_n(&s_skin_owner, -1, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_stock_registered, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&s_cine_session, 0u, __ATOMIC_RELEASE);
+    s_layout_cine = 0;
     ui_reset_touch_state();
     s_ui.dirty = 1;
 }
@@ -217,7 +244,9 @@ void ui_skin_shutdown(void) {
 }
 
 static void skin_mode_changed(void) {
-    const S1UiSkinOps *ops = ui_active_skin();
+    if (s_ui.mode != S1_UI_MODE_CLOSED)
+        __atomic_store_n(&s_cine_session, (uint8_t)!!s_layout_cine, __ATOMIC_RELEASE);
+    const S1UiSkinOps *ops = ui_layout_skin();
     if (ops && ops->mode_changed) ops->mode_changed(s_ui.mode);
 }
 
@@ -228,7 +257,23 @@ static void fmt_core_tick(char *buf, uint32_t cap);
 static int  act_core_save(void *ctx);
 static void on_global_float_chg(int32_t v);
 
-static const S1UiItem S_CORE_ITEMS[5] = {
+static const char *const ui_layout_choices[] = {
+    "原厂风格|Stock style", "默认布局|Cine Rail"
+};
+
+static void layout_changed(int32_t value) {
+    int32_t flags = 0;
+    if (s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_ui_look", &flags);
+    if (flags < 0 || flags > 31) flags = 0;
+    s_layout_cine = !!value;
+    /* Preserve any other layout preferences stored by a newer version. */
+    if (s_core_kv < 0 || s1_kv_set_i32(s_core_kv, "_ui_look", (flags & ~1) | s_layout_cine) != S1_KV_OK)
+        s1_ui_show_toast("仅本次有效|Session only", S1_UI_TOAST_WARN);
+    else
+        s1_ui_show_toast("重开菜单生效|Reopen menu to apply", S1_UI_TOAST_INFO);
+}
+
+static const S1UiItem S_CORE_ITEMS[6] = {
     {
         .type = S1_UI_TOGGLE,
         .flags = S1_UI_FLAG_PERSIST,
@@ -263,6 +308,10 @@ static const S1UiItem S_CORE_ITEMS[5] = {
         .persist_id = 0u,
         .label = "uiTSK 实时心跳|uiTSK Heartbeat",
         .u.info = { 500u, fmt_core_tick }
+    },
+    {
+        .type = S1_UI_ENUM, .label = "界面布局|Menu layout",
+        .u.enm = { &s_layout_cine, ui_layout_choices, 2, layout_changed }
     }
 };
 
@@ -884,7 +933,7 @@ static uint16_t menu_items(uint8_t depth, const S1UiItem **out_ptrs, uint16_t ma
     /* Built-in CORE tab is always last (index == s_ui.plugin_count) */
     if (s_ui.active_tab >= s_ui.plugin_count) {
         uint16_t n = 0u;
-        for (uint16_t i = 0u; i < 5u && n < max_ptrs; ++i)
+        for (uint16_t i = 0u; i < core_item_count() && n < max_ptrs; ++i)
             out_ptrs[n++] = &S_CORE_ITEMS[i];
         return n;
     }
@@ -1119,7 +1168,7 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     if (k != S1_KEY_ID_CENTER && k != S1_KEY_ID_JOY_CENTER)
         s_confirm_item = 0;
 
-    const S1UiSkinOps *skin = ui_active_skin();
+    const S1UiSkinOps *skin = ui_layout_skin();
     if (skin && skin->menu_key_override) {
         int center = k == S1_KEY_ID_CENTER || k == S1_KEY_ID_JOY_CENTER;
         if (center && ev->ev_type != S1_KEY_EV_PRESS) return S1_KEY_CONSUME_ALL;
@@ -1367,7 +1416,7 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
         return 0;
     }
 
-    const S1UiSkinOps *skin = ui_active_skin();
+    const S1UiSkinOps *skin = ui_layout_skin();
     if (skin) {
         S1UiSkinTouch hit = s_ui.mode == S1_UI_MODE_MENU ? skin->menu_touch_hit : skin->quick_bar_touch_hit;
         if (hit) {
@@ -2696,11 +2745,12 @@ int s1_ui_remote_text_submit(int ok, const char *text) {
 }
 
 static const S1UiPluginDesc *skin_module(uint8_t tab, int merged_only) {
-    static const S1UiPluginDesc core = {
-        .tab_title = "CORE", .main_items = S_CORE_ITEMS,
-        .main_count = sizeof(S_CORE_ITEMS) / sizeof(S_CORE_ITEMS[0])
+    static const S1UiPluginDesc core[] = {
+        { .tab_title = "CORE", .main_items = S_CORE_ITEMS, .main_count = 5u },
+        { .tab_title = "CORE", .main_items = S_CORE_ITEMS, .main_count = 6u },
     };
-    if (tab >= s_ui.plugin_count) return !merged_only && tab == s_ui.plugin_count ? &core : 0;
+    if (tab >= s_ui.plugin_count)
+        return !merged_only && tab == s_ui.plugin_count ? &core[core_item_count() - 5u] : 0;
     const S1UiPluginRec *r = &s_plugins[tab];
     if (merged_only && (!r->float_en || r->float_hotkey != s_active_float_hk)) return 0;
     return r->desc;

@@ -1598,7 +1598,7 @@ static void ui_render_overlay(uint32_t dpy, uint32_t surf) {
     if (has_prog) {
         render_progress_modal(surf_h, vp_w, vp_h);
     } else {
-        const S1UiSkinOps *skin = ui_active_skin();
+        const S1UiSkinOps *skin = ui_layout_skin();
         if (st->mode == S1_UI_MODE_MENU) {
             if (!skin || !skin->render_menu(&s_draw)) render_menu_panel(surf_h, vp_w, vp_h, st);
         } else {

@@ -84,7 +84,7 @@ static uint8_t source_group(uint8_t mod, unsigned i, unsigned count) {
     if (mod == UI_TOOLS && count == 6) return i < 2 ? CURTAIN : i < 4 ? FOCUS : GUIDES;
     if (mod == UI_TOOLS && count == 4) return i < 2 ? CURTAIN : FOCUS;
     if (mod == UI_BACKUP && count == 3) return EXPORT;
-    if (mod == UI_CORE) return i < 2 ? CONFIG : SYSTEM;
+    if (mod == UI_CORE) return i < 2 || i >= 5 ? CONFIG : SYSTEM;
     return GENERAL;
 }
 

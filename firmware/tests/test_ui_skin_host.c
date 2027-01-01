@@ -251,6 +251,35 @@ static void test_menu_position(const S1UiSkinSdk *api, int stock) {
     puts(stock ? "[PASS] test_menu_position_stock" : "[PASS] test_menu_position_builtin");
 }
 
+static void test_layout_switch(const S1UiSkinSdk *api) {
+    const S1UiSkinHost *ui = ui_skin_host();
+    s1_kv_host_set_io(0, 0);
+    s1_kv_init(0);
+    assert(!s1_key_init() && !s1_ui_init());
+    assert(ui->module(0, 0)->main_count == 5);
+    s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
+    assert(!plugin_init(&api->base));
+    assert(ui->module(0, 0)->main_count == 6 && ui_layout_skin());
+    const S1UiItem *layout = &ui->module(0, 0)->main_items[5];
+    assert(layout->type == S1_UI_ENUM && !*layout->u.enm.val);
+    s1_ui_open_menu();
+    ui->commit(layout, 1);
+    assert(*layout->u.enm.val == 1 && ui_layout_skin());
+    s1_ui_close();
+    s1_ui_open_menu();
+    assert(ui_active_skin() && !ui_layout_skin() && ui->module(0, 0)->main_count == 6);
+    assert(plugin_init(&api->base) < 0); /* Bypassed skin is still registered. */
+    ui->commit(layout, 0);
+    assert(!ui_layout_skin());
+    s1_ui_close();
+    s1_ui_open_menu();
+    assert(ui_layout_skin());
+    s1_ui_close();
+    ui_unregister_skin(6);
+    assert(!ui_layout_skin() && ui->module(0, 0)->main_count == 5);
+    puts("[PASS] test_layout_switch");
+}
+
 static void test_float_settings_entry(const S1UiSkinSdk *api, int stock) {
     const S1UiSkinHost *ui = ui_skin_host();
     s1_kv_host_set_io(0, 0);
@@ -463,6 +492,7 @@ int main(void) {
     api.ui_skin_host = ui_skin_host;
     test_menu_position(&api, 0);
     test_menu_position(&api, 1);
+    test_layout_switch(&api);
     test_float_settings_entry(&api, 0);
     test_float_settings_entry(&api, 1);
     test_float_position(&api, 0);

@@ -491,11 +491,11 @@ static void inventory(void) {
     assert(export_count == 1);
     tick += 100;
     key(0x400);
-    group(4, 0, CONFIG, "01", "10");
+    group(4, 0, CONFIG, "015", "100");
     group(4, 1, SYSTEM, "234", "000");
-    /* +1 new item: MI_EXIF (TOGGLE) */
-    static const int totals[] = {23, 12, 9, 11, 6, 13, 13};
-    assert(rows == 87 && pages == 6 && confirmations == 3 && persist == 25);
+    /* Include the optional layout selector in the CORE configuration group. */
+    static const int totals[] = {22, 14, 9, 11, 6, 13, 13};
+    assert(rows == 88 && pages == 6 && confirmations == 3 && persist == 25);
     assert(!memcmp(totals, types, sizeof(types)));
     key(0x40);
     frame("help");

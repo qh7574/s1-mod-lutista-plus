@@ -7,5 +7,6 @@ void ui_unregister_skin(int32_t owner_slot);
 void ui_skin_shutdown(void);
 void ui_skin_set_image_size(uint32_t bytes);
 const S1UiSkinOps *ui_active_skin(void);
+const S1UiSkinOps *ui_layout_skin(void);
 const S1UiSkinHost *ui_skin_host(void);
 #endif
