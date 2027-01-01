@@ -365,6 +365,15 @@
 #define S1_FW_MSHUT_EMERG_LEAF     0x002D8DD6u /* void(void): lockout-independent timer4/motor5/IRQ/PI/rail OFF */
 #define S1_FW_MSHUT_MG_HW          0x002D8E0Eu /* void(u32 ch, u32 en): lockout-independent MG HW (2,0=all OFF) */
 
+/* --- IBIS (BIS) 3-Axis Closed-Loop Sensor Positioning (03_program.bin 100% verified!) --- */
+#define S1_SITE_BIS_TICK_BL        0x002F04C4u /* %4==0: BL 0x002F303E inside periodic BIS task 0x002F0418 */
+#define S1_VA_BIS_STATE_BASE       0x0283F660u /* BIS runtime state struct */
+#define S1_VA_BIS_EXP_FLAGS_U16    0x0283F68Cu /* +0x2C: bit 0 == 1 while still exposure is active (0x002F1518) */
+#define S1_VA_BIS_DSP_CTX_BASE     0x026CE9D0u /* BIS DSP handle (+0x58 = ptr to live DSP target RAM) */
+#define S1_VA_BIS_DSP_RAM_PTR      0x026CEA28u /* *(u32*)0x026CEA28 -> dsp_ram (+0x30=mode, +0x4A/4C/4E=Hall targets) */
+#define S1_FW_BIS_SET_MODE         0x004C5B82u /* void(u32 mode): 1=Hall target hold, 3=Gyro stabilization */
+#define S1_FW_BIS_SET_POS_0P1UM    0x004C5B98u /* void(s32 x_0p1um, s32 y_0p1um, s32 roll_mdeg): closed-loop 3-axis target */
+
 /* --- Trap Focus: Drive Dial, Effective MF, MF/AF Box, Bulb, MF Assist & AVIO Live View (03_program.bin verified!) --- */
 #define S1_FW_INJECT_KEY_B0        0x00404470u /* void(u32 b0_mask, u32 action): native uiTSK key/shutter inject (0=PRESS, 1=REP, 2=REL) */
 #define S1_VA_LAST_HW_PKT_B0       0x028E8F74u /* Last HW key pkt[0] held bitmask (0x00403DF6: 0x100=HALF, 0x200=FULL) */
