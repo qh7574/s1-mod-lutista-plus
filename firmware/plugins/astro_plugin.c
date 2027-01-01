@@ -705,10 +705,12 @@ static void on_astro_mode_chg(int32_t v) {
 
     if (s_astro_api && s_astro_api->ui_show_toast) {
         const char *msg =
-            (v == ASTRO_MODE_AUTO_CAL) ? "双帧校准：请间隔10~20s拍2张短曝|Auto Cal: 2 shots (10-20s)" :
+            (v == ASTRO_MODE_AUTO_CAL) ? "双帧校准：间隔10~20s拍2张短曝\n请先关闭LUT光学处理|Auto Cal: 2 shots (10-20s)\nDisable LUT Optics" :
             (v == ASTRO_MODE_TRACK)    ? "赤道仪追踪已就绪，直接拍长曝即可|Tracker Armed" :
                                          "传感器赤道仪：已关闭|Astrotracer: Off";
-        s_astro_api->ui_show_toast(msg, (v == ASTRO_MODE_OFF) ? S1_UI_TOAST_INFO : S1_UI_TOAST_OK);
+        uint8_t kind = (v == ASTRO_MODE_AUTO_CAL) ? S1_UI_TOAST_WARN :
+                       (v == ASTRO_MODE_TRACK)    ? S1_UI_TOAST_OK : S1_UI_TOAST_INFO;
+        s_astro_api->ui_show_toast(msg, kind);
     }
 }
 

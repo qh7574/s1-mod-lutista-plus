@@ -247,9 +247,11 @@ static void test_dual_frame_starfield_cal_and_track(void) {
     s1_kv_set_loading_owner(0);
     assert(s_fp_ok == 1u && g_photo_active == 0);
 
-    /* Select Auto-Cal mode -> photo hook activates! */
+    /* Select Auto-Cal mode -> photo hook activates & toast reminds user to turn off LUT Optics! */
     on_astro_mode_chg(ASTRO_MODE_AUTO_CAL);
     assert(s_astro_mode == ASTRO_MODE_AUTO_CAL && s_cal_state == CAL_WAIT_SHOT1 && g_photo_active == 1);
+    assert(strstr(g_last_toast, "光学处理") != 0 && strstr(g_last_toast, "Disable LUT Optics") != 0);
+    assert(strlen(g_last_toast) < S1_UI_TOAST_MAX - 1u);
 
     /* Simulate Shot 1: 2s exposure [9000..11000 ms] -> exact midpoint = 10000 ms */
     g_now_ms = 9000u; g_bis_exp_flags = 1u; hook_bis_tick();
