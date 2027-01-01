@@ -2245,7 +2245,7 @@ static void restore_menu(void) {
 }
 
 void s1_ui_open_menu(void) {
-    if (s_ui.mode == S1_UI_MODE_MENU || (s_ui.mode != S1_UI_MODE_CLOSED && ui_active_skin())) return;
+    if (s_ui.mode == S1_UI_MODE_MENU || (s_ui.mode != S1_UI_MODE_CLOSED && ui_layout_skin())) return;
     s_ui.mode = S1_UI_MODE_MENU;
     s_ui.disp_peek = 0u;
     s_ui.nav_depth = 0u;
@@ -2460,14 +2460,12 @@ int s1_ui_set_lv_monitor_bar(const S1UiLvMonitorBar *bar) {
 
 int s1_ui_query_lv_monitor_bar(S1UiLvMonitorBar *out) {
     S1UiLvMonitorBar snap = s_lv_mon_bar;
+    if (!snap.visible || (!snap.ei_iso && !snap.fc_mode)) return 0;
     int lcd = s1_avio_lcd_status();
     if (lcd != S1_AVIO_LCD_IDLE) {
-        /* Never label stale pixels with a newly requested exposure. A
-         * failed disable also needs a warning after the monitor closes. */
+        /* Never label stale pixels with a newly requested EV/FC legend. */
         snap = (S1UiLvMonitorBar){ 1u, 0u, 0, 0u, 0u,
             (uint16_t)(lcd == S1_AVIO_LCD_STALLED ? S1_LV_QUEUE_ERROR : S1_LV_QUEUE_WAIT) };
-    } else if (!snap.visible || (!snap.ei_iso && !snap.fc_mode && !snap.reserved)) {
-        return 0;
     }
     if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
 #ifndef S1_HOST_TEST
