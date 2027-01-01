@@ -2298,6 +2298,7 @@ static void test_optics_and_film_packs(const char *tmp_root) {
         S1PhotoPass pc, pw;
         memset(&pc, 0, sizeof(pc));
         pc.w = RW; pc.h = RH; pc.bake_h = RH; pc.row_span = RW; pc.is_nv16 = 1u; pc.slice_count = 1u;
+        pc.photo_style_raw = 0x0Au; /* idx_g200 is a V-Log film stock */
         pc.y_stride = RW; pc.c_stride = RW;
         pc.slices[0].h = RH; pc.slices[0].ys = RW; pc.slices[0].cs = RW; pc.slices[0].phys_step = 1u;
         pw = pc;

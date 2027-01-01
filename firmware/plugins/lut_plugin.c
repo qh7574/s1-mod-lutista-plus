@@ -1421,27 +1421,54 @@ static void make_preset_opt_key(uint32_t idx, char out[8]) {
     out[4] = '\0';
 }
 
+typedef struct LutKvI32Entry {
+    const char *key;
+    int32_t    *var;
+    int16_t     min_v;
+    int16_t     max_v;
+    uint8_t     kind; /* 0=clamp-check, 1=bool, 2=clamp-in-place */
+} LutKvI32Entry;
+
+static const LutKvI32Entry k_lut_kv_i32[] = {
+    { "en",    &s_enabled,      0, 1,                     1u },
+    { "mode",  &s_work_mode,    0, LUT_WORK_FILM,         0u },
+    { "slink", &s_style_link,   0, 1,                     1u },
+    { "dith",  &s_dither,       0, 2,                     2u },
+    { "prec",  &s_bake_prec,    0, 1,                     1u },
+    { "exif",  &s_exif_en,      0, 1,                     1u },
+    { "f_s1",  &s_free_str1,    0, 100,                   0u },
+    { "f_s2",  &s_free_str2,    0, 100,                   0u },
+    { "f_st",  &s_free_style,   0, S1_STYLE_COUNT - 1,    0u },
+    { "fm_st", &s_film_str,     0, 100,                   0u },
+    { "op_fl", &s_opt_float_en, 0, 1,                     1u },
+};
+
+__attribute__((noinline))
+static void lut_kv_load_optics(const char *key, S1OpticsParams *op) {
+    uint32_t blen = 0u;
+    if (s_api->kv_get_blob(s_kv, key, op, (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
+        blen == (uint32_t)sizeof(S1OpticsParams)) {
+        s1_optics_clamp(op);
+    } else {
+        s1_optics_set_defaults(op);
+    }
+}
+
 static void lut_save_kv(int do_flush) {
     if (!s_api || s_kv == S1_KV_INVALID_HANDLE) return;
-    (void)s_api->kv_set_i32(s_kv, "en",    s_enabled ? 1 : 0);
-    (void)s_api->kv_set_i32(s_kv, "mode",  s_work_mode);
-    (void)s_api->kv_set_i32(s_kv, "slink", s_style_link ? 1 : 0);
-    (void)s_api->kv_set_i32(s_kv, "dith",  s_dither);
-    (void)s_api->kv_set_i32(s_kv, "prec",  s_bake_prec ? 1 : 0);
-    (void)s_api->kv_set_i32(s_kv, "exif",  s_exif_en ? 1 : 0);
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_lut_kv_i32) / sizeof(k_lut_kv_i32[0])); ++i) {
+        int32_t v = *k_lut_kv_i32[i].var;
+        if (k_lut_kv_i32[i].kind == 1u) v = v ? 1 : 0;
+        (void)s_api->kv_set_i32(s_kv, k_lut_kv_i32[i].key, v);
+    }
 
     (void)s_api->kv_set_str(s_kv, "f_l1",  s_free_l1_name);
-    (void)s_api->kv_set_i32(s_kv, "f_s1",  s_free_str1);
     (void)s_api->kv_set_str(s_kv, "f_l2",  s_free_l2_name);
-    (void)s_api->kv_set_i32(s_kv, "f_s2",  s_free_str2);
-    (void)s_api->kv_set_i32(s_kv, "f_st",  s_free_style);
     (void)s_api->kv_set_blob(s_kv, "f_op", &s_free_optics, (uint32_t)sizeof(S1OpticsParams));
 
     (void)s_api->kv_set_str(s_kv, "fm_nm", s_film_title);
     if (s_film_title[0]) (void)s_api->kv_set_i32(s_kv, "fm_src", s_film_style);
-    (void)s_api->kv_set_i32(s_kv, "fm_st", s_film_str);
     (void)s_api->kv_set_blob(s_kv, "fm_op", &s_film_optics, (uint32_t)sizeof(S1OpticsParams));
-    (void)s_api->kv_set_i32(s_kv, "op_fl", s_opt_float_en ? 1 : 0);
 
     (void)s_api->kv_set_i32(s_kv, "p_cnt", s_preset_cnt);
     (void)s_api->kv_set_i32(s_kv, "p_idx", s_preset_idx);
@@ -1473,47 +1500,32 @@ static void lut_load_kv(void) {
 
     if (!s_api || s_kv == S1_KV_INVALID_HANDLE) return;
     int32_t v = 0;
-    if (s_api->kv_get_i32(s_kv, "en", &v) == S1_KV_OK)    s_enabled    = v ? 1 : 0;
-    if (s_api->kv_get_i32(s_kv, "mode", &v) == S1_KV_OK) {
-        s_work_mode = (v == LUT_WORK_PRESET) ? LUT_WORK_PRESET
-                    : (v == LUT_WORK_FILM)   ? LUT_WORK_FILM
-                                             : LUT_WORK_FREE;
+    for (uint32_t i = 0u; i < (uint32_t)(sizeof(k_lut_kv_i32) / sizeof(k_lut_kv_i32[0])); ++i) {
+        if (s_api->kv_get_i32(s_kv, k_lut_kv_i32[i].key, &v) != S1_KV_OK) continue;
+        if (k_lut_kv_i32[i].kind == 1u) {
+            *k_lut_kv_i32[i].var = v ? 1 : 0;
+        } else if (k_lut_kv_i32[i].kind == 2u) {
+            if (v < k_lut_kv_i32[i].min_v) v = k_lut_kv_i32[i].min_v;
+            if (v > k_lut_kv_i32[i].max_v) v = k_lut_kv_i32[i].max_v;
+            *k_lut_kv_i32[i].var = v;
+        } else if (v >= k_lut_kv_i32[i].min_v && v <= k_lut_kv_i32[i].max_v) {
+            *k_lut_kv_i32[i].var = v;
+        } else if (k_lut_kv_i32[i].var == &s_work_mode) {
+            s_work_mode = LUT_WORK_FREE;
+        }
     }
-    if (s_api->kv_get_i32(s_kv, "slink", &v) == S1_KV_OK) s_style_link = v ? 1 : 0;
-    if (s_api->kv_get_i32(s_kv, "dith", &v) == S1_KV_OK)  s_dither     = (v < 0) ? 0 : (v > 2 ? 2 : v);
-    if (s_api->kv_get_i32(s_kv, "prec", &v) == S1_KV_OK)  s_bake_prec  = v ? 1 : 0;
-    if (s_api->kv_get_i32(s_kv, "exif", &v) == S1_KV_OK)  s_exif_en    = v ? 1 : 0;
 
     if (s_api->kv_get_str(s_kv, "f_l1", s_free_l1_name, sizeof(s_free_l1_name), 0) != S1_KV_OK)
         s_free_l1_name[0] = '\0';
-    if (s_api->kv_get_i32(s_kv, "f_s1", &v) == S1_KV_OK && v >= 0 && v <= 100) s_free_str1 = v;
     if (s_api->kv_get_str(s_kv, "f_l2", s_free_l2_name, sizeof(s_free_l2_name), 0) != S1_KV_OK)
         s_free_l2_name[0] = '\0';
-    if (s_api->kv_get_i32(s_kv, "f_s2", &v) == S1_KV_OK && v >= 0 && v <= 100) s_free_str2 = v;
-    if (s_api->kv_get_i32(s_kv, "f_st", &v) == S1_KV_OK && v >= 0 && v < (int32_t)S1_STYLE_COUNT)
-        s_free_style = v;
-
-    uint32_t blen = 0u;
-    if (s_api->kv_get_blob(s_kv, "f_op", &s_free_optics, (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
-        blen == (uint32_t)sizeof(S1OpticsParams)) {
-        s1_optics_clamp(&s_free_optics);
-    } else {
-        s1_optics_set_defaults(&s_free_optics);
-    }
+    lut_kv_load_optics("f_op", &s_free_optics);
 
     if (s_api->kv_get_str(s_kv, "fm_nm", s_film_title, sizeof(s_film_title), 0) != S1_KV_OK)
         s_film_title[0] = '\0';
     if (s_film_title[0] && s_api->kv_get_i32(s_kv, "fm_src", &v) == S1_KV_OK && v >= 0 && v < S1_STYLE_COUNT)
         s_film_style = v;
-    if (s_api->kv_get_i32(s_kv, "fm_st", &v) == S1_KV_OK && v >= 0 && v <= 100) s_film_str = v;
-    blen = 0u;
-    if (s_api->kv_get_blob(s_kv, "fm_op", &s_film_optics, (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
-        blen == (uint32_t)sizeof(S1OpticsParams)) {
-        s1_optics_clamp(&s_film_optics);
-    } else {
-        s1_optics_set_defaults(&s_film_optics);
-    }
-    if (s_api->kv_get_i32(s_kv, "op_fl", &v) == S1_KV_OK) s_opt_float_en = v ? 1 : 0;
+    lut_kv_load_optics("fm_op", &s_film_optics);
 
     /* Presets default to 0 (EMPTY!) when no KV entries exist */
     s_preset_cnt = 0;
@@ -1525,7 +1537,7 @@ static void lut_load_kv(void) {
             make_preset_key((uint32_t)i, k);
             make_preset_opt_key((uint32_t)i, ko);
             S1LutPreset tmp;
-            blen = 0u;
+            uint32_t blen = 0u;
             if (s_api->kv_get_blob(s_kv, k, &tmp, (uint32_t)sizeof(tmp), &blen) == S1_KV_OK &&
                 blen == (uint32_t)sizeof(tmp) && tmp.magic == LUT_PRESET_MAGIC) {
                 tmp.name[sizeof(tmp.name) - 1u] = '\0';
@@ -1535,14 +1547,7 @@ static void lut_load_kv(void) {
                 if (tmp.str2 > 100u) tmp.str2 = 100u;
                 if (tmp.style >= S1_STYLE_COUNT) tmp.style = S1_STYLE_UNSET;
                 s_presets[valid] = tmp;
-                blen = 0u;
-                if (s_api->kv_get_blob(s_kv, ko, &s_preset_optics[valid],
-                                       (uint32_t)sizeof(S1OpticsParams), &blen) == S1_KV_OK &&
-                    blen == (uint32_t)sizeof(S1OpticsParams)) {
-                    s1_optics_clamp(&s_preset_optics[valid]);
-                } else {
-                    s1_optics_set_defaults(&s_preset_optics[valid]);
-                }
+                lut_kv_load_optics(ko, &s_preset_optics[valid]);
                 valid++;
             }
         }
@@ -1778,6 +1783,12 @@ static void on_film_str_chg(int32_t v) {
 }
 
 /* Optics Subpage & Quick Float Callbacks (instant 0-SD-I/O!) */
+__attribute__((noinline))
+static void lut_opt_commit(void) {
+    lut_apply_optics_only();
+    lut_save_kv(0);
+}
+
 static void on_opt_glow_mode_chg(int32_t v) {
     if (v < 0 || v >= OPT_GLOW_COUNT) v = 0;
     S1OpticsParams *op = get_active_optics_mut();
@@ -1785,37 +1796,32 @@ static void on_opt_glow_mode_chg(int32_t v) {
     op->glow_mode = (uint8_t)v;
     if (prev == OPT_GLOW_OFF && v != OPT_GLOW_OFF && op->glow_str == 0u)
         op->glow_str = 35u;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_glow_str_chg(int32_t v) {
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     get_active_optics_mut()->glow_str = (uint8_t)v;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_glow_rad_chg(int32_t v) {
     if (v < 0 || v >= OPT_RAD_COUNT) v = OPT_RAD_MED;
     get_active_optics_mut()->glow_rad = (uint8_t)v;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_glow_thr_chg(int32_t v) {
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     get_active_optics_mut()->glow_thr = (uint8_t)v;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_glow_tint_chg(int32_t v) {
     get_active_optics_mut()->glow_no_tint = v ? 0u : 1u;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_grain_mode_chg(int32_t v) {
@@ -1825,29 +1831,25 @@ static void on_opt_grain_mode_chg(int32_t v) {
     op->grain_mode = (uint8_t)v;
     if (prev == OPT_GRAIN_OFF && v != OPT_GRAIN_OFF && op->grain_str == 0u)
         op->grain_str = 30u;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_grain_str_chg(int32_t v) {
     if (v < 0) v = 0;
     if (v > 100) v = 100;
     get_active_optics_mut()->grain_str = (uint8_t)v;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_grain_prof_chg(int32_t v) {
     if (v < 0 || v >= OPT_GPROF_COUNT) v = OPT_GPROF_NEG;
     get_active_optics_mut()->grain_profile = (uint8_t)v;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_grain_chroma_chg(int32_t v) {
     get_active_optics_mut()->grain_chroma = v ? 1u : 0u;
-    lut_apply_optics_only();
-    lut_save_kv(0);
+    lut_opt_commit();
 }
 
 static void on_opt_float_en_chg(int32_t v) {
