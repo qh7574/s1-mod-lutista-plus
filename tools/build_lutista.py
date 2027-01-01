@@ -606,7 +606,7 @@ def main() -> None:
         b"REMOTE.S1P\r\n"
         b"ASTRO.S1P\r\n"
         b"BACKUP.S1P\r\n"
-        b"#UI_STOCK.S1P\r\n"  # Uncomment to select the optional skin.
+        b"UI_STOCK.S1P\r\n"  # Loaded by default; CORE -> Menu layout defaults to Cine Rail (cyan UI).
     )
 
     # Generate sample LUTs under out/sd_card/LUT/ for immediate QEMU & first-boot testing

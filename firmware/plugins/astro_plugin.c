@@ -39,7 +39,11 @@ static const int32_t k_travel_0p1um[ASTRO_TRAVEL_COUNT] = { 5000, 8000, 10000, 1
 #define ASTRO_MAX_ROLL_MDEG  1500 /* Hard safety clamp for tracking: +/-1.500 deg (within 1.71 deg HW limit) */
 #define ASTRO_KV_MAGIC       0x31545341u /* "AST1" */
 #define ASTRO_OVERWRITE_MS   8000u
-#define ASTRO_GLIDE_MS       400u /* Smooth silent glide to/from symmetric pre-shift (-R) and center */
+/* Velocity-limited Cubic Smoothstep (S-curve) glide to eliminate IBIS mechanical vibration */
+#define ASTRO_GLIDE_MIN_MS          500u  /* Minimum smooth glide duration (ms) */
+#define ASTRO_GLIDE_MAX_MS          3200u /* Cap full -R <-> +R return at 3.2 s */
+#define ASTRO_GLIDE_SPEED_0P1UM_S   5000u /* Gentle 500 um/s avg (750 um/s peak on S-curve) */
+#define ASTRO_GLIDE_ROLL_MDEG_S     1000u /* Gentle 1.0 deg/s avg roll rate */
 
 typedef struct {
     uint32_t      magic;
@@ -107,6 +111,7 @@ static volatile uint8_t  s_bis_owned        = 0u; /* 1 while ASTRO holds IBIS in
 static volatile uint8_t  s_glide_active     = 0u;
 static volatile uint8_t  s_glide_release    = 0u; /* 1 = restore stock IBIS mode once glide hits (0,0,0) */
 static volatile uint32_t s_glide_t0_ms      = 0u;
+static volatile uint32_t s_glide_dur_ms     = ASTRO_GLIDE_MIN_MS;
 static volatile int32_t  s_glide_x0         = 0;
 static volatile int32_t  s_glide_y0         = 0;
 static volatile int32_t  s_glide_r0         = 0;
@@ -351,6 +356,18 @@ static void astro_release_to_center_immediate(void) {
 }
 
 static void astro_start_glide(uint32_t now_ms, int32_t x1, int32_t y1, int32_t r1, uint8_t release_on_done) {
+    int64_t dx = (int64_t)x1 - (int64_t)s_cur_tx;
+    int64_t dy = (int64_t)y1 - (int64_t)s_cur_ty;
+    int64_t dr = (int64_t)r1 - (int64_t)s_cur_tr;
+    if (dr < 0) dr = -dr;
+
+    uint32_t dist_xy = astro_isqrt64((uint64_t)(dx * dx + dy * dy));
+    uint32_t dur_xy  = (uint32_t)astro_udiv64((uint64_t)dist_xy * 1000ULL, ASTRO_GLIDE_SPEED_0P1UM_S);
+    uint32_t dur_r   = (uint32_t)astro_udiv64((uint64_t)dr * 1000ULL, ASTRO_GLIDE_ROLL_MDEG_S);
+    uint32_t dur     = (dur_xy > dur_r) ? dur_xy : dur_r;
+    if (dur < ASTRO_GLIDE_MIN_MS) dur = ASTRO_GLIDE_MIN_MS;
+    if (dur > ASTRO_GLIDE_MAX_MS) dur = ASTRO_GLIDE_MAX_MS;
+
     s_glide_x0      = s_cur_tx;
     s_glide_y0      = s_cur_ty;
     s_glide_r0      = s_cur_tr;
@@ -358,6 +375,7 @@ static void astro_start_glide(uint32_t now_ms, int32_t x1, int32_t y1, int32_t r
     s_glide_y1      = y1;
     s_glide_r1      = r1;
     s_glide_t0_ms   = now_ms;
+    s_glide_dur_ms  = dur;
     s_glide_release = release_on_done;
     s_glide_active  = 1u;
 }
@@ -476,8 +494,10 @@ static void hook_bis_tick(void) {
         }
 
         if (s_glide_active) {
-            uint32_t dt = (uint32_t)(now_ms - s_glide_t0_ms);
-            if (dt >= ASTRO_GLIDE_MS) {
+            uint32_t dt  = (uint32_t)(now_ms - s_glide_t0_ms);
+            uint32_t dur = s_glide_dur_ms;
+            if (dur < ASTRO_GLIDE_MIN_MS) dur = ASTRO_GLIDE_MIN_MS;
+            if (dt >= dur) {
                 int32_t fx = s_glide_x1, fy = s_glide_y1, fr = s_glide_r1;
                 uint8_t rel = s_glide_release;
                 s_glide_active  = 0u;
@@ -491,9 +511,14 @@ static void hook_bis_tick(void) {
                     astro_call_set_mode(1u);
                 }
             } else {
-                int32_t gx = s_glide_x0 + (int32_t)astro_sdiv64((int64_t)(s_glide_x1 - s_glide_x0) * (int64_t)dt, (int64_t)ASTRO_GLIDE_MS);
-                int32_t gy = s_glide_y0 + (int32_t)astro_sdiv64((int64_t)(s_glide_y1 - s_glide_y0) * (int64_t)dt, (int64_t)ASTRO_GLIDE_MS);
-                int32_t gr = s_glide_r0 + (int32_t)astro_sdiv64((int64_t)(s_glide_r1 - s_glide_r0) * (int64_t)dt, (int64_t)ASTRO_GLIDE_MS);
+                /* Cubic Hermite Smoothstep S-curve: s(u) = 3u^2 - 2u^3 (Q10 fixed-point, Zero-FPU).
+                 * Zero velocity & zero jerk at both start and end -> silent, vibration-free IBIS glide! */
+                uint32_t u = (uint32_t)astro_udiv64((uint64_t)dt * 1024ULL, (uint64_t)dur);
+                if (u > 1024u) u = 1024u;
+                uint64_t s_q10 = ((uint64_t)u * (uint64_t)u * (uint64_t)(3072u - 2u * u) + 524288ULL) >> 20;
+                int32_t gx = s_glide_x0 + (int32_t)astro_sdiv64((int64_t)(s_glide_x1 - s_glide_x0) * (int64_t)s_q10, 1024LL);
+                int32_t gy = s_glide_y0 + (int32_t)astro_sdiv64((int64_t)(s_glide_y1 - s_glide_y0) * (int64_t)s_q10, 1024LL);
+                int32_t gr = s_glide_r0 + (int32_t)astro_sdiv64((int64_t)(s_glide_r1 - s_glide_r0) * (int64_t)s_q10, 1024LL);
                 s_cur_tx = gx; s_cur_ty = gy; s_cur_tr = gr;
                 astro_call_set_pos(gx, gy, gr);
                 if (astro_rd_u32(dsp_ram + 0x30u) != 1u)

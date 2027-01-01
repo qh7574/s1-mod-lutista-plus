@@ -220,9 +220,11 @@ int ui_register_skin(int32_t owner_slot, const S1UiSkinOps *ops) {
     int stock = owner_slot == 6 && len == sizeof("UI_STOCK") - 1u;
     for (unsigned i = 0; stock && i < len; ++i)
         if (ops->skin_name[i] != "UI_STOCK"[i]) stock = 0;
-    int32_t flags = 0;
+    /* UI_STOCK is loaded by default, but keep Cine Rail (cyan UI) as the default layout
+     * until the user explicitly selects Stock style in CORE -> Menu layout. */
+    int32_t flags = stock ? 1 : 0;
     if (stock && s_core_kv >= 0) (void)s1_kv_get_i32(s_core_kv, "_ui_look", &flags);
-    s_layout_cine = (flags >= 0 && flags <= 31) ? (flags & 1) : 0;
+    s_layout_cine = (flags >= 0 && flags <= 31) ? (flags & 1) : (stock ? 1 : 0);
     __atomic_store_n(&s_stock_registered, (uint8_t)stock, __ATOMIC_RELEASE);
     __atomic_store_n(&s_cine_session, (uint8_t)s_layout_cine, __ATOMIC_RELEASE);
     s_skin_ops = *ops;
@@ -933,9 +935,13 @@ static uint16_t menu_items(uint8_t depth, const S1UiItem **out_ptrs, uint16_t ma
     }
     /* Built-in CORE tab is always last (index == s_ui.plugin_count) */
     if (s_ui.active_tab >= s_ui.plugin_count) {
+        static const uint8_t k_core_order[6] = { 0u, 1u, 5u, 2u, 3u, 4u };
+        uint16_t cnt = core_item_count();
         uint16_t n = 0u;
-        for (uint16_t i = 0u; i < core_item_count() && n < max_ptrs; ++i)
-            out_ptrs[n++] = &S_CORE_ITEMS[i];
+        for (uint16_t i = 0u; i < 6u && n < max_ptrs; ++i) {
+            uint8_t idx = k_core_order[i];
+            if (idx < cnt) out_ptrs[n++] = &S_CORE_ITEMS[idx];
+        }
         return n;
     }
     const S1UiPluginRec *r = &s_plugins[s_ui.active_tab];

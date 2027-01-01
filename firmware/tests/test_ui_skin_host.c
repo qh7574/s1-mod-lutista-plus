@@ -82,6 +82,14 @@ static void menu_row(uint8_t tab, uint8_t depth, const S1UiItem *selected) {
     assert(cursor < n && rows[cursor] == selected);
 }
 
+static void init_stock_skin_selected(const S1UiSkinSdk *api) {
+    S1KvHandle core_kv = s1_kv_open_internal(S1_KV_SYS_MOD_NAME, 1u);
+    assert(core_kv >= 0 && s1_kv_set_i32(core_kv, "_ui_look", 0) == S1_KV_OK);
+    s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
+    assert(!plugin_init(&api->base));
+    assert(ui_layout_skin());
+}
+
 static void test_menu_position(const S1UiSkinSdk *api, int stock) {
     static S1UiItem unlock_rows[8];
     static const S1UiPluginDesc unlock = {
@@ -113,8 +121,7 @@ static void test_menu_position(const S1UiSkinSdk *api, int stock) {
     s1_ui_set_loading_owner(4, "BACKUP.S1P");
     assert(s1_ui_register_plugin(&tools) == 4);
     if (stock) {
-        s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
-        assert(!plugin_init(&api->base));
+        init_stock_skin_selected(api);
     }
     s1_ui_open_menu();
     assert(ui_skin_host()->state->plugin_count + 1 == 6 && s1_ui_is_tab_focused());
@@ -259,21 +266,28 @@ static void test_layout_switch(const S1UiSkinSdk *api) {
     assert(ui->module(0, 0)->main_count == 5);
     s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
     assert(!plugin_init(&api->base));
-    assert(ui->module(0, 0)->main_count == 6 && ui_layout_skin());
+    /* Default layout is Cine Rail (cyan UI) even when UI_STOCK.S1P is loaded! */
+    assert(ui->module(0, 0)->main_count == 6 && ui_active_skin() && !ui_layout_skin());
     const S1UiItem *layout = &ui->module(0, 0)->main_items[5];
-    assert(layout->type == S1_UI_ENUM && !*layout->u.enm.val);
+    assert(layout->type == S1_UI_ENUM && *layout->u.enm.val == 1);
     s1_ui_open_menu();
+    {
+        /* In Cine Rail (default layout), Menu layout sits right below Flush KV Config Now (row 2). */
+        extern uint16_t s1_ui_get_active_items(const S1UiItem **out_ptrs, uint16_t max_ptrs);
+        const S1UiItem *items[8];
+        assert(s1_ui_get_active_items(items, 8) == 6 && items[2] == layout);
+    }
+    assert(plugin_init(&api->base) < 0); /* Bypassed skin is still registered. */
+    ui->commit(layout, 0);
+    assert(*layout->u.enm.val == 0 && !ui_layout_skin());
+    s1_ui_close();
+    s1_ui_open_menu();
+    assert(ui_active_skin() && ui_layout_skin() && ui->module(0, 0)->main_count == 6);
     ui->commit(layout, 1);
     assert(*layout->u.enm.val == 1 && ui_layout_skin());
     s1_ui_close();
     s1_ui_open_menu();
-    assert(ui_active_skin() && !ui_layout_skin() && ui->module(0, 0)->main_count == 6);
-    assert(plugin_init(&api->base) < 0); /* Bypassed skin is still registered. */
-    ui->commit(layout, 0);
-    assert(!ui_layout_skin());
-    s1_ui_close();
-    s1_ui_open_menu();
-    assert(ui_layout_skin());
+    assert(ui_active_skin() && !ui_layout_skin());
     s1_ui_close();
     ui_unregister_skin(6);
     assert(!ui_layout_skin() && ui->module(0, 0)->main_count == 5);
@@ -288,8 +302,7 @@ static void test_float_settings_entry(const S1UiSkinSdk *api, int stock) {
     s1_ui_set_loading_owner(0, "LUT.S1P");
     assert(!s1_ui_register_plugin(&desc));
     if (stock) {
-        s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
-        assert(!plugin_init(&api->base));
+        init_stock_skin_selected(api);
     }
     const S1UiItem *global = ui->module(1, 0)->main_items;
     assert(ui->state->global_float_en && *global->u.toggle.val);
@@ -363,8 +376,7 @@ static void test_float_position(const S1UiSkinSdk *api, int stock) {
     s1_ui_set_loading_owner(0, "LUT.S1P");
     assert(!s1_ui_register_plugin(&f_desc));
     if (stock) {
-        s1_ui_set_loading_owner(6, "UI_STOCK.S1P");
-        assert(!plugin_init(&api->base));
+        init_stock_skin_selected(api);
     }
 
     const S1UiItem *rows[UI_CAP];
@@ -471,7 +483,7 @@ int main(void) {
     press_set(150);
     assert(host->state->mode == S1_UI_MODE_FLOAT && host->row2());
     s1_ui_close();
-    assert(!plugin_init(&api.base));
+    init_stock_skin_selected(&api);
     open_bar(200);
     press_set(250);
     assert(host->state->mode == S1_UI_MODE_CLOSED && !host->state->open_menu_cnt);
