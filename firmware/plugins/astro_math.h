@@ -252,9 +252,17 @@ static uint16_t astro_extract_stars_luma(const uint8_t *y_base, uint32_t w, uint
             int32_t cx_q8 = (int32_t)(px << 8) + (int32_t)astro_sdiv64(sum_dx, sum_w);
             int32_t cy_q8 = (int32_t)(py << 8) + (int32_t)astro_sdiv64(sum_dy, sum_w);
 
-            /* Normalize to centered 6000x4000 full-frame sensor Q8 pixels */
-            int32_t u_q8 = (int32_t)astro_sdiv64((int64_t)cx_q8 * ASTRO_SENS_W, (int64_t)w) - ((ASTRO_SENS_W / 2) << 8);
-            int32_t v_q8 = (int32_t)astro_sdiv64((int64_t)cy_q8 * ASTRO_SENS_H, (int64_t)h) - ((ASTRO_SENS_H / 2) << 8);
+            /* Isotropic sensor-crop normalization to centered 5.94 um/px sensor Q8 coords:
+             *   - 3:2 or wider (16:9 / 65:24, w*2 >= h*3): full 6000px sensor width -> scale = 6000 / w
+             *   - narrower than 3:2 (4:3 / 1:1, w*2 < h*3): full 4000px sensor height -> scale = 4000 / h
+             * Keep numerator positive before centering so integer division truncates uniformly across
+             * all four quadrants (no sign-flip step at image centerlines; bit-exact with 3:2). */
+            int64_t sc_num = (w * 2u >= h * 3u) ? (int64_t)ASTRO_SENS_W : (int64_t)ASTRO_SENS_H;
+            int64_t sc_den = (w * 2u >= h * 3u) ? (int64_t)w            : (int64_t)h;
+            int32_t u_q8 = (int32_t)astro_sdiv64((int64_t)cx_q8 * sc_num, sc_den)
+                         - (int32_t)astro_sdiv64((int64_t)(w << 7) * sc_num, sc_den);
+            int32_t v_q8 = (int32_t)astro_sdiv64((int64_t)cy_q8 * sc_num, sc_den)
+                         - (int32_t)astro_sdiv64((int64_t)(h << 7) * sc_num, sc_den);
             uint32_t flux = (uint32_t)sum_w;
 
             /* Merge/dedup with existing stars within r_sep_q8 */
@@ -506,7 +514,6 @@ static int astro_solve_rigid_motion(const AstroStar *s1, uint16_t n1,
     /* Reject nonsensical hyper-speeds (> 80 um/s, >1000mm telephoto equivalent) */
     if (spd_0p01um_s > 8000u) return 0;
 
-    out->valid               = 1;
     out->inliers             = n_in;
     out->roll_valid          = roll_ok;
     out->vx_0p1um_per_1000s  = (int32_t)vx_rate;
@@ -514,6 +521,7 @@ static int astro_solve_rigid_motion(const AstroStar *s1, uint16_t n1,
     out->vr_mdeg_per_1000s   = (int32_t)vr_rate;
     out->speed_0p01um_s      = spd_0p01um_s;
     out->dt_ms               = dt_ms;
+    out->valid               = 1; /* Publish last for cross-core SMP visibility */
     return 1;
 }
 

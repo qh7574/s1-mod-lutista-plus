@@ -518,9 +518,57 @@ static void test_gradient_horizon_and_polaris_rot(void) {
            (unsigned)sol.inliers, sol.vr_mdeg_per_1000s, exp_vr);
 }
 
+static void test_non_3x2_aspect_crop_isotropy(void) {
+    /* Verify isotropic sensor-crop normalization on 16:9 (1920x1080) & 1:1 (1440x1440):
+     * physical star drift (+8.0, +6.0) sensor px + +0.080 deg CW roll over 15s MUST yield
+     * identical (vx, vy, vr) without aspect-stretching distortion on the cropped axis! */
+    const double dt_s = 15.0;
+    const double gt_du = +8.0, gt_dv = +6.0, gt_dth_deg = +0.080;
+    const double gt_rad = gt_dth_deg * 3.141592653589793 / 180.0;
+    const double exp_vx = -(gt_du * 59.4) / dt_s * 1000.0;
+    const double exp_vy = +(gt_dv * 59.4) / dt_s * 1000.0;
+    const double exp_vr = +(gt_dth_deg * 1000.0) / dt_s * 1000.0;
+
+    static const uint32_t dims[2][2] = { { 1920u, 1080u }, { 1440u, 1440u } };
+    const double stars[6][2] = {
+        { -1200, -1000 }, { 1100, -950 }, { -1150, 900 },
+        {  1250,   850 }, {  150, -900 }, {  -200, 950 },
+    };
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t W = dims[ci][0], H = dims[ci][1];
+        double sens_per_img = (W * 2u >= H * 3u) ? (6000.0 / (double)W) : (4000.0 / (double)H);
+        uint8_t *f1 = (uint8_t *)malloc((size_t)W * H);
+        uint8_t *f2 = (uint8_t *)malloc((size_t)W * H);
+        assert(f1 && f2);
+        memset(f1, 14, (size_t)W * H);
+        memset(f2, 14, (size_t)W * H);
+        for (int i = 0; i < 6; ++i) {
+            double u1 = stars[i][0], v1 = stars[i][1];
+            double u2 = u1 * cos(gt_rad) - v1 * sin(gt_rad) + gt_du;
+            double v2 = u1 * sin(gt_rad) + v1 * cos(gt_rad) + gt_dv;
+            render_gaussian_star(f1, W, H, (double)W * 0.5 + u1 / sens_per_img, (double)H * 0.5 + v1 / sens_per_img, 140.0, 1.35);
+            render_gaussian_star(f2, W, H, (double)W * 0.5 + u2 / sens_per_img, (double)H * 0.5 + v2 / sens_per_img, 140.0, 1.35);
+        }
+        AstroStar st1[ASTRO_MAX_STARS], st2[ASTRO_MAX_STARS];
+        uint16_t n1 = astro_extract_stars_luma(f1, W, H, W, st1);
+        uint16_t n2 = astro_extract_stars_luma(f2, W, H, W, st2);
+        assert(n1 == 6u && n2 == 6u);
+        AstroSolution sol;
+        assert(astro_solve_rigid_motion(st1, n1, st2, n2, (uint32_t)(dt_s * 1000.0), &sol) == 1);
+        assert(sol.valid == 1 && sol.inliers == 6u && sol.roll_valid == 1u);
+        assert(fabs((double)sol.vx_0p1um_per_1000s - exp_vx) < fabs(exp_vx) * 0.03);
+        assert(fabs((double)sol.vy_0p1um_per_1000s - exp_vy) < fabs(exp_vy) * 0.03);
+        assert(fabs((double)sol.vr_mdeg_per_1000s - exp_vr) < fabs(exp_vr) * 0.05);
+        free(f1);
+        free(f2);
+    }
+    printf("[PASS] test_non_3x2_aspect_crop_isotropy (16:9 1920x1080 & 1:1 1440x1440 exact isotropic scale)\n");
+}
+
 int main(void) {
     test_dual_frame_starfield_cal_and_track();
     test_gradient_horizon_and_polaris_rot();
+    test_non_3x2_aspect_crop_isotropy();
     printf("[ALL ASTRO.S1P HOST TESTS PASSED]\n");
     return 0;
 }

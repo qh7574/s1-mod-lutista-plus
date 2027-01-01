@@ -635,6 +635,9 @@ static void astro_on_photo_pass(void *ctx, S1PhotoPass *pass) {
          * CRITICAL: NEVER call photo_set_active() or kv_flush() synchronously here because
          * we are inside s1_photo's CDU callback holding s_cdu_lock! Defer both to uiTSK! */
         s_cal_state  = CAL_READY;
+#ifndef S1_HOST_TEST
+        __asm__ volatile("dmb sy" ::: "memory");
+#endif
         s_astro_mode = ASTRO_MODE_TRACK;
         s_prev_mode  = ASTRO_MODE_TRACK;
 
@@ -926,6 +929,9 @@ static void astro_on_deinit(void *ctx, uint32_t reason) {
     s_glide_active      = 0u;
     s_glide_release     = 0u;
     s_cur_tx = 0; s_cur_ty = 0; s_cur_tr = 0;
+    s_pending_toast_reps = 0u;
+    s_pending_photo_sync = 0u;
+    s_pending_kv_save    = 0u;
     astro_sync_photo_active();
     if (s_photo_h != S1_PHOTO_INVALID_HANDLE && s_astro_api && s_astro_api->photo_unregister) {
         (void)s_astro_api->photo_unregister(s_photo_h);
