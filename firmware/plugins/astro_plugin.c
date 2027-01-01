@@ -67,6 +67,7 @@ typedef void (*astro_pos_fn)(int32_t x_0p1um, int32_t y_0p1um, int32_t roll_mdeg
 
 /* ========================= HAL Abstraction ========================= */
 #ifndef S1_HOST_TEST
+static inline uint8_t  astro_rd_u8(uint32_t va)  { return *(const volatile uint8_t  *)(uintptr_t)va; }
 static inline uint16_t astro_rd_u16(uint32_t va) { return *(const volatile uint16_t *)(uintptr_t)va; }
 static inline uint32_t astro_rd_u32(uint32_t va) { return *(const volatile uint32_t *)(uintptr_t)va; }
 static inline uint32_t astro_now_ms(void)        { return *(const volatile uint32_t *)(uintptr_t)S1_VA_RTOS_TICK_MS; }
@@ -77,6 +78,7 @@ static inline void astro_call_set_pos(int32_t x, int32_t y, int32_t r) {
     ((astro_pos_fn)(uintptr_t)(S1_FW_BIS_SET_POS_0P1UM | 1u))(x, y, r);
 }
 #else
+static uint8_t  astro_rd_u8(uint32_t va);
 static uint16_t astro_rd_u16(uint32_t va);
 static uint32_t astro_rd_u32(uint32_t va);
 static uint32_t astro_now_ms(void);
@@ -366,10 +368,23 @@ static void hook_bis_tick(void) {
 
     s_bis_ticks++;
 
-    uint32_t exp_active = (astro_rd_u16(S1_VA_BIS_EXP_FLAGS_U16) & 1u);
-    uint32_t now_ms     = astro_now_ms();
-    int32_t  mode       = s_astro_mode;
-    uint32_t dsp_ram    = astro_rd_u32(S1_VA_BIS_DSP_RAM_PTR);
+    uint32_t exp_active  = (astro_rd_u16(S1_VA_BIS_EXP_FLAGS_U16) & 1u);
+    uint32_t now_ms      = astro_now_ms();
+    int32_t  mode        = s_astro_mode;
+    uint32_t dsp_ram     = astro_rd_u32(S1_VA_BIS_DSP_RAM_PTR);
+    int      in_poweroff = (astro_rd_u32(S1_VA_POFF_REASON_U32) != 0u) ? 1 : 0;
+    int      in_playback = (astro_rd_u8(S1_RAM_LV_DISP_MODE) == 2u) ? 1 : 0;
+
+    /* Power-off guard: release IBIS cleanly inside the live VFP-owning BIS task thread BEFORE
+     * stock BIS power-down, mechanical shutter curtain close, and dram_sleep teardown! */
+    if (in_poweroff) {
+        if (s_bis_owned || s_tracking_this_exp || s_glide_active)
+            astro_release_to_center_immediate();
+        s_astro_mode = ASTRO_MODE_OFF;
+        s_prev_mode  = ASTRO_MODE_OFF;
+        s_in_exp     = 0u;
+        return;
+    }
 
     /* Exposure rising edge (0 -> 1) */
     if (exp_active && !s_in_exp) {
@@ -423,13 +438,14 @@ static void hook_bis_tick(void) {
             return;
         }
 
-        int want_preshift = (mode == ASTRO_MODE_TRACK && s_sol.valid) ? 1 : 0;
+        int want_preshift = (mode == ASTRO_MODE_TRACK && s_sol.valid && !in_playback) ? 1 : 0;
         if (want_preshift) {
             int32_t px = 0, py = 0, pr = 0;
             (void)astro_compute_preshift(&px, &py, &pr);
 
             if (!s_bis_owned) {
                 uint32_t cur_m = astro_rd_u32(dsp_ram + 0x30u);
+                if (cur_m == 0u) return; /* Never hijack parked / unpowered stock BIS */
                 s_saved_dsp_mode = (cur_m <= 3u) ? cur_m : 3u;
                 s_bis_owned      = 1u;
                 s_cur_tx = 0; s_cur_ty = 0; s_cur_tr = 0;
@@ -897,10 +913,20 @@ static void astro_reset_state(void) {
 
 static void astro_on_deinit(void *ctx, uint32_t reason) {
     (void)ctx; (void)reason;
-    s_astro_mode = ASTRO_MODE_OFF;
-    s_cal_state  = CAL_IDLE;
+    /* CRITICAL: Runs during power_off_dram_sleep (0x00384BC4) where the BIS DSP hardware bus
+     * (0x7B00xxxx) is ALREADY clock-gated/powered down and the calling thread does NOT own VFP!
+     * NEVER call 0x004C5B98 (VFP) or 0x004C5B82 (DSP MMIO) here — doing so crashes dram_sleep
+     * teardown before env->loaded=0 & hook_remove_all(), causing a hard hang on next warm wake!
+     * Live BIS centering/release is performed safely in hook_bis_tick() on Playback / Power-Off. */
+    s_astro_mode        = ASTRO_MODE_OFF;
+    s_prev_mode         = ASTRO_MODE_OFF;
+    s_cal_state         = CAL_IDLE;
+    s_bis_owned         = 0u;
+    s_tracking_this_exp = 0u;
+    s_glide_active      = 0u;
+    s_glide_release     = 0u;
+    s_cur_tx = 0; s_cur_ty = 0; s_cur_tr = 0;
     astro_sync_photo_active();
-    astro_release_to_center_immediate();
     if (s_photo_h != S1_PHOTO_INVALID_HANDLE && s_astro_api && s_astro_api->photo_unregister) {
         (void)s_astro_api->photo_unregister(s_photo_h);
         s_photo_h = S1_PHOTO_INVALID_HANDLE;

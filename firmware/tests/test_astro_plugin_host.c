@@ -23,10 +23,13 @@ extern void s1_ui_set_loading_owner(int32_t slot, const char *file_name);
 static uint32_t g_now_ms         = 1000u;
 static uint16_t g_bis_exp_flags  = 0u;
 static uint32_t g_bis_dsp_mode   = 3u;
+static uint8_t  g_lv_disp_mode   = 1u; /* 1=LiveView, 2=Playback */
+static uint32_t g_poff_reason    = 0u; /* 0=Running, 1=PowerSwitch OFF */
 static int32_t  g_bis_last_x     = 0;
 static int32_t  g_bis_last_y     = 0;
 static int32_t  g_bis_last_r     = 0;
 static uint32_t g_bis_pos_calls  = 0u;
+static uint32_t g_bis_mode_calls = 0u;
 static uint8_t  g_kv_a[S1_KV_WIRE_BUF_BYTES];
 static uint32_t g_kv_a_len       = 0u;
 static uint8_t  g_kv_b[S1_KV_WIRE_BUF_BYTES];
@@ -37,6 +40,10 @@ static s1_sched_cb_fn g_def_cb   = 0;
 static void    *g_def_ctx        = 0;
 static char     g_last_toast[128];
 
+static uint8_t astro_rd_u8(uint32_t va) {
+    if (va == S1_RAM_LV_DISP_MODE) return g_lv_disp_mode;
+    return 0u;
+}
 static uint16_t astro_rd_u16(uint32_t va) {
     if (va == S1_SITE_BIS_TICK_BL)          return 0xF000u;
     if (va == S1_SITE_BIS_TICK_BL + 2u)     return 0xF800u;
@@ -50,10 +57,11 @@ static uint16_t astro_rd_u16(uint32_t va) {
 static uint32_t astro_rd_u32(uint32_t va) {
     if (va == S1_VA_BIS_DSP_RAM_PTR)   return 0x20000000u;
     if (va == 0x20000030u)             return g_bis_dsp_mode;
+    if (va == S1_VA_POFF_REASON_U32)   return g_poff_reason;
     return 0u;
 }
 static uint32_t astro_now_ms(void) { return g_now_ms; }
-static void astro_call_set_mode(uint32_t m) { g_bis_dsp_mode = m; }
+static void astro_call_set_mode(uint32_t m) { g_bis_dsp_mode = m; g_bis_mode_calls++; }
 static void astro_call_set_pos(int32_t x, int32_t y, int32_t r) {
     g_bis_last_x = x; g_bis_last_y = y; g_bis_last_r = r; g_bis_pos_calls++;
 }
@@ -341,6 +349,33 @@ static void test_dual_frame_starfield_cal_and_track(void) {
     g_now_ms += 450u; hook_bis_tick();
     assert(s_glide_active == 0u && g_bis_last_x == pre_x && g_bis_last_y == pre_y && g_bis_last_r == pre_r);
 
+    /* Entering Playback (disp_mode==2) smoothly glides back to (0,0,0) & releases IBIS; exiting re-parks at -R! */
+    g_lv_disp_mode = 2u;
+    g_now_ms += 10u; hook_bis_tick();
+    assert(s_glide_active == 1u && s_glide_release == 1u);
+    g_now_ms += 450u; hook_bis_tick();
+    assert(s_bis_owned == 0u && g_bis_last_x == 0 && g_bis_last_y == 0 && g_bis_dsp_mode == 3u);
+    g_lv_disp_mode = 1u;
+    g_now_ms += 10u; hook_bis_tick();
+    g_now_ms += 450u; hook_bis_tick();
+    assert(s_bis_owned == 1u && g_bis_last_x == pre_x && g_bis_last_y == pre_y && g_bis_dsp_mode == 1u);
+
+    /* Power-Off (POFF_REASON!=0) immediately centers & releases IBIS inside live BIS task, then stops touching BIS! */
+    g_poff_reason = 1u;
+    g_now_ms += 10u; hook_bis_tick();
+    assert(s_bis_owned == 0u && s_astro_mode == ASTRO_MODE_OFF &&
+           g_bis_last_x == 0 && g_bis_last_y == 0 && g_bis_last_r == 0 && g_bis_dsp_mode == 3u);
+    uint32_t pos_before = g_bis_pos_calls, mode_before = g_bis_mode_calls;
+    g_now_ms += 20u; hook_bis_tick();
+    assert(g_bis_pos_calls == pos_before && g_bis_mode_calls == mode_before); /* Zero BIS writes after release! */
+    g_poff_reason = 0u;
+
+    /* Re-arm TRACK & verify OFF switch glides smoothly to center */
+    on_astro_mode_chg(ASTRO_MODE_TRACK);
+    g_now_ms += 10u; hook_bis_tick();
+    g_now_ms += 450u; hook_bis_tick();
+    assert(s_bis_owned == 1u && g_bis_last_x == pre_x);
+
     /* Switch mode to OFF -> smoothly glides over 400ms back to (0,0,0) and restores stock Mode 3! */
     on_astro_mode_chg(ASTRO_MODE_OFF);
     g_now_ms += 10u; hook_bis_tick();
@@ -361,11 +396,16 @@ static void test_dual_frame_starfield_cal_and_track(void) {
     on_astro_mode_chg(ASTRO_MODE_AUTO_CAL);
     assert(s_astro_mode == ASTRO_MODE_AUTO_CAL && s_cal_ow_armed == 0u && s_cal_state == CAL_WAIT_SHOT1);
 
-    /* Simulate cold reboot & verify persisted calibration reloads cleanly (mode defaults OFF)! */
+    /* CRITICAL REGRESSION GUARD: simulate dram_sleep deinit EVEN if s_bis_owned==1 ->
+     * MUST make ZERO VFP (set_pos) and ZERO DSP MMIO (set_mode) calls! */
+    s_bis_owned = 1u;
     int32_t saved_vx = s_sol.vx_0p1um_per_1000s;
     int32_t saved_vy = s_sol.vy_0p1um_per_1000s;
+    pos_before = g_bis_pos_calls;
+    mode_before = g_bis_mode_calls;
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
-    assert(s_astro_mode == ASTRO_MODE_OFF && s_photo_h == S1_PHOTO_INVALID_HANDLE);
+    assert(g_bis_pos_calls == pos_before && g_bis_mode_calls == mode_before);
+    assert(s_astro_mode == ASTRO_MODE_OFF && s_bis_owned == 0u && s_photo_h == S1_PHOTO_INVALID_HANDLE);
 
     s1_kv_init(0u);
     (void)s1_key_init();

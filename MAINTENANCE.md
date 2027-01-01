@@ -177,6 +177,7 @@ int plugin_init(const S1SdkApi *api) {
 | 陷阱对焦拍完回到取景后跟随框偶发消失，需按键/半按才恢复 | 原厂在拍后 `100~400ms` 完成 OSD 清绘，画面静止分数变化 `<3` 时未再调用 `ui_invalidate()` | 返回取景前 `1s` 内每 `120ms` 主动重绘 + 稳态 `400ms` 轻保活，彻底自愈 |
 | `ASTRO.S1P` 拍完第 2 张校准后切追踪/回放/关机写入卡死 | `astro_on_photo_pass()` 运行在 `s1_photo` 持有非重入 `s_cdu_lock` 的 CDU 回调中，同步调用 `photo_set_active()` / `kv_flush()` 触发自死锁 | 将 `photo_set_active()`、`kv_set_blob/flush()` 与提示 Toast 全部通过 `s1_sched_post_deferred` 延迟投递到 `uiTSK` 执行，并在宿主单测中加入 `g_in_cdu_lock == 0` 断言门禁 |
 | `ASTRO.S1P` 在城市光害梯度或带暗山体地景时漏检真星点 | 早期星点提取以全图 8×8 全局中位数 `bg_med` 与 `MAD` 计算外环剔除阈值 `thr_blob`，局部天空亮度高于全局阈值时会把真星点误判为大光斑 | 改用 25% 分位数 + 同行 L1 反差预筛，并对每颗星点计算自身 8 点外环中位数 `ring_med` 执行局部反差/坏点/大光斑剔除，配合极区 2 轮刚体匹配 |
+| `ASTRO.S1P` 追踪态下回放后拨动关机，再次开机死机须抠电池 | 对称预偏移使 `s_bis_owned` 在非曝光态保持为 `1`，`astro_on_deinit()` 在 `dram_sleep` (`0x00384BC4`) 中调用了含 VFP 指令的 `0x004C5B98` 并写入已断电的 `0x7B00xxxx` BIS DSP 寄存器导致卸载崩溃（且 `hook_bis_tick` 在回放/关机时未主动放手） | `astro_on_deinit()` 严禁触碰 VFP / DSP 硬件；`hook_bis_tick()` 在 `disp_mode == 2`（回放）自动静音滑回居中释放、在 `POFF_REASON != 0`（关机）于活 BIS 线程内第一时间归中释放并停止干预，宿主单测固化零调用回归门禁 |
 
 ---
 
