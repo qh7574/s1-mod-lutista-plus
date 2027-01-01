@@ -12,9 +12,9 @@
  *        - Row 2 (concrete choices/value): UP / DOWN / REAR_DIAL / MENU-SET
  *        - DISP: temporary peek hide/restore
  *        - BACK: close float + flush KV
- *        - HALF shutter: instant close + PASS shutter to stock (zero capture delay!)
+ *        - HALF/FULL shutter: close and pass to stock without a config write
  *   5. Auto KV persistence via s1_kv for S1_UI_FLAG_PERSIST items + float settings
- *      + CORE global float master switch (flushed synchronously on close, NEVER in render!).
+ *      + CORE global float master switch (no save in shutter callbacks or rendering).
  */
 #include <stdint.h>
 #include "s1_ui_abi.h"
@@ -155,6 +155,11 @@ static int32_t s_skin_owner = -1;
 static uint32_t s_skin_image_size;
 /* Consume only the repeat/release following a SET close. */
 static uint16_t s_set_tail;
+static uint8_t s_save_pending, s_save_queued, s_save_full_seen;
+static uint32_t s_save_epoch;
+static void ui_close(int from_shutter);
+static int ui_flush_all_kv(void);
+static int shutter_held(void);
 
 void ui_skin_set_image_size(uint32_t bytes) { s_skin_image_size = bytes; }
 
@@ -337,7 +342,7 @@ static void fmt_core_tick(char *buf, uint32_t cap) {
 
 static int act_core_save(void *ctx) {
     (void)ctx;
-    int rc = s1_kv_flush();
+    int rc = shutter_held() ? S1_KV_ERR_IO : ui_flush_all_kv();
     s1_ui_show_toast(rc == S1_KV_OK ? "全部配置已写入 S1_UD_A/B.BIN" : "KV 写入失败",
                      rc == S1_KV_OK ? S1_UI_TOAST_OK : S1_UI_TOAST_WARN);
     return rc;
@@ -655,11 +660,59 @@ static void ui_persist_plugin_items(S1UiPluginRec *rec, int save) {
     ui_persist_items_list(rec->kv, rec->desc->main_items, rec->desc->main_count, save, 0u);
 }
 
-static void ui_flush_all_kv(void) {
+static int ui_flush_all_kv(void) {
     if (s_core_kv >= 0) (void)s1_kv_set_i32(s_core_kv, "_g_flt", s_global_float_en ? 1 : 0);
     for (uint8_t i = 0u; i < s_ui.plugin_count; ++i)
         ui_persist_plugin_items(&s_plugins[i], 1);
-    (void)s1_kv_flush();
+    int rc = s1_kv_flush();
+    if (rc == S1_KV_OK) {
+        s_save_pending = 0u;
+        s_save_full_seen = 0u;
+    }
+    return rc;
+}
+
+static int shutter_held(void) {
+    return s1_key_is_phys_held(S1_KEY_ID_SHUTTER_HALF) ||
+           s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL);
+}
+
+static void queue_shutter_save(void);
+
+static int shutter_save_window(void) {
+    if (s1_key_get_screen_state() != S1_KEY_SCOPE_LIVEVIEW) return 0;
+#ifndef S1_HOST_TEST
+#define UI_WORD(va) (*(const volatile uint32_t *)(uintptr_t)(va))
+    if (UI_WORD(S1_FW_STORAGE_RPC_READY_VA) != 1u ||
+        UI_WORD(S1_VA_LOW_BATT_FLAG_U32) || UI_WORD(S1_VA_POFF_REASON_U32) ||
+        ((UI_WORD(S1_VA_SHUTTER_STATE_U32) | UI_WORD(S1_VA_LAST_HW_PKT_B0)) & 0x300u) ||
+        *(const volatile uint8_t *)(uintptr_t)S1_RAM_LV_DISP_MODE != 1u)
+        return 0;
+#undef UI_WORD
+#endif
+    return s1_photo_config_idle();
+}
+
+static void save_after_release(void *ctx) {
+    s_save_queued = 0u;
+    if (!s_save_pending || s_save_full_seen || s_prog.active ||
+        s_ui.mode != S1_UI_MODE_CLOSED || shutter_held()) return;
+    if ((uint32_t)(uintptr_t)ctx != s_save_epoch) {
+        queue_shutter_save();
+        return;
+    }
+    /* RPC ready is not an exposure, media-drain or flash-ready signal.
+     * No automatic write for a pending save touched by FULL; slow-sync,
+     * bulb and card activity cannot be inferred from elapsed time. */
+    if (shutter_save_window()) (void)ui_flush_all_kv();
+}
+
+static void queue_shutter_save(void) {
+    /* Existing UI scheduler, one outstanding job. No retry timer if busy,
+     * unknown, or queue full. The next release or normal save can re-evaluate. */
+    if (s_save_pending && !s_save_full_seen && !s_save_queued && !shutter_held())
+        s_save_queued = s1_sched_post_deferred(750u, save_after_release,
+                                             (void *)(uintptr_t)s_save_epoch) == 0;
 }
 
 static uint16_t ui_collect_merged_float(int32_t hk_idx, const S1UiItem **out_ptrs,
@@ -1026,7 +1079,18 @@ static void skin_text_key(uint16_t k, int row, int col) {
 
 static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
     (void)ctx;
+    uint16_t k = ev->key_id;
+    int shutter = k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL;
+    /* Observe FULL before the closed-mode early return, but only for a
+     * pending save or an overlay this press is about to close. */
+    if (k == S1_KEY_ID_SHUTTER_FULL && ev->ev_type == S1_KEY_EV_PRESS &&
+        (s_save_pending || (!s_prog.active && s_ui.mode != S1_UI_MODE_CLOSED)))
+        s_save_full_seen = 1u;
     if (ev->ev_type == S1_KEY_EV_RELEASE) {
+        if (shutter && s_save_pending && !shutter_held()) {
+            ++s_save_epoch;
+            queue_shutter_save();
+        }
         if (ev->key_id != s_set_tail) return S1_KEY_PASS;
         if (!s1_key_is_phys_held(ev->key_id)) s_set_tail = 0;
         return S1_KEY_CONSUME;
@@ -1045,10 +1109,10 @@ static int ui_on_key(const S1KeyEventInfo *ev, void *ctx) {
         return S1_KEY_CONSUME_ALL;
     if (s_ui.mode == S1_UI_MODE_CLOSED) return S1_KEY_PASS;
 
-    uint16_t k = ev->key_id;
-    /* HALF/FULL shutter: close IMMEDIATELY and PASS to stock (zero capture delay!) */
-    if (k == S1_KEY_ID_SHUTTER_HALF || k == S1_KEY_ID_SHUTTER_FULL) {
-        s1_ui_close();
+    /* A co-key must not run a save/action first or clear the shutter bits. */
+    if (!shutter && (ev->raw_b0_trig & 0x300u)) return S1_KEY_CONSUME;
+    if (shutter) {
+        ui_close(1);
         return S1_KEY_PASS;
     }
 
@@ -1741,6 +1805,8 @@ static void ui_on_online_manual_open(uint32_t mode, uint32_t flag) {
 #endif
 
 int s1_ui_init(void) {
+    s_save_pending = s_save_queued = s_save_full_seen = 0u;
+    s_save_epoch = 0u;
     ui_skin_shutdown();
     s_menu_position.valid = 0u;
     s_set_tail = 0;
@@ -2147,7 +2213,7 @@ void s1_ui_open_menu(void) {
     s1_ui_invalidate();
 }
 
-void s1_ui_close(void) {
+static void ui_close(int from_shutter) {
     if (s_ui.mode == S1_UI_MODE_CLOSED) return;
     if (s_ui.mode == S1_UI_MODE_MENU) {
         remember_menu();
@@ -2171,8 +2237,18 @@ void s1_ui_close(void) {
     for (uint32_t k = 0u; k < S1_UI_HOTKEY_OPT_COUNT; ++k) s_float_hk_cursor[k] = 0u;
     ui_reset_touch_state();
     s1_key_set_ui_intercept(s_prog.active ? 1u : 0u);
-    ui_flush_all_kv();
+    if (from_shutter || shutter_held()) {
+        s_save_pending = 1u;
+        /* A non-shutter close can also start a save while FULL is held. */
+        if (s1_key_is_phys_held(S1_KEY_ID_SHUTTER_FULL)) s_save_full_seen = 1u;
+    } else {
+        (void)ui_flush_all_kv();
+    }
     s1_ui_invalidate();
+}
+
+void s1_ui_close(void) {
+    ui_close(0);
 }
 
 int s1_ui_open_text_input(const char *title, const char *initial, uint8_t max_len,

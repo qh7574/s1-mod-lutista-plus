@@ -102,6 +102,7 @@ int           s1_photo_unregister(S1PhotoHandle h);
 int           s1_photo_set_active(S1PhotoHandle h, int active);
 void          s1_photo_bump_cfg_gen(void);
 void          s1_photo_get_stats(S1PhotoStats *out);
+int           s1_photo_config_idle(void); /* Non-blocking software veto; not a stock media grant. */
 void          s1_photo_yield_ms(uint32_t ms);
 
 #ifdef S1_HOST_TEST

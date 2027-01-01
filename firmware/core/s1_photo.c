@@ -1070,6 +1070,36 @@ static void photo_locks_release_all(void) {
     cdu_lock_release(&s_lane_main.lock);
 }
 
+/* A configuration save may check a lane, but must never queue behind a
+ * CDU callback or hold that lane while calling VFS. */
+static int photo_try_idle(S1CduLock *lock) {
+    uint32_t turn = __atomic_load_n(&lock->now, __ATOMIC_ACQUIRE);
+    return __atomic_compare_exchange_n(&lock->next, &turn, turn + 1u, 1,
+                                       __ATOMIC_ACQUIRE, __ATOMIC_RELAXED);
+}
+
+static int photo_has_estimate(const S1PhotoLane *lane) {
+    for (uint32_t i = 0; i < S1_CDU_PREV_SLOTS; ++i)
+        if (lane->tracker.slots[i].y_va && lane->tracker.slots[i].is_est) return 1;
+    return 0;
+}
+
+int s1_photo_config_idle(void) {
+#ifndef S1_HOST_TEST
+    if (*(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_A ||
+        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_FLAG_B ||
+        *(const volatile uint32_t *)(uintptr_t)S1_RAM_REC_STATE) return 0;
+#endif
+    if (!photo_try_idle(&s_lane_main.lock)) return 0;
+    int idle = 0;
+    if (photo_try_idle(&s_lane_tiny.lock)) {
+        idle = !photo_has_estimate(&s_lane_main) && !photo_has_estimate(&s_lane_tiny);
+        cdu_lock_release(&s_lane_tiny.lock);
+    }
+    cdu_lock_release(&s_lane_main.lock);
+    return idle;
+}
+
 /* Strictly exclude MovieSoft video cover / poster thumbnail encodes:
  *   1. Verified 07_postboot3.bin @ 0x014FE50C (VclCduJpegControlEnc::... -> blx 0x005E00E0):
  *      ONLY MovieSoft video codec caller in 07_postboot3.bin (0x013F0000..0x01890300).

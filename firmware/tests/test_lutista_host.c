@@ -1145,7 +1145,97 @@ static void test_v25_remote_ui_reflection(void) {
     printf("[PASS] test_v25_remote_ui_reflection\n");
 }
 
-int main(void) {
+static void shutter_packet(uint32_t held, uint32_t press, uint32_t rel, uint32_t want,
+                           uint8_t scope) {
+    uint32_t pkt[22] = {held, press, 0, rel};
+    s1_key_process_packet(pkt, 1u, scope);
+    assert((pkt[0] & 0x300u) == (held & 0x300u) && pkt[1] == want && pkt[3] == rel);
+}
+
+static void test_shutter_kv_defer(void) {
+    mock_fs_reset();
+    s1_kv_host_set_io(mock_fs_read, mock_fs_write);
+    s1_kv_init(0);
+    s1_photo_init();
+    s1_sched_init();
+    s1_key_init();
+    s1_ui_init();
+    s1_ui_set_loading_owner(0, "LUT.S1P");
+    assert(s1_ui_register_plugin(&G_LUT_DESC) == 0);
+    g_lut_str = 65;
+    const uint8_t lv = S1_KEY_SCOPE_LIVEVIEW;
+    /* A pure stock shot with no overlay or pending save is not a save veto. */
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED);
+    shutter_packet(0x200, 0x200, 0, 0x200, lv);
+    shutter_packet(0, 0, 0x200, 0, lv);
+    assert(!s1_sched_host_pending_jobs() && !g_len_a);
+    s1_ui_open_menu();
+    /* A co-packet BACK must not save first or clear the shutter. */
+    shutter_packet(0x180, 0x180, 0, 0x100, lv);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED && !g_len_a);
+    s1_sched_host_tick(1000);
+    assert(!s1_sched_host_pending_jobs() && !g_len_a);
+    shutter_packet(0, 0, 0x100, 0, lv);
+    assert(s1_sched_host_pending_jobs() == 1);
+    s1_photo_test_lock_main_lane(1);
+    s1_sched_host_tick(1750);
+    s1_photo_test_lock_main_lane(0);
+    assert(!s1_sched_host_pending_jobs() && !g_len_a);
+    s1_sched_host_tick(2000);
+    assert(!g_len_a); /* no idle polling or retry */
+
+    shutter_packet(0x100, 0x100, 0, 0x100, lv);
+    shutter_packet(0, 0, 0x100, 0, lv);
+    s1_sched_host_tick(2300);
+    shutter_packet(0x100, 0x100, 0, 0x100, lv);
+    shutter_packet(0, 0, 0x100, 0, lv);
+    assert(s1_sched_host_pending_jobs() == 1);
+    s1_sched_host_tick(2750);
+    assert(s1_sched_host_pending_jobs() == 1 && !g_len_a);
+    s1_sched_host_tick(3500);
+    assert(!s1_sched_host_pending_jobs() && g_len_a && !g_len_b);
+    assert(s1_kv_get_state()->flush_count == 1);
+
+    s1_ui_open_menu();
+    g_lut_str = 70;
+    shutter_packet(0x100, 0x100, 0, 0x100, lv);
+    shutter_packet(0, 0, 0x100, 0, lv);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED && s1_sched_host_pending_jobs() == 1);
+    /* A full press observed while UI is already closed vetoes the queued save. */
+    s1_sched_host_tick(3700);
+    shutter_packet(0x200, 0x200, 0, 0x200, lv);
+    shutter_packet(0, 0, 0x200, 0, lv);
+    s1_sched_host_tick(5000);
+    assert(!s1_sched_host_pending_jobs() && !g_len_b); /* FULL is not a safe-window grant */
+    shutter_packet(0x100, 0x100, 0, 0x100, lv);
+    shutter_packet(0, 0, 0x100, 0, lv);
+    assert(!s1_sched_host_pending_jobs() && !g_len_b);
+    s1_ui_open_menu();
+    s1_ui_close();
+    assert(g_len_b && s1_kv_get_state()->flush_count == 2);
+
+    /* Direct FULL starts a new pending save and still requires an explicit save. */
+    s1_ui_open_menu();
+    g_lut_str = 75;
+    shutter_packet(0x200, 0x200, 0, 0x200, lv);
+    shutter_packet(0, 0, 0x200, 0, lv);
+    assert(s1_ui_get_state()->mode == S1_UI_MODE_CLOSED && !s1_sched_host_pending_jobs());
+    s1_sched_host_tick(6500);
+    assert(s1_kv_get_state()->flush_count == 2);
+    s1_sched_shutdown();
+    s1_kv_init(0);
+    int32_t read_back = 0;
+    S1KvHandle h = s1_kv_open_internal("LUT.S1P", 0);
+    assert(s1_kv_get_i32(h, "_u3", &read_back) == S1_KV_OK && read_back == 70);
+    printf("[PASS] test_shutter_kv_defer\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--shutter-kv") == 0) {
+        test_shutter_kv_defer();
+        return 0;
+    }
+    if (argc != 1) return 2;
     test_hook_engine();
     test_kv_ab_pingpong();
     test_key_long_press_and_short_reinject();
@@ -1157,6 +1247,7 @@ int main(void) {
     test_nested_subpage_persist();
     test_v24_virtual_shutter_and_lv_hud();
     test_v25_remote_ui_reflection();
+    test_shutter_kv_defer();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }
