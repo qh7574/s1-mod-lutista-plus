@@ -11,6 +11,31 @@ typedef struct S1GuideRect {
     int32_t x, y, w, h;
 } S1GuideRect;
 
+/* Map a firmware DispObj active Live View rect (ax,ay,aw,ah) inside its full_rect (fx,fy,fw,fh)
+ * proportionally into the OpenVG logical viewport (vp_w, vp_h). Falls back to full viewport if invalid. */
+static inline S1GuideRect s1_guide_map_disp_rect(int32_t vp_w, int32_t vp_h, uint8_t valid,
+                                                 int32_t fx, int32_t fy, int32_t fw, int32_t fh,
+                                                 int32_t ax, int32_t ay, int32_t aw, int32_t ah) {
+    S1GuideRect full = { 0, 0, vp_w, vp_h };
+    if (!valid || vp_w <= 0 || vp_h <= 0 ||
+        fw < 160 || fw > 4096 || fh < 120 || fh > 4096 ||
+        aw < 64 || ah < 64 || ax < fx || ay < fy ||
+        ax + aw > fx + fw || ay + ah > fy + fh) {
+        return full;
+    }
+    int32_t vx = ((ax - fx) * vp_w + fw / 2) / fw;
+    int32_t vy = ((ay - fy) * vp_h + fh / 2) / fh;
+    int32_t vw = (aw * vp_w + fw / 2) / fw;
+    int32_t vh = (ah * vp_h + fh / 2) / fh;
+    if (vx < 0) vx = 0;
+    if (vy < 0) vy = 0;
+    if (vx + vw > vp_w) vw = vp_w - vx;
+    if (vy + vh > vp_h) vh = vp_h - vy;
+    if (vw < 32 || vh < 32) return full;
+    S1GuideRect out = { vx, vy, vw, vh };
+    return out;
+}
+
 enum {
     S1_GUIDE_FILL   = 0u,
     S1_GUIDE_BORDER = 1u,

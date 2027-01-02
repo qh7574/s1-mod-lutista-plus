@@ -1772,18 +1772,23 @@ int s1_ui_on_touch(uint16_t raw_x, uint16_t raw_y, uint16_t state1, uint16_t sta
             }
         } else if (vy < hdr_h && s_ui.nav_depth == 0u && vx >= brand_w) {
             uint8_t total_tabs = (uint8_t)(s_ui.plugin_count + 1u);
-            int32_t avail_w = vp_w - brand_w;
-            int32_t tab_w = hi ? 248 : 182;
-            if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
-                tab_w = avail_w / (int32_t)total_tabs;
-            if (tab_w > 0) {
-                int32_t t = (vx - brand_w) / tab_w;
-                if (t >= 0 && t < (int32_t)total_tabs) {
-                    s_ui.active_tab = (uint8_t)t;
-                    s_tab_focus = 0u;
-                    s_confirm_item = 0;
-                    s_ui.dirty = 1u;
-                }
+            S1UiMenuTabLayout tl;
+            s1_ui_calc_menu_tabs(vp_w, vp_h, total_tabs, s_ui.active_tab, &tl);
+            int32_t new_tab = -1;
+            if (tl.has_left && vx < tl.start_x) {
+                if (s_ui.active_tab > 0u) new_tab = (int32_t)s_ui.active_tab - 1;
+            } else if (tl.has_right && vx >= tl.start_x + (int32_t)tl.vis_cnt * tl.tab_w) {
+                if (s_ui.active_tab + 1u < total_tabs) new_tab = (int32_t)s_ui.active_tab + 1;
+            } else if (tl.tab_w > 0 && vx >= tl.start_x) {
+                int32_t k = (vx - tl.start_x) / tl.tab_w;
+                if (k >= 0 && k < (int32_t)tl.vis_cnt)
+                    new_tab = (int32_t)tl.win_start + k;
+            }
+            if (new_tab >= 0 && new_tab < (int32_t)total_tabs) {
+                s_ui.active_tab = (uint8_t)new_tab;
+                s_tab_focus = 0u;
+                s_confirm_item = 0;
+                s_ui.dirty = 1u;
             }
         } else if (cnt > 0u && vy >= list_y && vy < list_y + (int32_t)S1_UI_ROWS_PER_PAGE * row_h) {
             uint16_t win_start = 0u;

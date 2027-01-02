@@ -203,6 +203,17 @@
 #define S1_PB1_OSD_DESC_STRIDE     0x00000038u
 #define S1_PB1_VG_SCALE_Y_VA       0x04795AD8u /* Live VG phys_scale_y float32 written by 0x00F6AEAC (0x3F000000 = 0.5f) */
 
+/* Live View Display Window Objects (0x003BE0DA / 0x003BE376 / 0x0043B7D4 / 0x0043B7F4 verified!):
+ *   - 0x026E0BBC[0] != 0 -> Main (LCD/EVF) DispObj @ 0x02BCB82C
+ *   - 0x026E0BBC[1] != 0 -> Secondary (HDMI) DispObj @ 0x02BCB798
+ *   - Inside each DispObj: +0x0F u8 valid, +0x10 s16[4] full_rect {x,y,w,h}, +0x18 s16[4] active_rect {x,y,w,h} */
+#define S1_VA_DISP_ACTIVE_FLAGS    0x026E0BBCu
+#define S1_VA_DISP_OBJ_MAIN        0x02BCB82Cu
+#define S1_VA_DISP_OBJ_HDMI        0x02BCB798u
+#define S1_DISP_OBJ_OFF_VALID      0x0Fu
+#define S1_DISP_OBJ_OFF_FULL       0x10u
+#define S1_DISP_OBJ_OFF_ACTIVE     0x18u
+
 /* --- Slot 2 (B:) SD Control via Linux CPU3 dfs IPC (03_program.bin + 30_rootfs1 sdd.ko/dfs) ---
  * On DC-S1 V2.40, *(0x026D176C) == 0 routes BOTH A: (CFexpress nvmd.ko) and B: (SD sdd.ko)
  * through Linux CPU3 dfs over IPC channel 0x12000 (0x0048EBD0); RTOS SDD (0x026E09CC) is unused! */

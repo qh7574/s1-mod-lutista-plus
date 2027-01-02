@@ -742,31 +742,35 @@ static void render_menu_panel(int32_t surf_h, int32_t vp_w, int32_t vp_h, const 
                   f_tab_a, COL_ORANGE, sub_title);
     } else {
         uint8_t total_tabs = (uint8_t)(st->plugin_count + 1u);
-        int32_t avail_w = pw - brand_w;
-        int32_t tab_w = hi ? 248 : 182;
-        if (total_tabs > 0u && (int32_t)total_tabs * tab_w > avail_w)
-            tab_w = avail_w / (int32_t)total_tabs;
-        int32_t tx = px + brand_w;
+        S1UiMenuTabLayout tl;
+        s1_ui_calc_menu_tabs(pw, ph, total_tabs, st->active_tab, &tl);
 
-        for (uint8_t t = 0u; t < total_tabs && tx + tab_w <= px + pw + 4; ++t) {
+        if (tl.has_left && tl.pad > 0)
+            draw_text_center(surf_h, px + tl.brand_w + tl.pad / 2, py + hdr_h / 2, f_sub, COL_ORANGE, "<");
+        if (tl.has_right && tl.pad > 0)
+            draw_text_center(surf_h, px + pw - tl.pad / 2, py + hdr_h / 2, f_sub, COL_ORANGE, ">");
+
+        int32_t tx = px + tl.start_x;
+        for (uint8_t k = 0u; k < tl.vis_cnt; ++k) {
+            uint8_t t = (uint8_t)(tl.win_start + k);
             int active = (t == st->active_tab);
             if (active && tab_foc) {
                 /* Focused Tab style: flush full-height solid Movie Orange + centered white text */
-                draw_rect(surf_h, tx, py + 1, tab_w, hdr_h - 1, COL_ORANGE, VG_FILL_PATH);
-                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
+                draw_rect(surf_h, tx, py + 1, tl.tab_w, hdr_h - 1, COL_ORANGE, VG_FILL_PATH);
+                draw_text_center(surf_h, tx + tl.tab_w / 2, py + hdr_h / 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
             } else if (active) {
                 /* Current Page Tab style: top orange accent bar + seamless body fill extending into list! */
-                draw_rect(surf_h, tx, py + 1, tab_w, hdr_h + 1, COL_BG_PANEL, VG_FILL_PATH);
-                draw_rect(surf_h, tx, py + 1, tab_w, 5, COL_ORANGE, VG_FILL_PATH);
+                draw_rect(surf_h, tx, py + 1, tl.tab_w, hdr_h + 1, COL_BG_PANEL, VG_FILL_PATH);
+                draw_rect(surf_h, tx, py + 1, tl.tab_w, 5, COL_ORANGE, VG_FILL_PATH);
                 draw_rect(surf_h, tx, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
-                draw_rect(surf_h, tx + tab_w - 1, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
-                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2 + 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
+                draw_rect(surf_h, tx + tl.tab_w - 1, py + 6, 1, hdr_h - 6, COL_BORDER, VG_FILL_PATH);
+                draw_text_center(surf_h, tx + tl.tab_w / 2, py + hdr_h / 2 + 2, f_tab_a, COL_WHITE, s1_ui_get_tab_title(t));
             } else {
                 /* Inactive Tab: flush header bg + right vertical hairline divider + centered muted text */
-                draw_rect(surf_h, tx + tab_w - 1, py + 1, 1, hdr_h - 1, COL_BORDER, VG_FILL_PATH);
-                draw_text_center(surf_h, tx + tab_w / 2, py + hdr_h / 2, f_tab_i, COL_TEXT_MUTED, s1_ui_get_tab_title(t));
+                draw_rect(surf_h, tx + tl.tab_w - 1, py + 1, 1, hdr_h - 1, COL_BORDER, VG_FILL_PATH);
+                draw_text_center(surf_h, tx + tl.tab_w / 2, py + hdr_h / 2, f_tab_i, COL_TEXT_MUTED, s1_ui_get_tab_title(t));
             }
-            tx += tab_w;
+            tx += tl.tab_w;
         }
     }
 
@@ -1341,21 +1345,59 @@ static void render_lv_hud(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1Ui
               (score >= thresh) ? COL_HUD_TRIG : COL_WHITE, VG_FILL_PATH);
 }
 
+/* Resolve the active Live View image rectangle inside the logical OpenVG viewport (vp_w, vp_h).
+ * Reads stock DispObj (0x02BCB82C for LCD/EVF, 0x02BCB798 for HDMI) updated by 0x003BE0DA/0x003BE376
+ * for ALL still aspect ratios (3:2/4:3/16:9/1:1/65:24/2:1) and video formats (16:9/C4K/6K/3K OG/Anamorphic). */
+static S1GuideRect ui_get_lv_active_rect(int32_t vp_w, int32_t vp_h) {
+    S1GuideRect full = { 0, 0, vp_w, vp_h };
+#ifdef S1_HOST_TEST
+    return full;
+#else
+    uint32_t gmode = *(const volatile uint32_t *)(uintptr_t)S1_PB1_GUI_OUT_MODE_VA;
+    int is_hdmi = (gmode >= 6u && gmode <= 10u) ? 1 : 0;
+    const volatile uint8_t *flags = (const volatile uint8_t *)(uintptr_t)S1_VA_DISP_ACTIVE_FLAGS;
+    uint32_t order[2] = {
+        is_hdmi ? S1_VA_DISP_OBJ_HDMI : S1_VA_DISP_OBJ_MAIN,
+        is_hdmi ? S1_VA_DISP_OBJ_MAIN : S1_VA_DISP_OBJ_HDMI
+    };
+    uint8_t fl_idx[2] = { (uint8_t)(is_hdmi ? 1u : 0u), (uint8_t)(is_hdmi ? 0u : 1u) };
+
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        if (!flags[fl_idx[k]]) continue;
+        uint32_t base = order[k];
+        uint8_t valid = *(const volatile uint8_t *)(uintptr_t)(base + S1_DISP_OBJ_OFF_VALID);
+        if (!valid) continue;
+        const volatile int16_t  *fr = (const volatile int16_t  *)(uintptr_t)(base + S1_DISP_OBJ_OFF_FULL);
+        const volatile uint16_t *fu = (const volatile uint16_t *)(uintptr_t)(base + S1_DISP_OBJ_OFF_FULL);
+        const volatile int16_t  *ar = (const volatile int16_t  *)(uintptr_t)(base + S1_DISP_OBJ_OFF_ACTIVE);
+        const volatile uint16_t *au = (const volatile uint16_t *)(uintptr_t)(base + S1_DISP_OBJ_OFF_ACTIVE);
+        S1GuideRect mapped = s1_guide_map_disp_rect(
+            vp_w, vp_h, valid,
+            (int32_t)fr[0], (int32_t)fr[1], (int32_t)fu[2], (int32_t)fu[3],
+            (int32_t)ar[0], (int32_t)ar[1], (int32_t)au[2], (int32_t)au[3]
+        );
+        if (mapped.w > 0 && mapped.h > 0) return mapped;
+    }
+    return full;
+#endif
+}
+
 /* Live View Composition Guides overlay (Frame Lines, Grids, Safe Areas).
  * Pure integer layout cached across frames; Zero-FPU, bounded <= 20 OpenVG calls. */
 __attribute__((noinline))
 static void render_lv_guides(int32_t surf_h, int32_t vp_w, int32_t vp_h, const S1UiLvGuides *g) {
     static S1GuidePlan s_plan;
     static uint32_t    s_prev_key = 0xFFFFFFFFu;
-    static int32_t     s_prev_w = 0, s_prev_h = 0;
+    static S1GuideRect s_prev_view = { 0, 0, 0, 0 };
 
+    S1GuideRect view = ui_get_lv_active_rect(vp_w, vp_h);
     uint32_t key = (uint32_t)g->frame | ((uint32_t)g->grid << 4) | ((uint32_t)g->safe << 8);
-    if (key != s_prev_key || vp_w != s_prev_w || vp_h != s_prev_h) {
-        S1GuideRect view = { 0, 0, vp_w, vp_h };
+    if (key != s_prev_key ||
+        view.x != s_prev_view.x || view.y != s_prev_view.y ||
+        view.w != s_prev_view.w || view.h != s_prev_view.h) {
         s1_guide_layout(&s_plan, view, g);
-        s_prev_key = key;
-        s_prev_w   = vp_w;
-        s_prev_h   = vp_h;
+        s_prev_key  = key;
+        s_prev_view = view;
     }
 
     int hi = (vp_h >= 900);

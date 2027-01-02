@@ -1012,10 +1012,49 @@ static void test_guides_layout_kv_and_float_toggle(void) {
     assert(s1_ui_query_lv_guides(&active) == 1);
     assert(active.frame == 3u && active.grid == 5u && active.safe == 2u);
 
-    /* 5. Deinit cleanly clears Core Live View guides */
+    /* 5. Active Live View framing rect mapping (s1_guide_map_disp_rect):
+     *    Frame lines, grids & safe areas MUST fit inside the active capture area (photo or video),
+     *    NOT the full display screen! */
+    {
+        /* 5a. 16:9 video/photo active rect (0,53,1024,576) inside 1024x682 LCD -> 1:1 frame = 576x576! */
+        S1GuideRect lv169 = s1_guide_map_disp_rect(1024, 682, 1u, 0, 0, 1024, 682, 0, 53, 1024, 576);
+        assert(lv169.x == 0 && lv169.y == 53 && lv169.w == 1024 && lv169.h == 576);
+        S1GuideRect sq;
+        assert(s1_guide_frame(lv169, 7u /* 1:1 */, &sq) == 1);
+        assert(sq.x == 224 && sq.y == 53 && sq.w == 576 && sq.h == 576);
+        S1UiLvGuides g11 = { 7u, 1u, 1u, 0u };
+        S1GuidePlan plan;
+        s1_guide_layout(&plan, lv169, &g11);
+        assert(plan.count > 0u && plan.count <= 20u);
+        for (uint32_t i = 0u; i < plan.count; ++i) {
+            const S1GuideRect *r = &plan.fills[i].rect;
+            assert(r->x >= lv169.x && r->y >= lv169.y &&
+                   r->x + r->w <= lv169.x + lv169.w && r->y + r->h <= lv169.y + lv169.h);
+        }
+
+        /* 5b. 1:1 photo active rect (171,0,682,682) inside 1024x682 LCD -> 16:9 frame = 682x384! */
+        S1GuideRect lv11 = s1_guide_map_disp_rect(1024, 682, 1u, 0, 0, 1024, 682, 171, 0, 682, 682);
+        assert(lv11.x == 171 && lv11.y == 0 && lv11.w == 682 && lv11.h == 682);
+        S1GuideRect f169;
+        assert(s1_guide_frame(lv11, 3u /* 16:9 */, &f169) == 1);
+        assert(f169.x == 171 && f169.y == 149 && f169.w == 682 && f169.h == 384);
+
+        /* 5c. Proportional mapping from 640x480 DispObj (16:9 active 640x360 @ y=60) -> 1600x1200 EVF */
+        S1GuideRect evf169 = s1_guide_map_disp_rect(1600, 1200, 1u, 0, 0, 640, 480, 0, 60, 640, 360);
+        assert(evf169.x == 0 && evf169.y == 150 && evf169.w == 1600 && evf169.h == 900);
+        S1GuideRect f239;
+        assert(s1_guide_frame(evf169, 1u /* 2.39:1 */, &f239) == 1);
+        assert(f239.x == 0 && f239.w == 1600 && f239.h >= 668 && f239.h <= 672 && f239.y >= 264);
+
+        /* 5d. Invalid/uninitialized DispObj falls back cleanly to full viewport */
+        S1GuideRect fb = s1_guide_map_disp_rect(1024, 682, 0u, 0, 0, 0, 0, 0, 0, 0, 0);
+        assert(fb.x == 0 && fb.y == 0 && fb.w == 1024 && fb.h == 682);
+    }
+
+    /* 6. Deinit cleanly clears Core Live View guides */
     s1_deinit_run_all(S1_DEINIT_POWER_OFF);
     assert(s1_ui_query_lv_guides(&active) == 0);
-    printf("[PASS] test_guides_layout_kv_and_float_toggle (768 layouts + KV + dynamic float)\n");
+    printf("[PASS] test_guides_layout_kv_and_float_toggle (768 layouts + active LV rect + KV + dynamic float)\n");
 }
 
 static void mon_decode_slot(const uint16_t *beef, uint32_t ri, uint32_t gi, uint32_t bi,

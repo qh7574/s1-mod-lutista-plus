@@ -13,6 +13,7 @@
 #include "s1_kv_abi.h"
 #include "s1_key_abi.h"
 #include "s1_ui_abi.h"
+#include "s1_ui_skin.h"
 #include "s1_heap_abi.h"
 #include "s1_style_abi.h"
 #include "s1_fw_syms.h"
@@ -1230,6 +1231,30 @@ static void test_shutter_kv_defer(void) {
     printf("[PASS] test_shutter_kv_defer\n");
 }
 
+static void test_menu_scrollable_tabs(void) {
+    S1UiMenuTabLayout tl;
+    /* 1. LCD (1024x682): 4 tabs fit directly with fixed width (< brand_w), no arrows */
+    s1_ui_calc_menu_tabs(1024, 682, 4u, 0u, &tl);
+    assert(tl.tab_w == 150 && tl.tab_w < tl.brand_w && tl.pad == 0);
+    assert(tl.start_x == tl.brand_w && tl.win_start == 0u && tl.vis_cnt == 4u);
+    assert(!tl.has_left && !tl.has_right);
+
+    /* 2. LCD (1024x682): 7 tabs scroll in a 5-slot window with adaptive < / > arrows */
+    s1_ui_calc_menu_tabs(1024, 682, 7u, 0u, &tl);
+    assert(tl.tab_w == 150 && tl.pad == 24 && tl.vis_cnt == 5u && tl.win_start == 0u);
+    assert(!tl.has_left && tl.has_right);
+    s1_ui_calc_menu_tabs(1024, 682, 7u, 3u, &tl);
+    assert(tl.win_start == 1u && tl.has_left && tl.has_right);
+    s1_ui_calc_menu_tabs(1024, 682, 7u, 6u, &tl);
+    assert(tl.win_start == 2u && tl.has_left && !tl.has_right);
+
+    /* 3. EVF (1600x1200): 7 tabs scroll in a 5-slot window, tab_w < brand_w */
+    s1_ui_calc_menu_tabs(1600, 1200, 7u, 3u, &tl);
+    assert(tl.tab_w == 246 && tl.tab_w < tl.brand_w && tl.pad == 32);
+    assert(tl.vis_cnt == 5u && tl.win_start == 1u && tl.has_left && tl.has_right);
+    printf("[PASS] test_menu_scrollable_tabs\n");
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && strcmp(argv[1], "--shutter-kv") == 0) {
         test_shutter_kv_defer();
@@ -1248,6 +1273,7 @@ int main(int argc, char **argv) {
     test_v24_virtual_shutter_and_lv_hud();
     test_v25_remote_ui_reflection();
     test_shutter_kv_defer();
+    test_menu_scrollable_tabs();
     printf("[ALL LUTISTA+ CORE FOUNDATION HOST TESTS PASSED]\n");
     return 0;
 }
